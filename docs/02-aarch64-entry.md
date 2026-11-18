@@ -38,6 +38,24 @@ The reference shim was built precisely to look like this to LK. Therefore
 **M0 does not require replacing the bootloader**: build a boot.img with an
 ARM64 shim, `kernel_offset = 0x80000`, and the DTB appended at `0x1000`.
 
+Evidence from the shipped LK (`strings emmc_appsboot.mbn`):
+
+- `DTB offset is incorrect, kernel image does not have appended DTB`
+- `Using default #addr_cell_size`, `Could not update chosen node [linux,initrd-start]`
+- `qcom,msm-id`, `qcom,board-id`, `qcom,pmic-id` DTB matching
+
+The upstream LK `dev_tree_appended()` has a special case: **a single appended
+raw DTB is accepted even when it is not a skales-generated DTB table**, and
+is copied to the tags address with `/chosen linux,initrd-*` patched. Our
+`vivo.dtb` has matching `qcom,msm-id` (`0xce`, …) and `qcom,board-id`
+(`<8 13>`), so the append should work (this is also how the reference does
+it). We therefore append the raw DTB, not a QCDT table.
+
+**Remaining uncertainty:** the 0x644d5241 (`ARM\x64`) byte pattern was *not*
+found in the LK binary, so we cannot prove from the dump alone that this LK
+recognises AArch64 Images and issues the TZ state-switch SMC. M0 measures it.
+If the panel stays dark, the fallbacks below apply.
+
 ### Known caveat
 
 The stock TZ PSCI implementation has a bug: secondary cores can be brought
