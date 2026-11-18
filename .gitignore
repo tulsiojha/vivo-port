@@ -1,0 +1,14 @@
+# Large vendor / device inputs — keep local
+*.ipsw
+*.dmg
+device-info/vivo-stock/
+device-info/.DS_Store
+.DS_Store
+
+# Build output
+out/
+*.img
+
+# XNU is a nested repository (own remote, branch msm8916); track separately
+xnu/
+xnu/BUILD/
