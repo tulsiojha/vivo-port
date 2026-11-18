@@ -12,3 +12,6 @@ out/
 # XNU is a nested repository (own remote, branch msm8916); track separately
 xnu/
 xnu/BUILD/
+
+__pycache__/
+*.pyc
