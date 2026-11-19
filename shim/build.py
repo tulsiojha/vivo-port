@@ -34,6 +34,22 @@ CFLAGS = [
 M0_SEC = os.environ.get("VIVO_M0_SEC")
 if M0_SEC:
     CFLAGS.append(f"-DM0_POWEROFF_SEC={M0_SEC}")
+M0_OFF = os.environ.get("VIVO_M0_POWEROFF")
+if M0_OFF is not None:
+    CFLAGS.append(f"-DM0_POWEROFF={M0_OFF}")
+if os.environ.get("VIVO_SKIP_SDHCI"):
+    CFLAGS.append("-DSKIP_SDHCI_PROBE=1")
+if os.environ.get("VIVO_DIAG_PROGRESS"):
+    CFLAGS.append("-DVIVO_DIAG_PROGRESS=1")
+if os.environ.get("VIVO_SKIP_LOADER"):
+    CFLAGS.append("-DVIVO_SKIP_LOADER=1")
+if os.environ.get("VIVO_SKIP_FDT"):
+    CFLAGS.append("-DVIVO_SKIP_FDT=1")
+if os.environ.get("VIVO_STOP_AFTER_FDT"):
+    CFLAGS.append("-DVIVO_STOP_AFTER_FDT=1")
+RD_SIZE = os.environ.get("VIVO_RD_SIZE")
+if RD_SIZE:
+    CFLAGS += ["-DVIVO_HARDCODE_INITRD=1", f"-DVIVO_RD_SIZE={RD_SIZE}"]
 
 # Stock vivo boot.img geometry. kernel_offset is the AArch64 text_offset,
 # not the ARM32 0x8000 from the stock zImage.
@@ -64,6 +80,21 @@ def main():
     ap.add_argument("--output", default="out/vivo-m0.img")
     ap.add_argument("--dtb", default=os.path.join(REPO, "vivo.dtb"))
     args = ap.parse_args()
+
+    # M1 payload embedded in the kernel blob at a fixed offset past the DTB.
+    # LK demonstrably loads the whole kernel blob at 0x80080000 (the shim
+    # runs), but does not leave the boot.img ramdisk at the header address on
+    # this device, so the payload must travel with the kernel instead.
+    EMBED_OFF = 0x40000
+    EMBED_PA = 0x80080000 + EMBED_OFF
+    payload_data = None
+    if args.payload:
+        payload_data = open(args.payload, "rb").read()
+        CFLAGS.extend([
+            "-DVIVO_EMBED_PAYLOAD=1",
+            f"-DVIVO_EMBED_PAYLOAD_PA=0x{EMBED_PA:x}UL",
+            f"-DVIVO_EMBED_PAYLOAD_SIZE={len(payload_data)}",
+        ])
 
     os.makedirs(OUT, exist_ok=True)
     objs = []
@@ -98,11 +129,18 @@ def main():
 
     dtb = open(args.dtb, "rb").read()
     assert dtb[:4] == b"\xd0\x0d\xfe\xed", "bad DTB magic"
+    kernel_blob = bytearray(raw) + dtb
+    if payload_data is not None:
+        assert len(kernel_blob) <= EMBED_OFF, (
+            f"shim+DTB ({len(kernel_blob):#x}) overlaps embedded payload "
+            f"offset {EMBED_OFF:#x}")
+        kernel_blob += b"\x00" * (EMBED_OFF - len(kernel_blob))
+        kernel_blob += payload_data
     kernel = os.path.join(OUT, "shim_kernel.bin")
     with open(kernel, "wb") as f:
-        f.write(raw)
-        f.write(dtb)
-    print(f"[3/5] kernel image = {os.path.getsize(kernel)} bytes (shim + DTB)")
+        f.write(kernel_blob)
+    extra = f" + embedded payload @+{EMBED_OFF:#x}" if payload_data else ""
+    print(f"[3/5] kernel image = {len(kernel_blob)} bytes (shim + DTB{extra})")
 
     # Ramdisk: real payload for M1, otherwise a minimal stub so the shim
     # exercises the payload-detection path and stays on screen (m0_hold).
@@ -141,8 +179,12 @@ def main():
     off = struct.unpack_from("<I", kdata, 2048 + 0x2C)[0]
     assert off == shim_len
     assert kdata[2048 + off:2048 + off + 4] == b"\xd0\x0d\xfe\xed"
+    if payload_data is not None:
+        got = kdata[2048 + EMBED_OFF:2048 + EMBED_OFF + 8]
+        assert got == b"VIVOXNU1", f"embedded payload magic {got!r}"
     print(f"[5/5] Verified: kernel@0x{kaddr:08x} ramdisk@0x{raddr:08x} "
-          f"dtb@0x{off:x} -> FDT magic OK")
+          f"dtb@0x{off:x} -> FDT magic OK"
+          + (f", payload@0x{EMBED_PA:08x}" if payload_data else ""))
     print(f"DONE: {boot_img} ({os.path.getsize(boot_img)} bytes)")
 
 

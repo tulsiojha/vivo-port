@@ -64,5 +64,10 @@ handles the state switch; no custom bootloader needed. The command-mode panel
 never repaints, so colour-based readouts are invalid — use timing or the USB
 serial console.
 
-Next: M1 (XNU Mach-O payload handoff). Needs a built `xnu-4903` kernel
-Mach-O for `ARM64_BOARD_CONFIG_MSM8916`.
+**M1 PASSED (2026-11-19).** A fake arm64 Mach-O payload (6 s timer → PS_HOLD)
+was loaded through the full handoff: payload detection, segment relocation to
+PA `0x90000000`, ADT/boot_args construction, and jump. The progress ladder
+produced the predicted ~20 s logo duration on hardware.
+
+Next: M2 — a real `xnu-4903.270.47` kernel Mach-O for
+`ARM64_BOARD_CONFIG_MSM8916`.

@@ -109,10 +109,18 @@ const char *loader_boot(uintptr_t fdt_addr)
 {
 	uint64_t rd_start = 0, rd_end = 0;
 
+#if defined(VIVO_EMBED_PAYLOAD)
+	rd_start = VIVO_EMBED_PAYLOAD_PA;
+	rd_end = VIVO_EMBED_PAYLOAD_PA + VIVO_EMBED_PAYLOAD_SIZE;
+#elif defined(VIVO_HARDCODE_INITRD)
+	rd_start = 0x82000000UL;
+	rd_end = 0x82000000UL + VIVO_RD_SIZE;
+#else
 	if (!fdt_chosen_u64(fdt_addr, "linux,initrd-start", &rd_start) ||
 	    !fdt_chosen_u64(fdt_addr, "linux,initrd-end", &rd_end)) {
 		return "no initrd found in FDT /chosen";
 	}
+#endif
 
 	ramoops_puts("[LOADER] Found ramdisk at 0x");
 	ramoops_hex(rd_start, 16);

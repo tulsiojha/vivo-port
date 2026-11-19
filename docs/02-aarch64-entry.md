@@ -104,7 +104,35 @@ Caveats:
   tests are not a valid readout on this device. Use timing or the USB
   console instead.
 
-Next gate: M1 — XNU Mach-O payload handoff.
+## M1 RESULT — PASSED (2026-11-19)
+
+The full payload handoff was proven with a minimal arm64 Mach-O stand-in
+(`stage0/fake_kernel.S` + `tools/mkfakekernel.py`) that waits 6 s and then
+deasserts PS_HOLD.
+
+Progress-ladder build (2 s console + 3 s FDT + 4 s payload + 5 s loader entry
++ 6 s fake-kernel timer) produced a **~20 s vivo-logo duration** on hardware,
+matching the ladder exactly. This confirms, in order:
+
+1. payload detection (embedded in the kernel blob at `0x80080000+0x40000`),
+2. Mach-O segment relocation to PA `0x90000000`,
+3. ADT placement and `boot_args` construction,
+4. jump into the payload and execution of the fake kernel.
+
+Bugs found and fixed on the way:
+
+- `mkpayload.py` wrote a 9-byte `"VIVOXNU01"` into an 8-byte field, so the
+  shim never matched the magic. Now `"VIVOXNU1"`.
+- LK does not leave the boot.img ramdisk at the header address on this device,
+  so the payload now travels inside the kernel blob (which LK demonstrably
+  loads) instead of relying on the ramdisk.
+- `mkfakekernel.py` mapped the Mach-O segment from file offset 0 but did not
+  include the header/load commands, so the loader copied the Mach-O header to
+  the entry point. `__TEXT` now maps the whole file and the entry points at
+  the code (`VMADDR + 0x184`).
+
+Next gate: M2 — a real `xnu-4903.270.47` kernel Mach-O for
+`ARM64_BOARD_CONFIG_MSM8916`.
 
 ## M0 experiment checklist
 

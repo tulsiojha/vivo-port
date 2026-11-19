@@ -21,7 +21,9 @@ extern void usb_hex(uint64_t v, int digits);
  * unambiguous proof that this (AArch64) code actually executed, independent
  * of the command-mode panel and of any log channel. */
 #define M0_SPIN     0
+#ifndef M0_POWEROFF
 #define M0_POWEROFF 1
+#endif
 #ifndef M0_POWEROFF_SEC
 #define M0_POWEROFF_SEC 12
 #endif
@@ -32,6 +34,14 @@ extern void usb_hex(uint64_t v, int digits);
 /* Last stage reached, shown by the exception dump so a single photo tells us
  * exactly where execution stopped. Non-static: start.S reads it by symbol. */
 const char *shim_stage = "ENTRY";
+
+#ifdef VIVO_DIAG_PROGRESS
+/* Add a stage's delay to the visible logo time; the total tells us how far
+ * execution got without needing any log channel. */
+#define PROGRESS(n) do { shim_stage = #n; delay_sec(n); } while (0)
+#else
+#define PROGRESS(n) do { } while (0)
+#endif
 
 void *memcpy(void *dest, const void *src, unsigned long n)
 {
@@ -183,6 +193,18 @@ __attribute__((noreturn)) void shim_panic_dump(uint64_t slot, uint64_t esr,
 	con_hex("SPSR", spsr);
 	con_str("EL", (el >> 2) == 1 ? "EL1" : (el >> 2) == 2 ? "EL2" : "EL0/3");
 	ramoops_puts("[SHIM] EXCEPTION: see framebuffer dump.\n");
+	/* Timing readout: reset after 2 s so the logo duration proves an
+	 * exception happened (the panel itself never repaints). */
+	{
+		uint64_t f;
+		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+		if (!f) f = 19200000ULL;
+		uint64_t s = get_cntvct();
+		while (get_cntvct() - s < 2 * f)
+			__asm__ volatile("isb");
+		__asm__ volatile("dsb sy" ::: "memory");
+		*(volatile uint32_t *)VIVO_PS_HOLD = 0;
+	}
 	for (;;)
 		__asm__ volatile("wfe");
 }
@@ -214,6 +236,7 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	is_qemu = (entry_pc >= 0x40000000UL && entry_pc < 0x50000000UL);
 	/* 1. Initialize Ramoops console */
 	shim_stage = "CONSOLE";
+	PROGRESS(2);
 	ramoops_init();
 	ramoops_puts("\n=======================================================\n");
 	ramoops_puts("  [VIVO-Y21L-SHIM] MSM8916 Boot Stage Active\n");
@@ -224,6 +247,10 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	con_clear(DARK_BLUE);
 	con_str("SHIM", "VIVO-Y21L MSM8916 ACTIVE");
 	con_str("STATE", "AArch64 EL1 reached");
+#ifdef VIVO_SKIP_FDT
+	shim_stage = "NO-FDT";
+	poweroff_after(3);   /* proves console setup works before FDT */
+#endif
 #if M0_SPIN || M0_POWEROFF
 	ramoops_puts("[SHIM] M0 diag: USB console, no FDT access.\n");
 	shim_stage = "USB";
@@ -259,17 +286,38 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	con_hex("FDTptr ", fdt_addr);
 
 	shim_stage = "FDT";
+	PROGRESS(3);
 	uint32_t fdt_magic = *(volatile uint32_t *)fdt_addr;
 	ramoops_puts("  FDT Header Magic: 0x");
 	ramoops_hex(__builtin_bswap32(fdt_magic), 8);
 	ramoops_puts("\n");
 	con_hex("FDTmagic", __builtin_bswap32(fdt_magic));
+#ifdef VIVO_STOP_AFTER_FDT
+	shim_stage = "AFTER-FDT";
+	poweroff_after(3);
+#endif
 
 	/* 2. Check for VIVOXNU01 payload in ramdisk */
 	shim_stage = "PAYLOAD";
+	PROGRESS(4);
 	uint64_t rd_start = 0, rd_end = 0;
-	if (fdt_chosen_u64(fdt_addr, "linux,initrd-start", &rd_start) &&
-	    fdt_chosen_u64(fdt_addr, "linux,initrd-end", &rd_end)) {
+#if defined(VIVO_EMBED_PAYLOAD)
+	/* Payload travels inside the kernel blob at a fixed offset, so its
+	 * address does not depend on LK's ramdisk placement. */
+	rd_start = VIVO_EMBED_PAYLOAD_PA;
+	rd_end = VIVO_EMBED_PAYLOAD_PA + VIVO_EMBED_PAYLOAD_SIZE;
+#elif defined(VIVO_HARDCODE_INITRD)
+	rd_start = 0x82000000UL;
+	rd_end = 0x82000000UL + VIVO_RD_SIZE;
+#endif
+	if (
+#if defined(VIVO_EMBED_PAYLOAD) || defined(VIVO_HARDCODE_INITRD)
+	    1
+#else
+	    fdt_chosen_u64(fdt_addr, "linux,initrd-start", &rd_start) &&
+	    fdt_chosen_u64(fdt_addr, "linux,initrd-end", &rd_end)
+#endif
+	    ) {
 		ramoops_puts("  Initrd Start    : 0x");
 		ramoops_hex(rd_start, 16);
 		ramoops_puts("\n  Initrd End      : 0x");
@@ -296,11 +344,19 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 
 			con_str("PAYLOAD", "VIVOXNU1 FOUND");
 
-			/* Bare-metal eMMC / SDHCI Probe */
+			/* Bare-metal eMMC / SDHCI Probe. Skip for the M1 loader
+			 * test: an unclocked SDHCI can hang forever. */
+#ifndef SKIP_SDHCI_PROBE
 			shim_stage = "SDHCI";
 			sdhci_probe();
+#endif
 
+#ifdef VIVO_SKIP_LOADER
+			shim_stage = "PAYLOAD-OK";
+			poweroff_after(3);   /* proves payload detection worked */
+#endif
 			shim_stage = "LOADER";
+			PROGRESS(5);
 			ramoops_puts("\n[SHIM] Initiating Darwin/XNU payload boot sequence...\n");
 			const char *err = loader_boot(fdt_addr);
 			ramoops_puts("\n[SHIM] loader_boot error: ");
