@@ -15,3 +15,7 @@ xnu/BUILD/
 
 __pycache__/
 *.pyc
+
+# XNU build log and local tool symlinks
+build-msm8916.log
+tools/bin/

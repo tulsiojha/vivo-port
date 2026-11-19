@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+#
+# xcrun shim for building XNU-4903 with the host (modern) Xcode toolchain
+# and a standalone MacOSX10.14 SDK. The XNU makefiles pass the SDK as a
+# filesystem path, which the real xcrun rejects, and they probe for DTrace
+# CTF tools that no longer ship; answer both directly.
+#
+
+_self="$0"
+if [ -L "$_self" ]; then
+    _link="$(readlink "$_self")"
+    case "$_link" in
+        /*) _self="$_link" ;;
+        *)  _self="$(dirname "$_self")/$_link" ;;
+    esac
+fi
+REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "$_self")/.." && pwd)}"
+TOOLCHAIN="${TOOLCHAIN:-$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/bin}"
+TOOLCHAIN_LIBEXEC="$(dirname "$TOOLCHAIN")/libexec"
+MACOSX_SDK="${MACOSX_SDK:-$REPO_ROOT/out/sdk/MacOSX.platform/Developer/SDKs/MacOSX10.14.sdk}"
+MACOSX_PLATFORM="$(cd "$(dirname "$MACOSX_SDK")/../.." && pwd)"
+# Host tools must build against the current SDK: the 10.14 macOS SDK predates
+# Apple Silicon and rejects arm64 host compiles in sys/cdefs.h. The XNU
+# makefiles export SDKROOT to the target SDK, which the real xcrun would
+# honor, so scrub it while probing the system SDK.
+SYSTEM_SDK="$(env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcrun --show-sdk-path)"
+SYSTEM_SDK_VERSION="$(env -u SDKROOT -u DEVELOPER_DIR /usr/bin/xcrun --show-sdk-version)"
+SYSTEM_PLATFORM="$(cd "$(dirname "$SYSTEM_SDK")/../.." && pwd)"
+
+sdk_choice="macosx"
+sdk_explicit=0
+find_tool=""
+mode=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -sdk|--sdk)
+            sdk_choice="$2"
+            shift 2
+            ;;
+        -show-sdk-path|--show-sdk-path)
+            mode="show-sdk-path"
+            shift
+            ;;
+        -show-sdk-platform-path|--show-sdk-platform-path)
+            mode="show-sdk-platform-path"
+            shift
+            ;;
+        -show-sdk-version|--show-sdk-version)
+            mode="show-sdk-version"
+            shift
+            ;;
+        -find|--find)
+            mode="find"
+            find_tool="$2"
+            shift 2
+            ;;
+        -verbose|--verbose)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# An explicit SDK path overrides the default.
+if [[ "$sdk_choice" == */* && -d "$sdk_choice" ]]; then
+    sdk_explicit=1
+    MACOSX_SDK="$sdk_choice"
+    MACOSX_PLATFORM="$(cd "$(dirname "$MACOSX_SDK")/../.." && pwd)"
+fi
+
+if [[ "$mode" == "show-sdk-path" ]]; then
+    if [[ "$sdk_explicit" == "1" ]]; then echo "$MACOSX_SDK"; else echo "$SYSTEM_SDK"; fi
+    exit 0
+fi
+
+if [[ "$mode" == "show-sdk-platform-path" ]]; then
+    if [[ "$sdk_explicit" == "1" ]]; then echo "$MACOSX_PLATFORM"; else echo "$SYSTEM_PLATFORM"; fi
+    exit 0
+fi
+
+if [[ "$mode" == "show-sdk-version" ]]; then
+    if [[ "$sdk_explicit" == "1" ]]; then echo "10.14"; else echo "$SYSTEM_SDK_VERSION"; fi
+    exit 0
+fi
+
+if [[ "$mode" == "find" ]]; then
+    case "$find_tool" in
+        migcom)
+            echo "${TOOLCHAIN_LIBEXEC}/migcom"
+            exit 0
+            ;;
+        ctfconvert|ctfmerge|ctf_insert|embedded_device_map)
+            # DTrace CTF tools and the internal device map are not public.
+            exit 1
+            ;;
+        *)
+            if [[ -x "${TOOLCHAIN}/${find_tool}" ]]; then
+                echo "${TOOLCHAIN}/${find_tool}"
+                exit 0
+            elif [[ -x "/usr/bin/${find_tool}" ]]; then
+                echo "/usr/bin/${find_tool}"
+                exit 0
+            fi
+            exit 1
+            ;;
+    esac
+fi
+
+if [[ $# -gt 0 ]]; then
+    cmd="$1"
+    shift
+    if [[ -x "${TOOLCHAIN}/${cmd}" ]]; then
+        exec "${TOOLCHAIN}/${cmd}" "$@"
+    elif [[ -x "/usr/bin/${cmd}" ]]; then
+        exec "/usr/bin/${cmd}" "$@"
+    else
+        exec "$cmd" "$@"
+    fi
+fi
+
+exit 0

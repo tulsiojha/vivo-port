@@ -142,14 +142,14 @@ def main():
     extra = f" + embedded payload @+{EMBED_OFF:#x}" if payload_data else ""
     print(f"[3/5] kernel image = {len(kernel_blob)} bytes (shim + DTB{extra})")
 
-    # Ramdisk: real payload for M1, otherwise a minimal stub so the shim
-    # exercises the payload-detection path and stays on screen (m0_hold).
-    if args.payload:
-        ramdisk = args.payload
-    else:
-        ramdisk = os.path.join(OUT, "m0-ramdisk.bin")
-        with open(ramdisk, "wb") as f:
-            f.write(b"VIVOXNU1" + b"\x00" * 504)
+    # Ramdisk: the embedded copy is authoritative. LK does not leave the
+    # boot.img ramdisk at the header address on this device, and duplicating
+    # the payload here would overflow the 22 MB boot partition, so always
+    # ship a minimal stub.
+    ramdisk = os.path.join(OUT, "m0-ramdisk.bin")
+    with open(ramdisk, "wb") as f:
+        f.write(b"VIVOXNU1" + b"\x00" * 504)
+    if not args.payload:
         print("      no payload: generated minimal M0 diagnostic ramdisk")
 
     boot_img = os.path.join(REPO, args.output)
