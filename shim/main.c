@@ -22,6 +22,9 @@ extern void usb_hex(uint64_t v, int digits);
  * of the command-mode panel and of any log channel. */
 #define M0_SPIN     0
 #define M0_POWEROFF 1
+#ifndef M0_POWEROFF_SEC
+#define M0_POWEROFF_SEC 12
+#endif
 
 #define RAMOOPS_CONSOLE	VIVO_RAMOOPS_BASE
 #define RAMOOPS_SIG	0x43474244U
@@ -230,7 +233,7 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	usb_puts("FDTptr  0x"); usb_hex(fdt_addr, 16); usb_puts("\r\n");
 #if M0_POWEROFF
 	shim_stage = "POWEROFF-WAIT";
-	poweroff_after(12);     /* screen goes dark => AArch64 shim executed */
+	poweroff_after(M0_POWEROFF_SEC); /* screen goes dark => AArch64 shim executed */
 #endif
 	{
 		uint64_t last = get_cntvct();

@@ -58,7 +58,11 @@ Full constants: [`docs/00-device-analysis.md`](docs/00-device-analysis.md).
 
 ## Current status
 
-Scaffold created. No boot attempts yet. Next action: M0 experiment —
-build the ARM64 shim as a boot.img and observe whether stock LK performs the
-AArch32→AArch64 SMC switch (evidence: coloured framebuffer bands / ramoops
-banner).
+**M0 PASSED (2026-11-19).** A/B timing on hardware proved the AArch64 shim
+executes (12 s programmed → ~13 s logo; ARM32 stub 4 s → ~5 s logo). Stock LK
+handles the state switch; no custom bootloader needed. The command-mode panel
+never repaints, so colour-based readouts are invalid — use timing or the USB
+serial console.
+
+Next: M1 (XNU Mach-O payload handoff). Needs a built `xnu-4903` kernel
+Mach-O for `ARM64_BOARD_CONFIG_MSM8916`.

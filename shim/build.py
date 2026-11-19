@@ -30,6 +30,10 @@ CFLAGS = [
     "-mstrict-align", "-fno-stack-protector", "-mgeneral-regs-only",
     "-Wall", "-Wextra",
 ]
+# Optional M0 power-off delay override: VIVO_M0_SEC=5 python3 shim/build.py ...
+M0_SEC = os.environ.get("VIVO_M0_SEC")
+if M0_SEC:
+    CFLAGS.append(f"-DM0_POWEROFF_SEC={M0_SEC}")
 
 # Stock vivo boot.img geometry. kernel_offset is the AArch64 text_offset,
 # not the ARM32 0x8000 from the stock zImage.

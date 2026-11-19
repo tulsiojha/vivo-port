@@ -82,6 +82,30 @@ booting directly into EL2 — only needed if we abandon the stock path.
 - Not assuming the profile's "AArch64 entry after QSEE elexec" note is
   correct — it is a hypothesis; M0 measures it.
 
+## M0 RESULT — PASSED (2026-11-19)
+
+Timing A/B on hardware proved execution despite the command-mode panel never
+repainting:
+
+| image | programmed delay | observed vivo-logo duration |
+|---|---|---|
+| AArch64 shim (`M0_POWEROFF_SEC=12`) | 12 s | ~13 s |
+| ARM32 stub (`poweroff32.S`, 4 s timer) | 4 s | ~5 s |
+
+The logo time tracks our code's timer, so both the AArch32 stage0 and more
+importantly the **AArch64 shim execute**. Stock LK does perform the TZ state
+switch; no custom bootloader/lk2nd/qhypstub is needed.
+
+Caveats:
+- `PS_HOLD = 0` produces a reset into fastboot, not a clean power-off
+  (likely a stale IMEM recovery cookie from earlier experiments). The timing
+  is still a valid execution proof.
+- Framebuffer writes never repaint the command-mode panel, so visual colour
+  tests are not a valid readout on this device. Use timing or the USB
+  console instead.
+
+Next gate: M1 — XNU Mach-O payload handoff.
+
 ## M0 experiment checklist
 
 - [ ] Build AArch64 shim from `shim/` with `aarch64-linux-gnu-gcc` or Xcode
