@@ -36,6 +36,7 @@
 #define VIVO_SDHC_CORE_BASE     0x07824000UL    /* "core_mem" */
 #define VIVO_TLMM_SDC1_CTL      0xfd512044UL    /* VERIFY: MSM8994 value */
 #define VIVO_UART_BASE          0x78b00000UL    /* ttyHSL0, msm-lsuart */
+#define VIVO_USB_BASE           0x78d9000UL     /* ChipIdea HSUSB */
 
 #define VIVO_WDT_BASE           0xf9017000UL    /* UNUSED unless wdt=1; VERIFY */
 

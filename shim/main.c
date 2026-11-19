@@ -9,8 +9,26 @@
 #include "sdhci.h"
 #include "vivo.h"
 
+/* USB CDC-ACM console */
+extern void usb_console_init(void);
+extern void usb_console_poll(void);
+extern void usb_puts(const char *s);
+extern void usb_hex(uint64_t v, int digits);
+
+/* M0 diagnostic mode. Set to 0 for the normal loader path.
+ * M0_SPIN: hold on the panel/USB console, no reset.
+ * M0_POWEROFF: after a delay, deassert PS_HOLD. A phone that goes dark is
+ * unambiguous proof that this (AArch64) code actually executed, independent
+ * of the command-mode panel and of any log channel. */
+#define M0_SPIN     0
+#define M0_POWEROFF 1
+
 #define RAMOOPS_CONSOLE	VIVO_RAMOOPS_BASE
 #define RAMOOPS_SIG	0x43474244U
+
+/* Last stage reached, shown by the exception dump so a single photo tells us
+ * exactly where execution stopped. Non-static: start.S reads it by symbol. */
+const char *shim_stage = "ENTRY";
 
 void *memcpy(void *dest, const void *src, unsigned long n)
 {
@@ -142,12 +160,57 @@ static void reset_to_recovery(void)
 		__asm__ volatile("wfe");
 }
 
+/* Called from the assembly exception vectors in start.S. Paints the last
+ * stage plus the architectural fault state on the splash framebuffer. */
+__attribute__((noreturn)) void shim_panic_dump(uint64_t slot, uint64_t esr,
+                                               uint64_t far, uint64_t elr)
+{
+	uint64_t spsr;
+	uint64_t el;
+	__asm__ volatile("mrs %0, spsr_el1" : "=r"(spsr));
+	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+
+	con_clear(RED);
+	con_str("PANIC", "VIVO SHIM EXCEPTION");
+	con_str("STAGE", shim_stage);
+	con_hex("SLOT", slot);
+	con_hex("ESR", esr);
+	con_hex("FAR", far);
+	con_hex("ELR", elr);
+	con_hex("SPSR", spsr);
+	con_str("EL", (el >> 2) == 1 ? "EL1" : (el >> 2) == 2 ? "EL2" : "EL0/3");
+	ramoops_puts("[SHIM] EXCEPTION: see framebuffer dump.\n");
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
+/* Deassert PS_HOLD after a delay. The PMIC powers the phone off, which is
+ * visible even when the command-mode panel never repaints. Used as the M0
+ * execution proof: a screen that goes dark means THIS code ran. */
+static void poweroff_after(uint32_t seconds)
+{
+	uint64_t freq;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	if (freq == 0)
+		freq = 19200000ULL;
+	uint64_t start = get_cntvct();
+	uint64_t ticks = (uint64_t)seconds * freq;
+	while (get_cntvct() - start < ticks)
+		__asm__ volatile("isb");
+	ramoops_puts("[SHIM] Deasserting PS_HOLD (power-off proof).\n");
+	__asm__ volatile("dsb sy" ::: "memory");
+	*(volatile uint32_t *)VIVO_PS_HOLD = 0;
+	for (;;)
+		__asm__ volatile("wfe");
+}
+
 void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 {
 	/* QEMU lives in 0x40000000..0x4fffffff; the real device enters at
 	 * 0x80080000 and must NOT be mistaken for QEMU. */
 	is_qemu = (entry_pc >= 0x40000000UL && entry_pc < 0x50000000UL);
 	/* 1. Initialize Ramoops console */
+	shim_stage = "CONSOLE";
 	ramoops_init();
 	ramoops_puts("\n=======================================================\n");
 	ramoops_puts("  [VIVO-Y21L-SHIM] MSM8916 Boot Stage Active\n");
@@ -158,6 +221,28 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	con_clear(DARK_BLUE);
 	con_str("SHIM", "VIVO-Y21L MSM8916 ACTIVE");
 	con_str("STATE", "AArch64 EL1 reached");
+#if M0_SPIN || M0_POWEROFF
+	ramoops_puts("[SHIM] M0 diag: USB console, no FDT access.\n");
+	shim_stage = "USB";
+	usb_console_init();
+	usb_puts("\r\n[VIVO-SHIM] AArch64 EL1 reached on MSM8916\r\n");
+	usb_puts("EntryPC 0x"); usb_hex(entry_pc, 16); usb_puts("\r\n");
+	usb_puts("FDTptr  0x"); usb_hex(fdt_addr, 16); usb_puts("\r\n");
+#if M0_POWEROFF
+	shim_stage = "POWEROFF-WAIT";
+	poweroff_after(12);     /* screen goes dark => AArch64 shim executed */
+#endif
+	{
+		uint64_t last = get_cntvct();
+		for (;;) {
+			usb_console_poll();
+			if (get_cntvct() - last > 19200000ULL) {
+				last = get_cntvct();
+				usb_puts("[VIVO-SHIM] heartbeat\r\n");
+			}
+		}
+	}
+#endif
 
 	uint32_t el = get_current_el();
 	ramoops_puts("  Actual Entry PC : 0x");
@@ -170,6 +255,7 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	con_hex("EntryPC", entry_pc);
 	con_hex("FDTptr ", fdt_addr);
 
+	shim_stage = "FDT";
 	uint32_t fdt_magic = *(volatile uint32_t *)fdt_addr;
 	ramoops_puts("  FDT Header Magic: 0x");
 	ramoops_hex(__builtin_bswap32(fdt_magic), 8);
@@ -177,6 +263,7 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	con_hex("FDTmagic", __builtin_bswap32(fdt_magic));
 
 	/* 2. Check for VIVOXNU01 payload in ramdisk */
+	shim_stage = "PAYLOAD";
 	uint64_t rd_start = 0, rd_end = 0;
 	if (fdt_chosen_u64(fdt_addr, "linux,initrd-start", &rd_start) &&
 	    fdt_chosen_u64(fdt_addr, "linux,initrd-end", &rd_end)) {
@@ -207,8 +294,10 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 			con_str("PAYLOAD", "VIVOXNU1 FOUND");
 
 			/* Bare-metal eMMC / SDHCI Probe */
+			shim_stage = "SDHCI";
 			sdhci_probe();
 
+			shim_stage = "LOADER";
 			ramoops_puts("\n[SHIM] Initiating Darwin/XNU payload boot sequence...\n");
 			const char *err = loader_boot(fdt_addr);
 			ramoops_puts("\n[SHIM] loader_boot error: ");

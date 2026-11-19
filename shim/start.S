@@ -132,53 +132,15 @@ exc_serror_lower32:
 	b	handle_exception
 
 handle_exception:
-	/* Save exception registers into x14, x15, x16 */
-	mrs	x14, esr_el1
-	mrs	x15, far_el1
-	mrs	x16, elr_el1
-
-	/* Append exception info to ramoops buffer */
-	adr	x0, str_exc_header
-	bl	ramoops_puts
-
-	/* Print slot number */
-	mov	x0, x17
-	bl	ramoops_puthex8
-
-	adr	x0, str_exc_esr
-	bl	ramoops_puts
-	mov	x0, x14
-	bl	ramoops_puthex64
-
-	adr	x0, str_exc_far
-	bl	ramoops_puts
-	mov	x0, x15
-	bl	ramoops_puthex64
-
-	adr	x0, str_exc_elr
-	bl	ramoops_puts
-	mov	x0, x16
-	bl	ramoops_puthex64
-
-	adr	x0, str_exc_newline
-	bl	ramoops_puts
-
-	/* Flash the whole panel solid RED on panic.
-	 * Vivo fb: 0x83000000, 480*854*4 = 1,639,680 bytes = 0x32040 qwords. */
-	mov	x20, #0x0000
-	movk	x20, #0x8300, lsl #16		/* 0x83000000 */
-	mov	x21, #0x00ff			/* Red pixel */
-	movk	x21, #0x00ff, lsl #32
-	mov	x22, #0x2040
-	movk	x22, #0x3, lsl #16		/* 0x32040 qwords */
-panic_loop:
-	str	x21, [x20], #8
-	subs	x22, x22, #1
-	b.ne	panic_loop
-
-	/* Delay 5 seconds then reset */
-	bl	delay_5s
-	b	do_reset
+	/* The stack is already valid (set in _start). Pass slot + fault state
+	 * to the C routine, which paints STAGE/ESR/ELR/FAR on the panel and
+	 * holds forever so a photo can be read. */
+	mrs	x1, esr_el1
+	mrs	x2, far_el1
+	mrs	x3, elr_el1
+	mov	x0, x17			/* exception slot */
+	mov	x29, #0
+	bl	shim_panic_dump		/* never returns */
 
 /*
  * Main Shim Entry Point
@@ -269,6 +231,19 @@ _start:
 	mov	sp, x1
 .Lstack_done:
 
+	/* M0 early proof-of-life: fill the whole panel GREEN using only registers.
+	 * This runs before any C code, FDT parsing or peripheral access. */
+	mov	x20, #0x0000
+	movk	x20, #0x8300, lsl #16		/* fb @ 0x83000000 */
+	mov	x21, #0xff00
+	movk	x21, #0xff00, lsl #32		/* two green pixels: 0x0000ff00 */
+	mov	x22, #0x2040
+	movk	x22, #0x3, lsl #16		/* 0x32040 qwords = 480*854*4/8 */
+.Learly_paint:
+	str	x21, [x20], #8
+	subs	x22, x22, #1
+	b.ne	.Learly_paint
+
 	/* 4. Set Exception Vector Base Address */
 	adr	x1, vectors
 	msr	vbar_el1, x1
@@ -291,19 +266,8 @@ _start:
 	b	do_reset
 
 do_reset:
-	mov	x2, #0x40000000
-	cmp	x21, x2
-	b.lo	reset_spin
-	/* Write recovery cookie (0x77665502) to IMEM restart_reason (0xfe87f65c) */
-	mov	x4, #0x065c
-	movk	x4, #0x0860, lsl #16		/* IMEM restart_reason @0x0860065c */
-	mov	w5, #0x5502
-	movk	w5, #0x7766, lsl #16
-	str	w5, [x4]
-	/* Write 0 to PS_HOLD (0x004ab000, from vivo.dtb restart@4ab000) */
-	mov	x1, #0xb000
-	movk	x1, #0x004a, lsl #16		/* 0x004ab000 */
-	str	wzr, [x1]
+	/* M0 diagnostic: never reset — spin so the diagnostic screen stays. */
+	b	reset_spin
 
 	/* In case reset takes a few cycles, loop wfe */
 reset_spin:

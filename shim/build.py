@@ -24,7 +24,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHIM = os.path.join(REPO, "shim")
 OUT = os.path.join(REPO, "out")
 
-SOURCES = ["start.S", "main.c", "console.c", "fdt.c", "loader.c", "sdhci.c"]
+SOURCES = ["start.S", "main.c", "console.c", "fdt.c", "loader.c", "sdhci.c", "usb_console.c"]
 CFLAGS = [
     "-O2", "-ffreestanding", "-nostdlib", "-fno-pic",
     "-mstrict-align", "-fno-stack-protector", "-mgeneral-regs-only",
