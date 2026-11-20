@@ -21,6 +21,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SECS="${1:-80}"
+# How long boot 1 runs before the op2_deadline reset fires. Must match the
+# op2_deadline value baked into the cmdline by tools/mkimages.sh.
+DEADLINE="${DEADLINE:-45}"
 OUT="${2:-out/m2-b$(date +%H%M).log}"
 B1="${B1:-out/vivo-xnu-b1.img}"
 B2="${B2:-out/vivo-xnu-b2.img}"
@@ -41,9 +44,9 @@ wait_fastboot() {
 echo "=== boot 1: $B1 ==="
 fastboot flash boot "$B1" 2>&1 | grep -E "FAILED|error" && exit 1
 fastboot reboot >/dev/null 2>&1
-echo "    running; watchdog bites at 35 s"
-sleep 45
-if ! wait_fastboot 120; then
+echo "    running; deadline reset at ${DEADLINE}s"
+sleep "$DEADLINE"
+if ! wait_fastboot 150; then
     echo "!! did not return to fastboot" >&2
     exit 2
 fi
