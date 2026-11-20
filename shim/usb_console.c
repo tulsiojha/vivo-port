@@ -411,16 +411,63 @@ static const uint8_t str3[] = { 12, 3, 'V', 0, '0', 0, '0', 0, '1', 0, 'M', 0 };
 static uint8_t line_coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };
 
 /* ---- transmit ring ------------------------------------------------------ */
-#define TX_RING 4096
+#define TX_RING 16384
+/*
+ * Bytes per bulk-IN transfer descriptor.
+ *
+ * This used to be 64 -- one max-size packet per dTD. Every packet then cost a
+ * full prime/complete round trip through the controller, so an 8 KB log needed
+ * ~128 of them and a single wedged descriptor killed the rest of the stream.
+ * A 512-byte dTD amortises the round trip eight-fold and gives the recovery
+ * path far fewer chances to be needed. The ZLT bit set on the queue head makes
+ * the controller append the zero-length packet that terminates each transfer
+ * on the host side, so the tty still sees discrete 512-byte reads.
+ */
+#define EP3_TD_MAX 512
 static char tx_ring[TX_RING];
 static volatile uint32_t tx_head, tx_tail;
+static volatile uint64_t tx_armed_at;      /* when the in-flight TD was primed */
+static volatile uint32_t tx_pending_len;   /* bytes in that TD, for recovery */
+/* Diagnostics for the dump banner: how many bus resets the controller reported,
+ * and how many bulk-IN transfers had to be reclaimed. If `rst` climbs while the
+ * replay stalls, the host is re-enumerating under us; if `rec` climbs instead,
+ * the host is simply not issuing IN tokens. */
+uint32_t usb_bus_resets;
+uint32_t usb_ep3_recovers;
 static volatile int configured;
 static volatile int tx_busy;
+
+static uint64_t usb_now(void);
+static uint64_t usb_freq(void);
+void usb_console_poll(void);
 
 void usb_putc(char c)
 {
     uint32_t next = (tx_head + 1) & (TX_RING - 1);
-    if (next == tx_tail) return;
+
+    if (next == tx_tail) {
+        /*
+         * Ring full. Silently dropping the byte is what made the loader
+         * trace arrive interleaved and truncated: the host sees a stream
+         * with holes, and the shim's own bookkeeping still claims the
+         * bytes went out. Apply brief back-pressure instead so the
+         * controller drains and the stream stays ordered.
+         *
+         * The wait is deliberately short. With a 250 ms per-byte bound the
+         * loader trace could stall the shim for long enough that the
+         * hardware watchdog fired before control ever reached XNU, which
+         * looked like "XNU wrote no breadcrumbs at all". The ring is now
+         * 16 KiB so the whole trace fits without needing to wait.
+         */
+        uint64_t deadline = usb_now() + usb_freq() / 50;  /* 20 ms */
+        while (next == tx_tail && usb_now() < deadline) {
+            usb_console_poll();
+            next = (tx_head + 1) & (TX_RING - 1);
+        }
+        if (next == tx_tail)
+            return;     /* host genuinely is not reading; drop this one */
+    }
+
     tx_ring[tx_head] = c;
     tx_head = next;
 }
@@ -500,7 +547,64 @@ static void ep3_send(const void *buf, uint32_t len)
     EP_QH(3, DIR_IN)->overlay[1] = 0;
     __asm__ volatile("dsb sy" ::: "memory");
     wr(CI_ENDPTPRIME, 1u << (3 + 16));
+    tx_armed_at = usb_now();
+    tx_pending_len = len;
     tx_busy = 1;
+}
+
+/*
+ * Recover a bulk-IN transfer that never completes.
+ *
+ * The host is free to stop issuing IN tokens at any moment -- a full tty
+ * buffer, a USB bus reset it does not tell us about, or an endpoint stall.
+ * When that happens the dTD we primed simply never retires, ENDPTCOMPLETE
+ * never sets bit (3+16), tx_busy stays 1 and the ring stops draining for
+ * good. That is what truncated every replay at a few hundred bytes: the
+ * transfer was not slow, it was dead, and no amount of extra polling
+ * helped because polling only re-arms when tx_busy is clear.
+ *
+ * Flush the endpoint, terminate the queue head and rewind the ring cursor so
+ * the stranded bytes are retried rather than lost.
+ */
+static void ep3_recover(void)
+{
+    uint64_t deadline;
+    static uint32_t rec_tail;      /* tail position of the current retry run */
+    static uint32_t rec_same;      /* consecutive recoveries at that position */
+
+    wr(CI_ENDPTFLUSH, 1u << (3 + 16));
+    deadline = usb_now() + usb_freq() / 100;        /* 10 ms */
+    while ((rd(CI_ENDPTFLUSH) & (1u << (3 + 16))) && usb_now() < deadline)
+        ;
+    wr(CI_ENDPTCOMPLETE, 1u << (3 + 16));
+
+    EP_QH(3, DIR_IN)->overlay[0] = 1;               /* dTD terminate */
+    EP_QH(3, DIR_IN)->overlay[1] = 0;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    usb_ep3_recovers++;
+
+    /*
+     * Retrying is right when the host merely skipped a beat. It is wrong when
+     * the same offset wedges four times running: at that point the host is
+     * never going to take these bytes, and rewinding forever turns a stall
+     * into an infinite loop that the deadline only just rescues. Give up on
+     * the packet and let the stream continue past it -- a hole in the log is
+     * far better than a frozen one.
+     */
+    if (tx_tail == rec_tail) {
+        rec_same++;
+    } else {
+        rec_tail = tx_tail;
+        rec_same = 1;
+    }
+
+    if (tx_pending_len) {
+        if (rec_same <= 4)
+            tx_tail = (tx_tail - tx_pending_len) & (TX_RING - 1);
+        tx_pending_len = 0;
+    }
+    tx_busy = 0;
 }
 
 /* ---- EP0 control requests ----------------------------------------------- */
@@ -783,6 +887,15 @@ void usb_console_poll(void)
         ep_enable(0, DIR_IN,  ENDPTCTRL_TYPE_CTRL);
         configured = 0;
         tx_busy = 0;
+        /*
+         * A bus reset discards whatever the controller had queued, so the
+         * in-flight TD is gone. Clear its length too, or the next ep3_recover()
+         * would rewind tx_tail by a stale count and replay the wrong bytes.
+         * The bytes it covered are lost -- unavoidable, the host dropped them --
+         * but tx_tail stays consistent with what the ring still holds.
+         */
+        tx_pending_len = 0;
+        usb_bus_resets++;
         ep0_status_in = ep0_status_out = 0;
         usb_puts("[USB] bus reset\n");
     }
@@ -804,8 +917,12 @@ void usb_console_poll(void)
                 if (ep0_status_in)
                     ep0_status_stage();
             }
-            if (done & (1u << (3 + 16)))
+            if (done & (1u << (3 + 16))) {
+                /* Retired normally: those bytes are on the wire and must not
+                 * be rewound by a later ep3_recover(). */
                 tx_busy = 0;
+                tx_pending_len = 0;
+            }
 #ifdef VIVO_USB_REMOTE_RESET
             if (done & (1u << (2 + 16))) {
                 ep2_busy = 0;
@@ -814,6 +931,12 @@ void usb_console_poll(void)
 #endif
         }
     }
+
+    /* A dTD that never retires wedges the ring permanently. Bound it: after
+     * 250 ms the host is not going to take this packet, so reclaim the
+     * endpoint and retry rather than stall the rest of the log. */
+    if (tx_busy && (usb_now() - tx_armed_at) > usb_freq() / 4)
+        ep3_recover();
 
 #ifdef VIVO_USB_REMOTE_RESET
     if (configured && !ep2_busy)
@@ -825,8 +948,16 @@ void usb_console_poll(void)
         uint32_t len = (tx_head - n) & (TX_RING - 1);
         uint32_t room = TX_RING - n;      /* never hand the controller a
                                            * buffer that wraps the ring */
+        /*
+         * td_setup() fills a single buffer pointer, so one dTD can only span
+         * the rest of its 4 KB page. A dTD that crosses the boundary would
+         * silently transfer garbage past the page end.
+         */
+        uint32_t page = 4096 - (uint32_t)((uintptr_t)&tx_ring[n] & 0xfffu);
+
         if (len > room) len = room;
-        if (len > 64) len = 64;
+        if (len > page) len = page;
+        if (len > EP3_TD_MAX) len = EP3_TD_MAX;
         ep3_send(&tx_ring[n], len);
         tx_tail = (tx_tail + len) & (TX_RING - 1);
     }
@@ -835,6 +966,24 @@ void usb_console_poll(void)
 int usb_console_ready(void)
 {
     return configured;
+}
+
+/*
+ * Packed transmit state for the replay's closing diagnostic:
+ *   bit0      configured
+ *   bit1      tx_busy (a descriptor is still armed)
+ *   bits2..15 tx_head
+ *   bits16..29 tx_tail
+ *
+ * When a replay truncates, the difference between "the ring is full because
+ * nothing is retiring" and "the ring is empty because we ran out of time" is
+ * the whole diagnosis, and neither is visible from the byte count alone.
+ */
+uint32_t usb_tx_state(void)
+{
+    return (configured ? 1u : 0u) | (tx_busy ? 2u : 0u) |
+           (((uint32_t)tx_head & 0x3fffu) << 2) |
+           (((uint32_t)tx_tail & 0x3fffu) << 16);
 }
 
 /* ---- boot-time log dump -------------------------------------------------- */
@@ -892,7 +1041,16 @@ uint32_t usb_console_write(const char *s, uint32_t n, uint32_t timeout_ms)
         }
         tx_ring[tx_head] = s[i++];
         tx_head = (tx_head + 1) & (TX_RING - 1);
-        usb_console_poll();
+        /*
+         * Poll every 64 bytes, not every byte. usb_console_poll() walks the
+         * queue heads and touches several uncached controller registers, so
+         * polling per byte made the replay crawl at a few dozen bytes a
+         * second -- an 8 KB kernel log never finished arriving before the
+         * watchdog. 64 bytes is one max-size bulk packet, so the ring is
+         * drained at the same granularity the wire uses.
+         */
+        if ((i & 0x3F) == 0)
+            usb_console_poll();
     }
 
     usb_console_flush(1000);

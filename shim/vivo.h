@@ -28,6 +28,20 @@
  * shim so a previous wrapped XNU log is decoded correctly. */
 #define VIVO_RAMOOPS_DATA_SIZE  260000UL
 
+/* Early-boot breadcrumb cell shared with XNU's osfmk/arm64/start.s.
+ *
+ * Must satisfy two constraints at once:
+ *   - inside the window XNU's bootstrap tables map, physBase..physBase+memSize,
+ *     or the store faults the instant the MMU comes on;
+ *   - away from the kernel image and from the pmap's bootstrap structures.
+ * A cell at 0x90b00000 satisfied only the first: XNU overwrote it with code
+ * once it got going, which made a working MMU look like a dead one. This one
+ * sits in the last mapped 2 MB block, ~750 MB above the kernel image.
+ *
+ * XNU accesses the same cell through the kernel mapping as
+ * 0xfffffff034d00000 (virtBase + 0x2ed00000). */
+#define VIVO_BC_PA              0x90000000UL
+
 /* ---- Continuous splash framebuffer ------------------------------------ */
 #define VIVO_FB_BASE            0x83000000UL    /* cont_splash_mem */
 #define VIVO_FB_WIDTH           480

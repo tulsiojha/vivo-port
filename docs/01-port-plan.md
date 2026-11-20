@@ -5,7 +5,26 @@ the template. Each milestone has an exit criterion that must be observed on
 hardware before the next one starts. No flashing of modem/persist/boot
 partitions; use `fastboot boot` where possible.
 
-## M0 — AArch64 entry + visible shim diagnostics ← current gate
+## Status (2026-11-20)
+
+M0, M1 and M2 are closed and observed on hardware. The kernel completes
+`kernel_bootstrap` and all of `bsd_init`, mounts a root filesystem, and runs a
+PID 1 in userspace:
+
+```
+BSD root: md0, major 2, minor 0
+hfs: mounted root on device b(2, 0)
+VM Swap Subsystem is ON
+load_init_program: attempting to load /sbin/launchd
+VIVO: userspace alive, pid 1
+PROC_EXIT: pid=1[launchd] rv=0x0 (sig 0, exit 0)
+```
+
+The PID 1 above is a 16 KB probe (`tools/vivo-init.S`), not launchd — it proves
+the exec path, VFS, HFS+ and console plumbing work, and nothing more. Root is a
+ramdisk (`rd=md0`) rather than eMMC; see M3 for why and what is left.
+
+## M0 — AArch64 entry + visible shim diagnostics ← done
 
 **Question:** does stock MSM8916 LK perform the AArch32→AArch64 SMC switch
 for an image with the ARM64 Linux header?
@@ -56,6 +75,18 @@ panel (e.g. `Darwin Kernel Version 18.7.0`), not just the shim banner.
 platform/interrupt panic; timer tick logs at 10 ms.
 
 ## M3 — storage and root filesystem
+
+**Interim gate (done): ramdisk root.** Getting a filesystem mounted before any
+eMMC work separates filesystem bugs from storage-driver bugs — an HFS failure
+on a ramdisk would have failed identically on eMMC, and would have been
+misattributed to the driver. `tools/mkpayload.py --ramdisk IMG` already
+supported this: it appends the image after the kernel, extends `kernel_end`,
+and adds a `RAMDisk` property to `/chosen/memory-map`, which
+`IOFindBSDRoot` turns into `/dev/md0`. Because the shim sets
+`topOfKernelData` above the ADT and the ramdisk sits below it, the region is
+reserved from XNU's free-page range with no extra work. Boot with `rd=md0`.
+
+Remaining for this milestone:
 
 - Adapt `bsd/dev/op2_emmc.c` → `msm8916_emmc.c`: base `0x7824900`,
   CMD18 multi-block reads, CMD12 abort, retries.

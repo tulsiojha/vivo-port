@@ -13,10 +13,13 @@
 extern void usb_console_init(void);
 extern void usb_console_poll(void);
 extern void usb_puts(const char *s);
+extern void usb_putc(char c);
 extern void usb_hex(uint64_t v, int digits);
 extern void usb_console_flush(uint32_t timeout_ms);
 extern uint32_t usb_console_write(const char *s, uint32_t n, uint32_t timeout_ms);
 extern int usb_console_ready(void);
+extern uint32_t usb_tx_state(void);
+extern uint32_t usb_bus_resets, usb_ep3_recovers;
 extern uint32_t usb_probe_state(uint32_t ms);
 extern uint32_t usb_probe_mimic(void);
 extern void usb_screen_dump(void);
@@ -43,6 +46,11 @@ extern void (*usb_cmd_hook)(char);
 
 #define RAMOOPS_CONSOLE	VIVO_RAMOOPS_BASE
 #define RAMOOPS_SIG	0x43474244U
+
+/* Scratch word just past the ring. Whatever a boot leaves here survives the
+ * reset, so the next boot can report how far the previous replay got even if
+ * the transfer itself died. */
+#define VIVO_SCRATCH	(VIVO_RAMOOPS_BASE + VIVO_RAMOOPS_SIZE - 16)
 
 /* Last stage reached, shown by the exception dump so a single photo tells us
  * exactly where execution stopped. Non-static: start.S reads it by symbol. */
@@ -82,6 +90,13 @@ struct persistent_ram_buffer {
 
 int is_qemu = 0;
 
+/* When set, everything written to the persistent ring is also pushed to the
+ * USB console as it happens. The ring alone can only tell us where execution
+ * STOPPED (the tail freezes); a live mirror shows the stop while the WDT is
+ * still counting down, and distinguishes "hung here" from "reset here". */
+int shim_usb_echo = 0;
+static uint32_t usb_echo_n;
+
 static void ramoops_init(void)
 {
 	if (is_qemu) return;
@@ -96,6 +111,11 @@ void ramoops_putc(char c)
 	if (is_qemu) {
 		*(volatile uint32_t *)0x09000000UL = (uint32_t)(unsigned char)c;
 		return;
+	}
+	if (shim_usb_echo) {
+		usb_putc(c);
+		if ((usb_echo_n++ & 0x3F) == 0)
+			usb_console_poll();
 	}
 	volatile struct persistent_ram_buffer *buf = (volatile void *)RAMOOPS_CONSOLE;
 	uint32_t sz = buf->size;
@@ -115,6 +135,15 @@ void ramoops_puts(const char *s)
 {
 	while (*s)
 		ramoops_putc(*s++);
+}
+
+/* Bytes currently in the persistent record. The loader stores this at the
+ * moment it hands off, so the next boot can replay just the kernel's part. */
+uint32_t ramoops_size(void)
+{
+	if (is_qemu)
+		return 0;
+	return ((volatile struct persistent_ram_buffer *)RAMOOPS_CONSOLE)->size;
 }
 
 void ramoops_hex(uint64_t v, int digits)
@@ -244,7 +273,45 @@ static void dump_prev_ramoops(void)
 			usb_console_poll();
 	}
 
-	usb_puts("\r\n===== PREVIOUS RAMOOPS =====\r\n");
+	/* Being "configured" is not the same as the host having opened the
+	 * tty. Without this settle the first few hundred bytes go into a void
+	 * and the host's first read begins mid-line, which is exactly how the
+	 * breadcrumb readout kept getting lost. */
+	{
+		uint64_t f = boot_freq();
+		uint64_t t0 = boot_now();
+		while (boot_now() - t0 < 5 * f)
+			usb_console_poll();
+	}
+
+	/* Breadcrumbs first: this is the one datum we cannot afford to lose,
+	 * and everything printed after it competes with the loader trace for
+	 * the transmit ring. See VIVO_BC_PA for the cell choice. */
+	{
+		volatile uint64_t *bc = (volatile uint64_t *)VIVO_BC_PA;
+		volatile uint64_t *ph = (volatile uint64_t *)(VIVO_BC_PA + 0x38);
+		volatile uint64_t *old = (volatile uint64_t *)0x90B00000UL;
+
+		/*
+		 * One line, deliberately. The breadcrumb readout is the datum
+		 * that matters and a short single line survives the USB path
+		 * intact, whereas a second line printed right after it was
+		 * repeatedly dropped. "ph" is early/late/keb: the per-phase
+		 * slots from osfmk/arm/vivo_bc.h.
+		 */
+		usb_puts("BC tag "); usb_hex(bc[0], 4);
+		usb_puts(" ph "); usb_hex((uint32_t)ph[0], 4);
+		usb_puts("/"); usb_hex((uint32_t)ph[1], 4);
+		usb_puts("/"); usb_hex((uint32_t)ph[2], 4);
+		usb_puts(" args "); usb_hex(bc[1], 16);
+		usb_puts(" sp "); usb_hex(bc[6], 16);
+		usb_puts(" j "); usb_hex(bc[3], 4);
+		usb_puts(" old "); usb_hex(old[0], 16);
+		usb_puts("\r\n");
+		usb_console_flush(2000);
+	}
+
+	usb_puts("===== PREVIOUS RAMOOPS =====\r\n");
 	usb_puts("phy "); usb_hex(usb_phy_id, 8);
 	usb_puts(usb_console_ready() ? " host=up\r\n" : " host=NO-ENUM\r\n");
 	usb_console_flush(1000);
@@ -261,19 +328,114 @@ static void dump_prev_ramoops(void)
 	usb_puts("\r\n");
 	usb_console_flush(1000);
 
-	/* Oldest -> newest. An unwrapped ring is linear; once it filled, the
-	 * next byte overwrote the oldest, which 'start' points at. */
+	/* Report where the *previous* replay stopped. A value below sz means the
+	 * transfer died there rather than the log being short. */
+	usb_puts("prev_dump ");
+	usb_hex(*(volatile uint32_t *)VIVO_SCRATCH, 8);
+	usb_puts("\r\n");
+	usb_console_flush(500);
+	*(volatile uint32_t *)VIVO_SCRATCH = 0;
+
+	/* Oldest -> newest. An unwrapped ring is linear, so follow the live
+	 * write cursor: if the shim faults while replaying, the panic text it
+	 * appends lands in the ring and is streamed too. */
+	uint32_t dumped = 0;
+
 	if (sz < cap) {
-		usb_dump_bytes(data, sz);
+		uint32_t off = 0;
+		uint32_t stall = 0;
+
+		/*
+		 * The persistent log holds the shim's own boot trace followed by
+		 * everything XNU's ramoops console wrote. Pushing all of it costs
+		 * more time than the boot has, and the interesting half is the
+		 * kernel's, so start at the offset the loader recorded at handoff
+		 * (bc[11], see loader.c).
+		 */
+		{
+			uint32_t xoff = (uint32_t)*(volatile uint64_t *)(VIVO_BC_PA + 0x58);
+			if (xoff > 0 && xoff < sz) {
+				usb_puts("--- kernel log starts at "); usb_hex(xoff, 8);
+				usb_puts(" ---\r\n");
+				off = xoff;
+			}
+		}
+		while (off < cap) {
+			uint32_t live = buf->size;
+			uint32_t chunk, w;
+			if (live > cap)
+				live = cap;
+			if (off >= live)
+				break;
+			chunk = live - off;
+			/* 512 bytes per call: usb_console_write() ends with a bounded
+			 * drain, so a 64-byte chunk size meant one drain per 64 bytes
+			 * and the whole replay ran at a few dozen bytes a second. */
+			if (chunk > 512)
+				chunk = 512;
+			w = usb_console_write(data + off, chunk, 4000);
+			if (w == 0) {
+				/*
+				 * Abandoning the record on the first empty transfer is
+				 * what made every replay stop at the same ~0x300 bytes
+				 * and look like the loader died mid-line. The host's
+				 * reader does hiccup; retry a bounded number of times
+				 * before concluding the wire really is gone.
+				 */
+				if (++stall < 40)
+					continue;
+				break;
+			}
+			stall = 0;
+			off += w;
+			*(volatile uint32_t *)VIVO_SCRATCH = off;
+		}
+		dumped = off;
+		*(volatile uint32_t *)VIVO_SCRATCH = off;
 	} else {
 		if (st >= cap)
 			st = 0;
 		usb_dump_bytes(data + st, cap - st);
 		usb_dump_bytes(data, st);
+		dumped = cap;
 	}
 
 	usb_puts("\r\n===== END PREVIOUS RAMOOPS =====\r\n");
+	usb_puts("dump_end "); usb_hex(dumped, 8);
+	usb_puts(" of ");      usb_hex(sz, 8);
+	usb_puts(dumped == sz ? " COMPLETE\r\n" : " TRUNCATED\r\n");
+	/*
+	 * Why it stopped, in one line: `tx` is usb_tx_state() -- bit0 configured,
+	 * bit1 tx_busy, then tx_head and tx_tail as 14-bit ring cursors. `rst`
+	 * counts bus resets seen by the controller, `rec` counts bulk-IN
+	 * transfers that had to be reclaimed. A stalled replay with rst climbing
+	 * means the host is re-enumerating underneath us; with rec climbing and
+	 * rst flat it means the host simply stopped issuing IN tokens.
+	 */
+	{
+		uint32_t tx = usb_tx_state();
+		usb_puts("tx ");  usb_hex(tx, 8);
+		usb_puts(" rst "); usb_hex(usb_bus_resets, 8);
+		usb_puts(" rec "); usb_hex(usb_ep3_recovers, 8);
+		usb_puts("\r\n");
+	}
 	usb_console_flush(3000);
+
+	/*
+	 * Hold here and keep polling.
+	 *
+	 * The replay image does not need to reach XNU, and the controller can
+	 * only retire one bulk packet at a time: returning to the loader now
+	 * leaves the tail of the record stranded in the transmit ring, which is
+	 * why a fast dump delivered only its first hundred bytes. Poll for a
+	 * fixed window so the wire can catch up.
+	 */
+	{
+		uint64_t f = boot_freq();
+		uint64_t t0 = boot_now();
+		while (boot_now() - t0 < 25 * f)
+			usb_console_poll();
+	}
 }
 #endif /* VIVO_DUMP_PREV_RAMOOPS */
 
@@ -354,6 +516,26 @@ __attribute__((noreturn)) void shim_panic_dump(uint64_t slot, uint64_t esr,
 	__asm__ volatile("mrs %0, spsr_el1" : "=r"(spsr));
 	__asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
 
+	/* The panel is frozen at handoff (LK stops MDP/DSI), so the framebuffer
+	 * dump below is decoration. The ring is the channel that survives a
+	 * reset, so put the whole architectural fault state there as text. */
+	ramoops_puts("\n[SHIM] EXCEPTION slot=");
+	ramoops_hex(slot, 1);
+	ramoops_puts(" el=");
+	ramoops_hex(el >> 2, 1);
+	ramoops_puts(" stage=");
+	ramoops_puts(shim_stage);
+	ramoops_puts("\n  ESR=0x");
+	ramoops_hex(esr, 16);
+	ramoops_puts(" FAR=0x");
+	ramoops_hex(far, 16);
+	ramoops_puts("\n  ELR=0x");
+	ramoops_hex(elr, 16);
+	ramoops_puts(" SPSR=0x");
+	ramoops_hex(spsr, 16);
+	ramoops_puts("\n");
+	usb_console_flush(2000);
+
 	con_clear(RED);
 	con_str("PANIC", "VIVO SHIM EXCEPTION");
 	con_str("STAGE", shim_stage);
@@ -363,7 +545,6 @@ __attribute__((noreturn)) void shim_panic_dump(uint64_t slot, uint64_t esr,
 	con_hex("ELR", elr);
 	con_hex("SPSR", spsr);
 	con_str("EL", (el >> 2) == 1 ? "EL1" : (el >> 2) == 2 ? "EL2" : "EL0/3");
-	ramoops_puts("[SHIM] EXCEPTION: see framebuffer dump.\n");
 	/* Timing readout: reset after 2 s so the logo duration proves an
 	 * exception happened (the panel itself never repaints). */
 	{
@@ -408,6 +589,9 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	/* QEMU lives in 0x40000000..0x4fffffff; the real device enters at
 	 * 0x80080000 and must NOT be mistaken for QEMU. */
 	is_qemu = (entry_pc >= 0x40000000UL && entry_pc < 0x50000000UL);
+	/* Mirror the ring to USB from the very first byte. A fault during the
+	 * replay then announces itself live instead of freezing silently. */
+	shim_usb_echo = 1;
 #ifdef VIVO_DUMP_PREV_RAMOOPS
 	/* Must run before ramoops_init() resets the header. */
 	dump_prev_ramoops();
