@@ -19,3 +19,6 @@ __pycache__/
 # XNU build log and local tool symlinks
 build-msm8916.log
 tools/bin/
+
+# Project memory / session data
+.workbuddy-ai/

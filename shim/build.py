@@ -35,10 +35,24 @@ M0_SEC = os.environ.get("VIVO_M0_SEC")
 if M0_SEC:
     CFLAGS.append(f"-DM0_POWEROFF_SEC={M0_SEC}")
 M0_OFF = os.environ.get("VIVO_M0_POWEROFF")
-if M0_OFF is not None:
-    CFLAGS.append(f"-DM0_POWEROFF={M0_OFF}")
 if os.environ.get("VIVO_SKIP_SDHCI"):
     CFLAGS.append("-DSKIP_SDHCI_PROBE=1")
+if os.environ.get("VIVO_DUMP_RAMOOPS"):
+    CFLAGS.append("-DVIVO_DUMP_PREV_RAMOOPS=1")
+if os.environ.get("VIVO_USB_PHY_TIMING"):
+    CFLAGS.append("-DVIVO_USB_PHY_TIMING=1")
+if os.environ.get("VIVO_USB_PROBE"):
+    CFLAGS.append("-DVIVO_USB_PROBE=1")
+if os.environ.get("VIVO_USB_SCREEN"):
+    CFLAGS.append("-DVIVO_USB_SCREEN=1")
+if os.environ.get("VIVO_USB_SKIP_PHY_POR"):
+    CFLAGS.append("-DVIVO_USB_SKIP_PHY_POR=1")
+if os.environ.get("VIVO_USB_CORE_ONLY"):
+    CFLAGS.append("-DVIVO_USB_CORE_ONLY=1")
+if os.environ.get("VIVO_USB_HOLD"):
+    CFLAGS.append("-DVIVO_USB_HOLD=1")
+if os.environ.get("VIVO_USB_REMOTE_RESET"):
+    CFLAGS.append("-DVIVO_USB_REMOTE_RESET=1")
 if os.environ.get("VIVO_DIAG_PROGRESS"):
     CFLAGS.append("-DVIVO_DIAG_PROGRESS=1")
 if os.environ.get("VIVO_SKIP_LOADER"):
@@ -80,6 +94,13 @@ def main():
     ap.add_argument("--output", default="out/vivo-m0.img")
     ap.add_argument("--dtb", default=os.path.join(REPO, "vivo.dtb"))
     args = ap.parse_args()
+
+    # main.c deliberately defaults to the M0 power-off proof.  Keep that
+    # safe diagnostic behaviour for a no-payload build, but select the
+    # normal loader path automatically when a payload is supplied.  An
+    # explicit environment setting always wins for diagnostic experiments.
+    m0_poweroff = M0_OFF if M0_OFF is not None else (0 if args.payload else 1)
+    CFLAGS.append(f"-DM0_POWEROFF={m0_poweroff}")
 
     # M1 payload embedded in the kernel blob at a fixed offset past the DTB.
     # LK demonstrably loads the whole kernel blob at 0x80080000 (the shim

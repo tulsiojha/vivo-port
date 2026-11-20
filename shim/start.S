@@ -230,6 +230,10 @@ _start:
 	add	x1, x21, #0x00380000
 	mov	sp, x1
 .Lstack_done:
+	/* x21 carries the real Entry PC, but the early paint below reuses x21 as
+	 * the fill colour. Keep a copy in x24 (otherwise the banner prints the
+	 * colour value 0x0000FF000000FF00 as the entry PC). */
+	mov	x24, x21
 
 	/* M0 early proof-of-life: fill the whole panel GREEN using only registers.
 	 * This runs before any C code, FDT parsing or peripheral access. */
@@ -259,7 +263,7 @@ _start:
 
 2:	/* 6. Call C entry point with FDT pointer in x0, actual Entry PC in x1 */
 	mov	x0, x19
-	mov	x1, x21
+	mov	x1, x24			/* real Entry PC, preserved across the paint */
 	bl	shim_main
 
 	/* 7. If shim_main ever returns, reset */

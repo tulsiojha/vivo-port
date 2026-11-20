@@ -23,6 +23,10 @@
 /* Persistent log buffer (1 MiB below top of DRAM). */
 #define VIVO_RAMOOPS_BASE       0xbff00000UL
 #define VIVO_RAMOOPS_SIZE       0x00040000UL    /* 256 KiB used */
+/* XNU's persistent serial driver intentionally leaves the final 2 KiB of
+ * this region alone for its diagnostics. Keep this exact geometry in the
+ * shim so a previous wrapped XNU log is decoded correctly. */
+#define VIVO_RAMOOPS_DATA_SIZE  260000UL
 
 /* ---- Continuous splash framebuffer ------------------------------------ */
 #define VIVO_FB_BASE            0x83000000UL    /* cont_splash_mem */
@@ -37,8 +41,9 @@
 #define VIVO_TLMM_SDC1_CTL      0xfd512044UL    /* VERIFY: MSM8994 value */
 #define VIVO_UART_BASE          0x78b00000UL    /* ttyHSL0, msm-lsuart */
 #define VIVO_USB_BASE           0x78d9000UL     /* ChipIdea HSUSB */
+#define VIVO_GCC_BASE           0x1800000UL     /* GCC (USB clocks/resets) */
 
-#define VIVO_WDT_BASE           0xf9017000UL    /* UNUSED unless wdt=1; VERIFY */
+#define VIVO_WDT_BASE           0x0b017000UL    /* qcom,msm-watchdog (vivo.dtb) */
 
 /* DTB-derived (vivo.dtb):
  *   qcom,msm-imem@8600000 / restart_reason@65c  -> 0x0860065c
