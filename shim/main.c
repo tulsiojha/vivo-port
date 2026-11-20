@@ -740,6 +740,42 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	ramoops_hex(__builtin_bswap32(fdt_magic), 8);
 	ramoops_puts("\n");
 	con_hex("FDTmagic", __builtin_bswap32(fdt_magic));
+
+	/*
+	 * CPU feature ID registers, read here at EL1 before XNU runs.
+	 *
+	 * dyld/launchd died on AESE/AESMC (0x4e284887 / 0x4e2868e7), the ARMv8
+	 * crypto extensions. AESE is a SIMD instruction, so an undefined-
+	 * instruction trap on it means either the AES extension is absent or
+	 * userspace FP/SIMD access is not enabled. ID_AA64ISAR0_EL1 settles it:
+	 *   bits 7:4   AES      (0 = not implemented, 1 = AESE/AESD, 2 = +PMULL)
+	 *   bits 11:8  SHA1
+	 *   bits 15:12 SHA2
+	 *   bits 19:16 CRC32
+	 * ID_AA64PFR0_EL1 bits 19:16 is AdvSIMD, 23:20 is FP.
+	 */
+	{
+		uint64_t isar0, pfr0;
+		__asm__ volatile("mrs %0, ID_AA64ISAR0_EL1" : "=r"(isar0));
+		__asm__ volatile("mrs %0, ID_AA64PFR0_EL1" : "=r"(pfr0));
+		ramoops_puts("  ID_AA64ISAR0    : 0x");
+		ramoops_hex(isar0, 16);
+		ramoops_puts(" AES=");
+		ramoops_hex((isar0 >> 4) & 0xF, 1);
+		ramoops_puts(" SHA1=");
+		ramoops_hex((isar0 >> 8) & 0xF, 1);
+		ramoops_puts(" SHA2=");
+		ramoops_hex((isar0 >> 12) & 0xF, 1);
+		ramoops_puts(" CRC=");
+		ramoops_hex((isar0 >> 16) & 0xF, 1);
+		ramoops_puts("\n  ID_AA64PFR0     : 0x");
+		ramoops_hex(pfr0, 16);
+		ramoops_puts(" FP=");
+		ramoops_hex((pfr0 >> 20) & 0xF, 1);
+		ramoops_puts(" SIMD=");
+		ramoops_hex((pfr0 >> 16) & 0xF, 1);
+		ramoops_puts("\n");
+	}
 #ifdef VIVO_STOP_AFTER_FDT
 	shim_stage = "AFTER-FDT";
 	poweroff_after(3);
