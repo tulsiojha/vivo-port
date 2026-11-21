@@ -21,9 +21,13 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SECS="${1:-80}"
-# How long boot 1 runs before the op2_deadline reset fires. Must match the
-# op2_deadline value baked into the cmdline by tools/mkimages.sh.
-DEADLINE="${DEADLINE:-45}"
+# How long boot 1 runs before the op2_maxboot cap fires. Must match the
+# op2_maxboot value baked into the cmdline by tools/mkimages.sh.
+DEADLINE="${DEADLINE:-305}"
+# How long to wait for the device to come back to fastboot after boot 1. The
+# reset is triggered by the op2_maxboot cap, so this only has to cover the
+# reset + LK enumeration.
+FBWAIT="${FBWAIT:-180}"
 OUT="${2:-out/m2-b$(date +%H%M).log}"
 B1="${B1:-out/vivo-xnu-b1.img}"
 B2="${B2:-out/vivo-xnu-b2.img}"
@@ -41,12 +45,34 @@ wait_fastboot() {
     return 1
 }
 
+# Flash the boot partition and verify the transfer really completed.
+#
+# The old form was `fastboot flash ... | grep FAILED && exit 1`, which is
+# inverted under `set -o pipefail`: the pipeline reports fastboot's non-zero
+# status even when grep matched, so the guard never fired and the script
+# happily continued after a failed write (B41).
+flash_boot() {
+    local img="$1" out
+    out=$(fastboot flash boot "$img" 2>&1)
+    printf '%s\n' "$out" | sed 's/^/    /'
+    if printf '%s\n' "$out" | grep -q "FAILED"; then
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -q "Finished" || return 1
+    return 0
+}
+
+if ! wait_fastboot 60; then
+    echo "!! device not in fastboot" >&2
+    exit 4
+fi
+
 echo "=== boot 1: $B1 ==="
-fastboot flash boot "$B1" 2>&1 | grep -E "FAILED|error" && exit 1
+flash_boot "$B1" || { echo "!! flash failed" >&2; exit 1; }
 fastboot reboot >/dev/null 2>&1
-echo "    running; deadline reset at ${DEADLINE}s"
+echo "    running; hard cap at ${DEADLINE}s"
 sleep "$DEADLINE"
-if ! wait_fastboot 150; then
+if ! wait_fastboot "$FBWAIT"; then
     echo "!! did not return to fastboot" >&2
     exit 2
 fi
@@ -56,9 +82,13 @@ echo "=== boot 2: $B2, capturing ${SECS}s ==="
 python3 tools/m2-capture.py "$SECS" "$OUT" >/dev/null 2>&1 &
 CAP=$!
 sleep 2
-fastboot flash boot "$B2" 2>&1 | grep -E "FAILED|error" && { kill $CAP 2>/dev/null; exit 1; }
+if ! flash_boot "$B2"; then
+    kill "$CAP" 2>/dev/null
+    echo "!! flash failed" >&2
+    exit 1
+fi
 fastboot reboot >/dev/null 2>&1
-wait $CAP 2>/dev/null
+wait "$CAP" 2>/dev/null
 
 SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)
 echo "=== captured $SZ bytes -> $OUT ==="

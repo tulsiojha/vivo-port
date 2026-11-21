@@ -17,7 +17,7 @@ KERNEL="${KERNEL:-xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm
 ADT="${ADT:-out/vivo.adt}"
 PAYLOAD="out/payload-xnu.bin"
 
-CMDLINE='-v debug=0x14e serial=3 cpus=1 keepsyms=1 op2_deadline=120 op2_top=10 rd=emmcroot0 emmcroot=system'
+CMDLINE='-v debug=0x14e serial=3 cpus=1 keepsyms=1 op2_deadline=120 op2_maxboot=300 op2_top=10 rd=emmcroot0 emmcroot=system emmcrw=1'
 
 [[ -f "$KERNEL" ]] || { echo "missing kernel $KERNEL" >&2; exit 1; }
 [[ -f "$ADT" ]]    || { echo "missing adt $ADT" >&2; exit 1; }
