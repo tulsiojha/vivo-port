@@ -212,6 +212,25 @@ else
         exit 2
     fi
     echo "=== boot 1 done, device in fastboot ==="
+
+    # Re-enumerate the USB stack before the second flash.
+    #
+    # B156 lost a full 200 s boot to this: the boot-1 flash took, boot 1 ran
+    # its full cap and reset into fastboot, and then the boot-2 write died
+    # with e00002ed on the very first "Sending 'boot'". fb_healthy() cannot
+    # catch it -- getvar is a bulk read, and reads keep working when writes
+    # do not -- so the only symptom is a dead write after the expensive part
+    # of the cycle has already been paid for.
+    #
+    # "fastboot reboot-bootloader" resets LK back into fastboot, which
+    # re-enumerates the device without touching DRAM: the ramoops ring is a
+    # reserved region at the top of physical memory and survives a warm
+    # reset, so only a power cycle clears it. REBOOT_BL=0 skips this.
+    if [[ "${REBOOT_BL:-1}" == "1" ]]; then
+        echo "    re-enumerating USB before boot 2"
+        fastboot_timeout 20 reboot-bootloader >/dev/null 2>&1 || true
+        wait_fastboot 60 || echo "    (no fastboot after reboot-bootloader; trying anyway)"
+    fi
 fi
 
 echo "=== boot 2: $B2, capturing ${SECS}s ==="
@@ -219,9 +238,17 @@ python3 tools/m2-capture.py "$SECS" "$OUT" >/dev/null 2>&1 &
 CAP=$!
 sleep 2
 if ! flash_boot "$B2"; then
-    kill "$CAP" 2>/dev/null
-    echo "!! flash failed" >&2
-    exit 1
+    # One retry after a pause. The wedge above is often just the device
+    # still settling after the reset; the health check passes but the first
+    # bulk write fails. A second attempt on a quiet endpoint has succeeded
+    # before, and it is far cheaper than re-running the 200 s boot 1.
+    echo "    retrying the flash once after a pause" >&2
+    sleep 8
+    if ! flash_boot "$B2"; then
+        kill "$CAP" 2>/dev/null
+        echo "!! flash failed" >&2
+        exit 1
+    fi
 fi
 wait_leave_fastboot 3 || echo "!! boot 2 may not have started" >&2
 wait "$CAP" 2>/dev/null
