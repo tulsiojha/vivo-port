@@ -38,7 +38,25 @@ SDHCI, SDHCI_SIZE = 0x07824900, 0x1a0
 SDHCI_CORE, SDHCI_CORE_SIZE = 0x07824000, 0x800
 
 TIMEBASE = 19200000  # 19.2 MHz generic timer
-VTIMER_INTID = 19    # Qualcomm PPI 3 (virt) = 16 + 3 = 19
+# PPI 4 = 16 + 4 = 20: the non-secure EL1 *virtual* timer.
+#
+# This must match the register the kernel actually arms. Every decrementer
+# path in this port writes CNTV_TVAL_EL0 (op2_vtimer_set_decrementer,
+# op2_vtimer_get_decrementer, and the ISR's re-arm), so the interrupt line
+# has to be the virtual timer's.
+#
+# It was 19 for several rounds. On MSM8916 PPI 3 (intid 19) is the non-secure
+# *physical* timer -- the DT timer node is <1 2>, <1 3>, <1 4>, <1 1>, i.e.
+# intid 18/19/20/17. The result was a silent, total loss of timekeeping: the
+# virtual timer expired and left its interrupt pending on intid 20, which was
+# never enabled, while intid 19 fired only from leftover LK state and then
+# stopped. B74 shows the signature -- "timer tick" reaching 10 and never 100,
+# the probe thread never waking from IOSleep, and the boot appearing to hang
+# at t=20 s.
+#
+# The OnePlus 2 reference (tools/mkadt.py there) uses 20 with the same CNTV
+# code; this is the constant that drifted when the port was adapted.
+VTIMER_INTID = 20
 
 # QEMU virt (-M virt -cpu cortex-a57): GICv2 / CNTFRQ
 QEMU_GICD, QEMU_GICD_SIZE = 0x08000000, 0x10000
