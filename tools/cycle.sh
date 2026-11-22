@@ -165,6 +165,21 @@ flash_boot() {
     return 0
 }
 
+# Flash with one retry.
+#
+# The e00002ed write failure is transient and is not confined to the second
+# flash in a session: B157 hit it on the *first* flash of a fresh session,
+# right after the previous cycle left the device sitting in fastboot. A retry
+# after a pause succeeded in B156 and is far cheaper than giving up, which
+# costs a re-plug plus a whole boot.
+flash_boot_retry() {
+    local img="$1"
+    flash_boot "$img" && return 0
+    echo "    retrying the flash once after a pause" >&2
+    sleep 8
+    flash_boot "$img"
+}
+
 # Confirm the device actually left fastboot after "fastboot reboot".
 #
 # B49 lost a whole boot to this: "fastboot reboot" returned success but the
@@ -203,7 +218,7 @@ if [[ "$BOOT2_ONLY" == "1" ]]; then
     echo "    (valid only if the phone was re-plugged, not power cycled)"
 else
     echo "=== boot 1: $B1 ==="
-    flash_boot "$B1" || { echo "!! flash failed" >&2; exit 1; }
+    flash_boot_retry "$B1" || { echo "!! flash failed" >&2; exit 1; }
     wait_leave_fastboot 3 || { echo "!! boot 1 never started" >&2; exit 1; }
     echo "    running; hard cap at ${DEADLINE}s"
     sleep "$DEADLINE"
@@ -237,18 +252,10 @@ echo "=== boot 2: $B2, capturing ${SECS}s ==="
 python3 tools/m2-capture.py "$SECS" "$OUT" >/dev/null 2>&1 &
 CAP=$!
 sleep 2
-if ! flash_boot "$B2"; then
-    # One retry after a pause. The wedge above is often just the device
-    # still settling after the reset; the health check passes but the first
-    # bulk write fails. A second attempt on a quiet endpoint has succeeded
-    # before, and it is far cheaper than re-running the 200 s boot 1.
-    echo "    retrying the flash once after a pause" >&2
-    sleep 8
-    if ! flash_boot "$B2"; then
-        kill "$CAP" 2>/dev/null
-        echo "!! flash failed" >&2
-        exit 1
-    fi
+if ! flash_boot_retry "$B2"; then
+    kill "$CAP" 2>/dev/null
+    echo "!! flash failed" >&2
+    exit 1
 fi
 wait_leave_fastboot 3 || echo "!! boot 2 may not have started" >&2
 wait "$CAP" 2>/dev/null
