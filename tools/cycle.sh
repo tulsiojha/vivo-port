@@ -3,6 +3,14 @@
 #
 #   tools/cycle.sh [capture_seconds] [outfile]
 #
+#   BOOT2_ONLY=1 tools/cycle.sh [capture_seconds] [outfile]
+#       Skip boot 1 and only replay the ring left by a previous boot 1.
+#       Use this when boot 1 already ran to its cap but boot 2's flash failed:
+#       the ring lives in RAM, so as long as the phone was not POWER CYCLED
+#       (a USB re-plug is fine -- it does not cut battery power) the 600 s
+#       boot-1 run does not have to be repeated. Turns a 10-minute cycle into
+#       about two minutes.
+#
 # There are TWO boot images on purpose:
 #
 #   out/vivo-xnu-b1.img  built WITHOUT VIVO_DUMP_RAMOOPS -- the shim skips the
@@ -21,8 +29,12 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SECS="${1:-80}"
-# How long boot 1 runs before the op2_maxboot cap fires. Must match the
-# op2_maxboot value baked into the cmdline by tools/mkimages.sh.
+# How long boot 1 runs before the op2_maxboot cap fires. This must be >= the
+# op2_maxboot baked into the cmdline by tools/mkimages.sh (currently 300), plus
+# a few seconds of margin: if it is shorter, we poll for fastboot on a device
+# that has not reset yet and the whole cycle fails. It was 125 back when the cap
+# was 120; the cap is now 300 because SpringBoard needs the time to page the
+# dyld cache in over 512-byte PIO reads (see the note in mkimages.sh).
 DEADLINE="${DEADLINE:-305}"
 # How long to wait for the device to come back to fastboot after boot 1. The
 # reset is triggered by the op2_maxboot cap, so this only has to cover the
@@ -31,6 +43,7 @@ FBWAIT="${FBWAIT:-180}"
 OUT="${2:-out/m2-b$(date +%H%M).log}"
 B1="${B1:-out/vivo-xnu-b1.img}"
 B2="${B2:-out/vivo-xnu-b2.img}"
+BOOT2_ONLY="${BOOT2_ONLY:-0}"
 
 for f in "$B1" "$B2"; do
     [[ -f "$f" ]] || { echo "no image $f" >&2; exit 1; }
@@ -45,38 +58,161 @@ wait_fastboot() {
     return 1
 }
 
+# macOS has no timeout(1). A dead USB endpoint makes some fastboot builds block
+# forever waiting for a device -- the vivo build does, which is how B88b sat
+# silent for 4 minutes with no flash output at all. Bound every flash.
+#
+# Do NOT hand-roll this with `fastboot & ... kill -0 $pid`: a background child
+# that has exited stays a zombie until it is waited on, and `kill -0` succeeds
+# on a zombie, so the poll never sees it finish and every flash "times out".
+# perl's alarm survives exec, so the fastboot process itself gets SIGALRM.
+# 142 = 128 + SIGALRM.
+fastboot_timeout() {
+    local secs="$1"
+    shift
+    perl -e 'alarm shift; exec @ARGV' "$secs" fastboot "$@"
+}
+
+# Recover a wedged USB endpoint.
+#
+# After a successful flash this device leaves the host's USB interface in a
+# state where the NEXT write fails immediately with e00002ed (kIOReturnNotOpen)
+# or e000404f, while reads keep working. That makes it look like a mystery:
+# `fastboot devices` answers normally, so nothing appears to be wrong. It is
+# not a per-binary problem -- Google's and the vivo build fail identically.
+#
+# Two traps, both learned the hard way:
+#
+#  1. A wedged endpoint still answers `fastboot devices`, so a successful
+#     listing is NOT proof that anything was delivered. `fastboot
+#     reboot-bootloader` reports OKAY and does nothing.
+#  2. The wedge only clears when the phone actually resets. The command often
+#     has to be issued several times before LK acts on it, and the proof that
+#     it worked is the device DISAPPEARING from the bus -- not a reply.
+#
+# So: keep issuing the reset until the device leaves, then wait for it to come
+# back. Typically takes 30-60 s. If nothing works, the phone needs a physical
+# power cycle (a failed LK transfer can wedge its own fastboot stack too).
+# A failed or unhealthy transfer is NOT recoverable from the host.
+#
+# The phone's LK fastboot stack wedges on a failed bulk transfer and only a
+# physical power cycle clears it. `fastboot reboot-bootloader` and `fastboot
+# reboot` are refused with e00002ed at that point, and looping them makes
+# things worse -- it was tried repeatedly and never once recovered the link.
+#
+# So do not try. Stop, say so plainly, and wait for the operator to unplug the
+# phone. This is a deliberate policy, not a missing feature.
+usb_needs_replug() {
+    echo "    !! flash failed -- the USB endpoint is dead." >&2
+    echo "    !! UNPLUG the phone and plug it back in, then say it is ready." >&2
+    echo "    !! (not retrying: a wedged LK fastboot stack only clears on a" >&2
+    echo "    !!  physical power cycle, and reboot commands are refused.)" >&2
+}
+
+# Is the USB endpoint actually usable?
+#
+# `fastboot devices` only reports USB enumeration, and a wedged endpoint keeps
+# enumerating perfectly -- that is why B104's "device present" check passed
+# while every real transfer failed with e00002ed. getvar performs an actual
+# bulk read, so it is the only honest health probe.
+fb_healthy() {
+    local out
+    out=$(perl -e 'alarm 20; exec @ARGV' fastboot getvar version 2>&1)
+    printf '%s\n' "$out" | grep -qi "e00002\|FAILED" && return 1
+    printf '%s\n' "$out" | grep -qi "version:" || return 1
+    return 0
+}
+
 # Flash the boot partition and verify the transfer really completed.
 #
 # The old form was `fastboot flash ... | grep FAILED && exit 1`, which is
 # inverted under `set -o pipefail`: the pipeline reports fastboot's non-zero
 # status even when grep matched, so the guard never fired and the script
 # happily continued after a failed write (B41).
+#
+# The success marker is matched case-insensitively on purpose: Google's
+# platform-tools prints "Finished. Total time:", the vivo build prints
+# "finished. total time:". A case-sensitive match made every vivo flash look
+# like a failure.
+#
+# A USB error is NOT retried and NOT worked around by rebooting -- see
+# usb_needs_replug above. The cycle stops and asks for a physical re-plug.
 flash_boot() {
-    local img="$1" out
-    out=$(fastboot flash boot "$img" 2>&1)
-    printf '%s\n' "$out" | sed 's/^/    /'
-    if printf '%s\n' "$out" | grep -q "FAILED"; then
+    local img="$1" out rc
+    # Probe before spending a flash attempt: a wedged endpoint fails the write
+    # after a full 10 MB send, which wastes a cycle and can wedge LK further.
+    if ! fb_healthy; then
+        usb_needs_replug
         return 1
     fi
-    printf '%s\n' "$out" | grep -q "Finished" || return 1
+    out=$(fastboot_timeout 120 flash boot "$img" 2>&1)
+    rc=$?
+    printf '%s\n' "$out" | sed 's/^/    /'
+    if (( rc == 142 )); then
+        echo "    !! fastboot timed out" >&2
+        usb_needs_replug
+        return 1
+    fi
+    if printf '%s\n' "$out" | grep -qiE "e00002ed|e000404f"; then
+        usb_needs_replug
+        return 1
+    fi
+    if printf '%s\n' "$out" | grep -qi "FAILED"; then
+        usb_needs_replug
+        return 1
+    fi
+    printf '%s\n' "$out" | grep -qi "finished" || { usb_needs_replug; return 1; }
     return 0
 }
 
-if ! wait_fastboot 60; then
+# Confirm the device actually left fastboot after "fastboot reboot".
+#
+# B49 lost a whole boot to this: "fastboot reboot" returned success but the
+# phone stayed in fastboot, so boot 1 never ran, the ramoops ring was never
+# written, and boot 2 reported "no valid previous log (sig/size mismatch)".
+# The failure is silent -- the cycle still completes and still captures bytes,
+# they are just the wrong bytes. Re-issuing the reboot clears the USB state
+# (the e00002c0 family) and the retry takes.
+wait_leave_fastboot() {
+    local tries="${1:-3}" i
+    for ((i = 1; i <= tries; i++)); do
+        fastboot reboot >/dev/null 2>&1
+        local j
+        for j in $(seq 1 15); do
+            fastboot devices 2>/dev/null | grep -q . || return 0
+            sleep 1
+        done
+        echo "    reboot did not take, retrying ($i/$tries)" >&2
+    done
+    return 1
+}
+
+# The initial wait must cover a whole boot-2 loop when the phone is stuck
+# replaying one: a boot-2 image resets and LK immediately boots it again, so
+# fastboot is only visible for a moment somewhere inside a ~210 s period.
+# 60 s frequently lands entirely between two windows and reports "device not
+# in fastboot" on a phone that is perfectly healthy. Override for the case
+# where the phone is known to be looping.
+if ! wait_fastboot "${FBINIT:-60}"; then
     echo "!! device not in fastboot" >&2
     exit 4
 fi
 
-echo "=== boot 1: $B1 ==="
-flash_boot "$B1" || { echo "!! flash failed" >&2; exit 1; }
-fastboot reboot >/dev/null 2>&1
-echo "    running; hard cap at ${DEADLINE}s"
-sleep "$DEADLINE"
-if ! wait_fastboot "$FBWAIT"; then
-    echo "!! did not return to fastboot" >&2
-    exit 2
+if [[ "$BOOT2_ONLY" == "1" ]]; then
+    echo "=== BOOT2_ONLY: skipping boot 1, replaying the existing ring ==="
+    echo "    (valid only if the phone was re-plugged, not power cycled)"
+else
+    echo "=== boot 1: $B1 ==="
+    flash_boot "$B1" || { echo "!! flash failed" >&2; exit 1; }
+    wait_leave_fastboot 3 || { echo "!! boot 1 never started" >&2; exit 1; }
+    echo "    running; hard cap at ${DEADLINE}s"
+    sleep "$DEADLINE"
+    if ! wait_fastboot "$FBWAIT"; then
+        echo "!! did not return to fastboot" >&2
+        exit 2
+    fi
+    echo "=== boot 1 done, device in fastboot ==="
 fi
-echo "=== boot 1 done, device in fastboot ==="
 
 echo "=== boot 2: $B2, capturing ${SECS}s ==="
 python3 tools/m2-capture.py "$SECS" "$OUT" >/dev/null 2>&1 &
@@ -87,7 +223,7 @@ if ! flash_boot "$B2"; then
     echo "!! flash failed" >&2
     exit 1
 fi
-fastboot reboot >/dev/null 2>&1
+wait_leave_fastboot 3 || echo "!! boot 2 may not have started" >&2
 wait "$CAP" 2>/dev/null
 
 SZ=$(wc -c < "$OUT" 2>/dev/null || echo 0)

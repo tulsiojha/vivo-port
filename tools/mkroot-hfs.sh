@@ -4,13 +4,30 @@
 # Usage: tools/mkroot-hfs.sh [size_mib]
 #        default 1792 MiB
 #
-# Why not larger: fastboot on macOS fails with "Failed reading from system"
-# at exactly 2 GiB (0x80000000). The image is read with a signed 32-bit file
-# offset somewhere in the sparse-chunking path, so 0x80000000 wraps negative.
-# 1792 MiB (0x70000000) is comfortably under that and has flashed reliably.
+# Why 1792 by default: Google's platform-tools fastboot refuses any image over
+# 2 GiB. It does not fail partway through -- it dies in the same second, before
+# transferring anything, with "fastboot: error: Failed reading from system".
+# Measured on fastboot 37.0.1 (homebrew) and 37.0.0 (Android SDK), 2.9 GB image:
 #
-# HFS+ is created WITHOUT -J. The root is mounted read-only, and a journaled
-# volume cannot be mounted ro because replay requires writes.
+#   fastboot flash system <img>          -> instant failure
+#   fastboot -S 200M flash system <img>  -> instant failure
+#   fastboot -S 150M flash system <img>  -> instant failure
+#
+# The chunk size is NOT the variable. The binary is.
+#
+# USE THE VIVO FASTBOOT INSTEAD for anything over 2 GiB:
+#
+#   ~/Downloads/vivo_fastboot/fastboot flash system out/ios12-root.hfs -S150M
+#
+# That is a 112 KB custom AOSP build (sources live beside the binary) with no
+# size check. It flashed a 2,831,155,200-byte image in 166 s, 150 MB chunks,
+# every chunk OKAY. So the practical limit is the `system` partition (p23,
+# 3 GiB), not the host -- leave slack for /private/var writes, since the root
+# is mounted read-write (emmcrw=1).
+#
+# HFS+ is created WITH journaling (see the enableJournal step at the end).
+# The root is mounted READ-WRITE (emmcrw=1) and every test cycle ends in a hard
+# reset, so the journal is what keeps the volume consistent across cycles.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -21,10 +38,15 @@ SIZE_MIB="${1:-1792}"
 
 [[ -d "$SRC" ]] || { echo "missing staging tree $SRC" >&2; exit 1; }
 
-# Guard against the 2 GiB fastboot boundary.
-if (( SIZE_MIB >= 2048 )); then
-    echo "refusing: ${SIZE_MIB} MiB is at/over the 2 GiB fastboot limit" >&2
+# Guard against the `system` partition (p23, 3 GiB).
+if (( SIZE_MIB > 3000 )); then
+    echo "refusing: ${SIZE_MIB} MiB exceeds the 3 GiB system partition" >&2
     exit 1
+fi
+if (( SIZE_MIB >= 2048 )); then
+    echo "note: ${SIZE_MIB} MiB is over 2 GiB -- Google's fastboot will refuse it." >&2
+    echo "      flash with: ~/Downloads/vivo_fastboot/fastboot \\" >&2
+    echo "                    flash system out/ios12-root.hfs -S150M" >&2
 fi
 
 # Leave the image 8 MiB short of nominal so the last block is not flush
@@ -66,15 +88,84 @@ echo "== copying tree =="
 # on the dyld cache: iOS expects distinct inodes per path).
 ditto --norsrc --noextattr --noqtn "$SRC" /Volumes/root/
 
+# --- the /private/var skeleton is REQUIRED --------------------------------
+# On a real device /var is a separate DATA partition, so the system partition's
+# /private/var is just an empty mount point. Building the root from the system
+# image alone therefore ships an EMPTY /var, and every daemon that keeps state
+# there fails:
+#
+#   lsd  -> SIGSEGV in libsystem_c _flockfile+0x18 (f->_extra == NULL) while
+#           doing LaunchServices database work, 130 times per boot, because
+#           /var/mobile/Library/Caches does not exist;
+#   logd -> SIGSEGV in libdispatch;
+#   MKB_INIT -> "Could not open /private/var//keybags/usersession.kb";
+#   SpringBoard -> stalls with 2 threads before it ever queries the keybag
+#           (zero "OP2 AKS: SpringBoard" lines, where the OP2's working boot
+#           has sel 35 as SpringBoard's first logged action).
+#
+# The OP2 port never hit this because it mounts emmcroot=userdata, which has a
+# real /var. We mount emmcroot=system, so the skeleton has to be created here.
+# Fail loudly rather than booting a system whose /var is empty.
+for d in mobile mobile/Library mobile/Library/Caches mobile/Library/Preferences \
+         mobile/Library/Logs keybags db log run tmp; do
+    if [[ ! -d "/Volumes/root/private/var/$d" ]]; then
+        echo "refusing: /private/var/$d is missing from the root image." >&2
+        echo "          /var is the data partition on a real device; staging it" >&2
+        echo "          from the system image alone leaves it empty. See the" >&2
+        echo "          comment above and repopulate $SRC/private/var." >&2
+        exit 1
+    fi
+done
+echo "   /private/var skeleton verified"
+
 # ditto does not recreate symlinks that point outside the tree unless they
 # already exist in SRC; verify the two the boot path needs.
 for l in etc private/etc var private/var; do :; done
 ln -sfn private/etc  /Volumes/root/etc
 ln -sfn private/var  /Volumes/root/var
 
+# --- daemons we deliberately do not run -------------------------------------
+# cloudd aborts every boot with an uncaught exception in CloudKitDaemon
+# (+0x2bd858) -- it throws inside a dispatch_once block, so nothing catches it
+# and it dies via std::terminate. It is not on any milestone's critical path,
+# and OP2's docs/NEXT-PLAN.md is explicit that a daemon aborting on absent
+# hardware should be fixed or disabled rather than chased. Renaming the plist
+# is enough: launchd only loads files ending in .plist. Revert by renaming it
+# back. Do NOT also remove cloudd's binary -- other daemons dlopen
+# CloudKitDaemon.framework.
+if [[ -f /Volumes/root/System/Library/LaunchDaemons/com.apple.cloudd.plist ]]; then
+    mv /Volumes/root/System/Library/LaunchDaemons/com.apple.cloudd.plist \
+       /Volumes/root/System/Library/LaunchDaemons/com.apple.cloudd.plist.disabled
+    echo "   disabled com.apple.cloudd"
+fi
+
 sync
 echo "== used =="
 df -h /Volumes/root | tail -1
+
+# --- HFS+ journaling --------------------------------------------------------
+# The root is mounted READ-WRITE (emmcrw=1) and every test cycle ends with a
+# hard reset at the op2_maxboot cap, which calls panic() with no sync() and no
+# unmount. Without a journal there is nothing to replay, so each cycle leaves
+# metadata damage behind; after a few boots the volume's catalog no longer
+# matches its bitmap and the *phone's* fsck_hfs (hfs-407.200.4, stricter than
+# macOS's hfs-753) reports "the volume root was found corrupt". launchd then
+# fails the fsck-safe boot task and shuts the system down before SpringBoard
+# runs. B94 died exactly this way.
+#
+# The kernel has the full Apple HFS+ driver, so replay works:
+# _hfs_journal_replay / _hfs_early_journal_init / _do_journal_io are all
+# linked in. This is what the OnePlus 2 port does in
+# ~/Documents/ios-reference/tools/rootfs-journal.sh ("enabling HFS+
+# journaling" -> diskutil enableJournal).
+#
+# Note the earlier comment here claimed the volume had to stay non-journaled
+# because the root was mounted read-only. That was wrong on both counts: the
+# cmdline sets emmcrw=1, and a journaled volume mounts read-write fine.
+echo "== enabling HFS+ journaling =="
+diskutil enableJournal /Volumes/root
+diskutil info /Volumes/root | grep -i -E "journal|File System Personality" || true
+sync
 
 cleanup
 trap - EXIT

@@ -17,7 +17,60 @@ KERNEL="${KERNEL:-xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm
 ADT="${ADT:-out/vivo.adt}"
 PAYLOAD="out/payload-xnu.bin"
 
-CMDLINE='-v debug=0x14e serial=3 cpus=1 keepsyms=1 op2_deadline=120 op2_maxboot=300 op2_top=10 rd=emmcroot0 emmcroot=system emmcrw=1'
+# Override with CMDLINE=... to run a focused diagnostic without editing this file.
+#
+# cpus=2, not 4: the qcom,arm-cortex-acc release works for core 1 (0xb098000)
+# but B63 showed core 2 (0xb0a8000) stalling CPU 0 inside the ACC block, which
+# burns the whole boot on the 120s cap. Two cores is the largest configuration
+# currently known to boot, and it is enough to keep the dualq scheduler healthy.
+#
+# trace_syscalls=1 is NOT optional for diagnostics. It gates the entire
+# syscall hook in osfmk/arm64/sleh.c, so without it there is no `spawn:`, no
+# `pthread_kill`, no `ABORT_STACK` and no filesystem probe -- the log looks
+# like a boot that did nothing. cs_enforcement_disable=1 and
+# launchd_unsecure_cache=1 are likewise needed for the userspace to get as far
+# as launchd. B89 lost a whole cycle to this: the default here did not carry
+# them, so rebuilding silently reset the cmdline that the working runs used.
+#
+# op2_maxboot is the unconditional wall-clock cap; op2_deadline is the *hang*
+# detector (no console output AND no eMMC reads for N s). They are deliberately
+# ordered so the hang detector wins: the maxboot panic only calls
+# op2_cpu_dump_status(), while the deadline panic dumps the exit ring, spawn
+# ring, eMMC stats and FB stats first -- those rings are what actually
+# explains a stuck boot. Host side, tools/cycle.sh DEADLINE must be >=
+# op2_maxboot or it polls for fastboot on a device that has not reset yet.
+#
+# The cap used to be 120 s, on the reasoning that "every diagnostic completes
+# by ~t=50 s". That was wrong about where the boot time goes. B97c showed the
+# eMMC read counter still climbing at the deadline -- 1,110,256 reads at
+# t=80 s, 1,158,352 at t=115 s, ~1370 reads/s -- with SpringBoard parked in
+# libdyld.dylib (+0x5dac) having read ~594 MB of the 1.27 GB dyld cache. It is
+# not hung, it is starved: this part services reads in 512-byte PIO chunks.
+# 300 s gives SpringBoard room to finish paging in the frameworks it needs.
+# Keep op2_deadline well below it so a genuine hang still wins the race.
+#
+# THE CMDLINE MUST FIT IN 255 BYTES. XNU's boot_args.CommandLine is a fixed
+# char[256]; the loader copies into it and silently drops the tail. B96's
+# cmdline was 262 bytes, so the last 6 characters -- "mmcrw=1" -- never
+# reached the kernel, leaving only a bare "e". The kernel therefore booted
+# with no emmcrw argument and reported:
+#
+#     OP2 eMMC: read-only mode (pass emmcrw=1 to allow writes)
+#     vfs_mountroot: root mounted READ-ONLY
+#
+# That is a silent, invisible failure: the boot still works, it just cannot
+# write anything, so SpringBoard can never persist its state. The guard below
+# makes the overflow loud instead. Dropped to pay for it: op2_top, op2_poke
+# (default 0) and trace_syscalls -- the syscall trace floods the 256 KB
+# ramoops ring, and ring space is worth more than the trace now.
+CMDLINE="${CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 op2_deadline=590 op2_maxboot=600 op2_dump_at=60 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
+
+if (( ${#CMDLINE} > 255 )); then
+    echo "refusing: cmdline is ${#CMDLINE} bytes, limit is 255 (boot_args.CommandLine[256])." >&2
+    echo "          the tail would be silently truncated; drop something." >&2
+    exit 1
+fi
+echo "   cmdline ${#CMDLINE}/255 bytes"
 
 [[ -f "$KERNEL" ]] || { echo "missing kernel $KERNEL" >&2; exit 1; }
 [[ -f "$ADT" ]]    || { echo "missing adt $ADT" >&2; exit 1; }
