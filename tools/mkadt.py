@@ -242,7 +242,37 @@ def build(seed=None, qemu=False):
         ('stride', u32(FB_STRIDE)),
     ])
 
-    defaults = node('defaults', [ph(), ('no-effaceable-storage', u32(1))])
+    # Jetsam thresholds, read by kern_memorystatus.c through
+    # PE_get_default("kern.jetsam_*"), which looks only at /defaults.
+    #
+    # The arithmetic is
+    #     delta    = delta_percentage * atop_64(max_mem) / 100      (5% of RAM)
+    #     pressure = (pressure_threshold_percentage / delta_percentage) * delta
+    # and both divisions are integer, so any value below delta_percentage
+    # truncates to zero. 4/5 == 0, so pressure becomes 0 and
+    # memorystatus_action_needed() (`available <= pressure`) is never true:
+    # the cull stops. critical_threshold must be truncated the same way or
+    # the assert at the top of the pressure-notification path
+    # (pressure >= critical_base) fires.
+    #
+    # Why this is here at all: with the stock 15/5, pressure is 3*delta --
+    # 29490 pages, 115 MB -- on a 768 MB device. B141/B153 showed the cull
+    # running with memorystatus_available_pages at ~19500 (76 MB), i.e. the
+    # pressure test genuinely returning true, and killing ~70 system daemons
+    # in the process. Those are the daemons SpringBoard blocks on while it
+    # builds the lock screen, so the cull is a plausible route to the M4
+    # stall. This is an experiment to isolate that: if SpringBoard still
+    # parks on the same unanswered request with the cull disabled, jetsam is
+    # exonerated. Revert to the defaults by deleting these two properties.
+    #
+    # u64, not u32: the variables are `unsigned long` (8 bytes on arm64) and
+    # PE_get_default() memcpy()s exactly the DT property size into them.
+    defaults = node('defaults', [
+        ph(),
+        ('no-effaceable-storage', u32(1)),
+        ('kern.jetsam_pressure_threshold', u64(4)),
+        ('kern.jetsam_critical_threshold', u64(4)),
+    ])
 
     buttons = node('buttons', [
         ph(),
