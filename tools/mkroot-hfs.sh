@@ -139,6 +139,48 @@ if [[ -f /Volumes/root/System/Library/LaunchDaemons/com.apple.cloudd.plist ]]; t
     echo "   disabled com.apple.cloudd"
 fi
 
+# --- mobileactivationd: make the data-migration failure non-fatal ------------
+# This is the patch from tools/mkop2root.py's patch_mobileactivationd(), but
+# that script is the OnePlus 2 pipeline and never touches this tree -- which is
+# how the vivo image ran for weeks with the daemon dying on a branch the port
+# had already decided to nop.
+#
+# mobileactivationd's startup does, in order: serial queue, data ark, data
+# migration, XPC server, lockdown server. The migration copies the UIK out of
+# the keychain, and the keychain returns errSecNotAvailable (-25291) on this
+# port, so migration fails and the daemon exits (sig 5, 8-22x per boot). Every
+# one of those deaths was an anonymous SIGTRAP at 0x37af0, which is what made
+# the M4 "dead XPC peer" so hard to name.
+#
+# There is exactly ONE branch into that failure block:
+#
+#     0x10003718c   tbz w20, #0x0, 0x100037a88   ; bit0 == 0 -> os_crash -> brk
+#
+# so nop'ing it lets startup continue. Verified on hardware: the daemon then
+# stays up for the whole capture (0 exits, 0 traps) instead of respawning.
+#
+# Idempotent: if the nop is already there it says so and moves on.
+MAD=/Volumes/root/usr/libexec/mobileactivationd
+if [[ -f "$MAD" ]]; then
+    python3 - "$MAD" <<'PY'
+import sys
+p = sys.argv[1]
+d = bytearray(open(p, 'rb').read())
+off = 0x3718c
+tbz = bytes.fromhex('f4470036')   # tbz w20, #0x0, 0x100037a88
+nop = bytes.fromhex('1f2003d5')
+if d[off:off + 4] == nop:
+    print("   mobileactivationd: migration branch already nop'd")
+elif d[off:off + 4] == tbz:
+    d[off:off + 4] = nop
+    open(p, 'wb').write(d)
+    print("   mobileactivationd: nop'd tbz at 0x3718c (migration failure non-fatal)")
+else:
+    sys.exit("   mobileactivationd: unexpected bytes at 0x3718c: %s -- refusing"
+             % d[off:off + 4].hex())
+PY
+fi
+
 sync
 echo "== used =="
 df -h /Volumes/root | tail -1
