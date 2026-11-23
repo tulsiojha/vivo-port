@@ -5,24 +5,40 @@ the template. Each milestone has an exit criterion that must be observed on
 hardware before the next one starts. No flashing of modem/persist/boot
 partitions; use `fastboot boot` where possible.
 
-## Status (2026-11-20)
+## Status (2026-11-23)
 
-M0, M1 and M2 are closed and observed on hardware. The kernel completes
-`kernel_bootstrap` and all of `bsd_init`, mounts a root filesystem, and runs a
-PID 1 in userspace:
+**M0, M1, M2 closed. M3 closed. M4 in progress.**
+
+M3's exit criterion — launchd as PID 1 with core daemons exec'ing — is observed
+on hardware (B163):
 
 ```
-BSD root: md0, major 2, minor 0
 hfs: mounted root on device b(2, 0)
-VM Swap Subsystem is ON
 load_init_program: attempting to load /sbin/launchd
-VIVO: userspace alive, pid 1
-PROC_EXIT: pid=1[launchd] rv=0x0 (sig 0, exit 0)
+OP2 TASK: pid=1   launchd      n=4
+OP2 TASK: pid=46  SpringBoard  n=2
+OP2 TASK: pid=50  backboardd   n=14
 ```
 
-The PID 1 above is a 16 KB probe (`tools/vivo-init.S`), not launchd — it proves
-the exec path, VFS, HFS+ and console plumbing work, and nothing more. Root is a
-ramdisk (`rd=md0`) rather than eMMC; see M3 for why and what is left.
+Two deviations from what M3 originally specified, both deliberate:
+
+- Root is the **system partition (p23)**, not `userdata` (p33) — boot args
+  `rd=emmcroot0 emmcroot=system emmcrw=1`. The plan proposed p33 because 3 GiB
+  looked tight, but the tree fits with ~430 MiB free. p33 is still unused; see
+  the disk-space note below.
+- The launchd job cache is not installed; daemons run with
+  `cs_enforcement_disable=1 launchd_unsecure_cache=1`.
+
+M4 is open. The framebuffer path works end to end — SpringBoard presents a
+1242×2208 surface and our driver scales it down to 480×854 — but the presented
+surface is blank (`nz≈456` of 2.7 M pixels), so the panel still shows the splash
+logo. Exit criterion (**visible lock screen, touch acknowledged**) is not met.
+The current blocker is described at the end of M4.
+
+Disk headroom is a live constraint: the volume burns ~4–15 MiB per boot, so the
+~430 MiB free is 30–100 cycles of runway. Mounting `userdata` as `/private/var`
+(the way Apple splits system/data) removes the cliff and is worth doing before
+long-running M4 work.
 
 ## M0 — AArch64 entry + visible shim diagnostics ← done
 
@@ -74,7 +90,7 @@ panel (e.g. `Darwin Kernel Version 18.7.0`), not just the shim banner.
 **Exit criterion:** kernel reaches BSD init and `launchd` exec without a
 platform/interrupt panic; timer tick logs at 10 ms.
 
-## M3 — storage and root filesystem
+## M3 — storage and root filesystem ← done
 
 **Interim gate (done): ramdisk root.** Getting a filesystem mounted before any
 eMMC work separates filesystem bugs from storage-driver bugs — an HFS failure
@@ -97,7 +113,7 @@ Remaining for this milestone:
 
 **Exit criterion:** `/sbin/launchd` runs as PID 1 and core daemons exec.
 
-## M4 — display, input, console (first frame)
+## M4 — display, input, console (first frame) ← in progress
 
 - Framebuffer: adapt `OP2Framebuffer` to MDSS/NT35510S geometry and fb
   `0x83000000`; keep continuous splash alive with a software vsync.
@@ -107,6 +123,30 @@ Remaining for this milestone:
   ramoops as backup.
 
 **Exit criterion:** a visible iOS lock screen; touch input acknowledged.
+
+### Where M4 stands (B163)
+
+The display pipeline is proven up to the last step. SpringBoard allocates and
+presents a 1242×2208 surface, backboardd notifies (types 3 and 5), and our
+driver copies it down to the 480×854 panel:
+
+```
+OP2 FB: present #2 surf 2 (1242x2208 bpr 5120) mask 0x1 shown 2 nz~456
+OP2 FB: copy 1242x2208 -> 480x854 stride 1920 dst_nz=4/412
+```
+
+`nz~456` is the problem: the surface exists but is essentially black, so the
+copy has nothing to show. SpringBoard is not hung — it is idle, blocked in a
+plain `mach_msg_trap` receive with no trapped-message block, and it is still
+exchanging messages (`OP2 SBMSG`, ~40 records). Only three processes remain
+alive (launchd, SpringBoard, backboardd), so the open question is **what should
+be telling SpringBoard to draw**, not who failed to answer it.
+
+That question is the successor to the long-running "dead XPC peer" hunt, which
+is now closed: the peer was `mobileactivationd`, dying at a startup branch this
+port already had a patch for but had never applied to the image (see
+`tools/mkroot-hfs.sh`). With the patch it survives a whole capture — 0 exits,
+0 traps, against 8–22 SIGTRAP deaths per boot before.
 
 ## M5 — beyond (not in current scope)
 
