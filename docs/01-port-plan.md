@@ -734,6 +734,49 @@ B171 addresses all three: a 32-entry ring of the last lookups printed at dump
 time, a port-object→name table keyed on the address so a limbo port can still
 be named, and consume-once pending names with an owner re-check.
 
+### B171: a retry loop was eating the ring
+
+The ring and the port-identity table both work, but neither answered the
+question, and the reason is instructive rather than deep.
+
+**The ring was too small to hold anything old.** Three pids — 21, 62, 82 —
+retry `com.apple.audio.AudioSession` continuously; at the t=60 sample they
+accounted for 66 of the 32 slots, and by t=240 they were the entire ring:
+
+```
+OP2 BSR: seq=2174 pid=82 loc=27907 id=0x10000000 nm=0 name=com.apple.audio.AudioSession
+```
+
+`nm=0` on every one of those 66: the lookups never reach a handshake, so they
+never bind. That is a live retry loop against a service that cannot be
+obtained, and it is a *second* symptom alongside the four stuck `ld-nm` ports.
+
+**SpringBoard is absent from the ring entirely** — not because it never looks
+anything up, but because its lookups are early and the ring only ever holds
+the tail. `com.apple.springboard.services` does appear, but from `pid=47`, not
+SpringBoard.
+
+**The parked destination is still unnamed.** The port-identity table did not
+resolve it either:
+
+```
+OP2 RPMAP: SENTTO rnm=0 dstp=0xfffffff0795195a0 svc=<unresolved>
+```
+
+`dstp` matches none of the four stuck launchd ports
+(`0xfffffff0789c81e0`, `…78c63080`, `…78c66e60`, `…78c6e4c0`), so SpringBoard's
+blocked call is a **fifth** port, in limbo, that launchd has already released.
+
+Counters: `lookups=2174 hand=588 attrib=295 pbind=361 limbo=0 unres=227`.
+`limbo=0` says no handshake ever arrived at an already-unnamed port in this
+boot; `unres=227` (39% of handshakes) is thread-local keying losing the
+lookup — the lookup and the handshake ran on different threads.
+
+B172 fixes the ring: consecutive repeats of the same `(pid, name)` bump a
+counter instead of consuming a slot, and the ring is 96 deep. With only ~40
+distinct `(pid, name)` pairs in a boot, it can no longer wrap, so SpringBoard's
+early lookups survive to be printed.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
