@@ -777,6 +777,50 @@ counter instead of consuming a slot, and the ring is 96 deep. With only ~40
 distinct `(pid, name)` pairs in a boot, it can no longer wrap, so SpringBoard's
 early lookups survive to be printed.
 
+### B172: the parked call is a two-send sequence, and the name is in the first
+
+The dedupe was not enough — `gen=1276` distinct records at t=60 against 96
+slots, because the retry loop alternates between three pids, so consecutive
+entries never match. SpringBoard is still absent from the ring.
+
+But the SpringBoard send ring answers the question anyway, and better than
+the bootstrap ring would have:
+
+```
+OP2 SEND[4]: rmt=1799 loc=3843 id=0x10000000 sz=224 bits=0x131513 name=com.apple.AttentionAwareness dstowner=[launchd] <=REPLY-WAIT
+OP2 SEND[6]: rmt=9223 loc=0    id=0x77303074 sz=52  bits=0x80130013 dstowner=[launchd]
+OP2 SEND[7]: rmt=8707 loc=3843 id=0x10000000 sz=228 bits=0x111513 dstowner=[<gone>] <=REPLY-WAIT
+```
+
+Two sends share reply port **3843**. The first goes to a launchd-owned port and
+is 224 bytes — the size of a bootstrap lookup carrying an inline 128-byte
+`name_t`. The second goes to a different port, is 228 bytes, and its owner is
+gone; that is the one SpringBoard is parked on:
+
+```
+OP2 SBREQ:  n=40 rmt=8707 loc=3843 id=0x10000000 sz=228 sendsz=228 st=1 dstowner=[<gone>] <=REPLY-WAIT
+OP2 SBREQP: port=0xfffffff040d141e0 active=1 q=1/6 nm=0 sr=0 ms=0 recv=0
+OP2 SBREQQ: id=0x10000000 sz=236 n=212 name= hx=03 19 00 00 00 00 00 10 43 50 58 40 05 ...
+```
+
+`43 50 58 40` is `CPX@`, libxpc's message magic — so the parked message is an
+XPC message, **not** a lookup, and `SEND[4]`'s `name=` is a different send
+entirely. That also confirms the body-scan name is padding-prone exactly as
+B164 established; it is the *first* send, not the parked one, that carries the
+service name.
+
+`SBREQP` is the destination at dump time: `active=1 q=1/6 nm=0 sr=0 ms=0`. One
+message queued, no name, still active — the limbo signature from B170 again.
+So launchd handed SpringBoard a send right to a port whose receive right has
+been released, and SpringBoard's handshake now sits in it forever.
+
+What this does **not** yet prove is that `SEND[4]` is really a bootstrap
+lookup; size and destination owner are suggestive, not decisive. B173 adds two
+facts rather than another inference: `op2_sb_ring_isboot` marks a send whose
+destination is literally `task->itk_bootstrap`, and `op2_bs_loc_*` records the
+service name against the reply port it was looked up on — which is the port
+SpringBoard is parked on.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
