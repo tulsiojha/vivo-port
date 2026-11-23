@@ -558,6 +558,62 @@ B165 regression and its userland site is unchanged.
 (B164: 2), then back to 2 by t=120. The extra `logs` stage changed how far it
 got, not whether it stalls.
 
+### B168: the activation stage changes nothing
+
+One rootfs change on top of B167's kernel: `M4_STAGES="activation logs"` — the
+reference's SpringBoard setup/bricked/lockdown patches plus the activation ark.
+Verified in the flashed image, so this was not a no-op boot:
+
+```
+0x02182c isInSetupMode->NO      OK   00008052c0035fd6
+0x2c587c brickedDevice->NO      OK   00008052c0035fd6
+0x2c58a0 lockdownState->2       OK   40008052c0035fd6
+private/var/root/Library/Lockdown/data_ark.plist            present
+private/var/mobile/Library/internal/data_ark.plist          present
+private/var/mobile/Library/Preferences/com.apple.purplebuddy.plist  present
+```
+
+Result: **the same stack, for the fourth boot in a row.** Frames 0–16 identical
+to B164/B165/B167 — SpringBoard still in AttentionAwareness client init, still
+in the synchronous reply wait. `sb_w=0 sb_s=0` (no `write()`),
+`sb-reply snd=0(+0)` (no reply ever sent), launchd census unchanged
+(`deadend ≈ backlog`: 19/19, 17/17, 17/17, 19/19).
+
+So the device being unactivated is **not** what puts SpringBoard on this path.
+That hypothesis is dead.
+
+B168 does sharpen the launchd picture, because two of the watched ports drained
+and two did not:
+
+```
+ld-nm9267  rcv=1(+1) q=0/16 kl=1 wt=0  KL+@120 DRAIN@120
+ld-nm17667 rcv=1(+1) q=0/16 kl=1 wt=0  KL+@120 DRAIN@120
+ld-nm15875 rcv=0(+0) q=1/6  kl=0 wt=0  head=id=0x77303074 sz=68
+ld-nm19459 rcv=0(+0) q=1/6  kl=0 wt=0  head=id=0x77303074 sz=68
+```
+
+launchd services the ports that have a **knote** (`kl=1`) and never the ones
+with neither a knote nor a waiter (`kl=0 wt=0`). The `w00t` handshakes are in
+the second group. So "launchd is asleep" is too strong — it is awake for
+kqueue-driven ports and never woken for these.
+
+### The churn in front of launchd
+
+`fairplayd.H2` exits 28 times in one boot across 29 distinct pids, cleanly
+(`rv=0x0 (sig 0, exit 0)` each time) — a `KeepAlive` respawn loop, not a crash:
+
+```
+28 [fairplayd.H2]
+ 6 [mediaserverd]
+ 5 [ReportCrash]
+ 4 [logd]
+ 3 [com.apple.datami]
+```
+
+The three leaders are all on the reference's `disabled.plist` list, which exists
+because the reference saw the same churn. That is the `services` stage, and it
+is the next thing to try.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
