@@ -919,6 +919,51 @@ entry and backboardd never checks in — plausible, since `strings backboardd`
 has no such string — then removing the entry makes the lookup fail cleanly and
 SpringBoard should take its no-service path instead of blocking forever.
 
+### B175: the plist is not where launchd gets the registration
+
+That test was run and it failed to change anything — for a reason that
+invalidates the whole approach, including B165's.
+
+The edit was applied to the image and verified *in the image* before flashing
+(19 `MachServices` left, `com.apple.AttentionAwareness` absent), and the flash
+completed. SpringBoard then behaved exactly as before:
+
+- **all 20 user-backtrace frames identical** to B174 after unsliding
+  (`mach_msg_trap` → `libsystem_kernel` → … → `0x1a2ef9a40`, the
+  AttentionAwareness client init);
+- still parked on reply port 3079 against a limbo port
+  (`right=SEND(0x10000) sor=0 ms=0 q=0/6 rnm=0`);
+- the same stall after t=60 (`sent=291(+0) recv=116(+0)` for three samples).
+
+It does get further before parking — 289 sends instead of 124, three threads
+instead of two, and a sixth lookup (`com.apple.mobilegestalt.xpc`) — but that is
+extra init work, not progress past the block.
+
+**Why nothing changed:** launchd does not read `MachServices` from the plists at
+boot. It reads a compiled database:
+
+```
+System/Library/Caches/com.apple.xpcd/xpcd_cache.dylib   677344 bytes, Mach-O arm64
+```
+
+1888 distinct `com.apple.` strings, and **all 19** remaining backboardd
+`MachServices` appear in it — including `com.apple.AttentionAwareness`, which
+our plist edit had already removed. So the registration survives because it
+lives in the cache, not the plist. That is also why B165's identical edit
+produced nothing: not because the hypothesis was wrong, but because the edit
+never reached the thing launchd consults.
+
+Two supporting facts from the same boot: `backboardd` (pid 46) is healthy and
+never exits (`sent` 1661→1986 across the samples), and it performs **zero**
+bootstrap requests — no `OP2 BSTRAP` line from pid 46 at all. It never checks
+the name in, and it never talks to the bootstrap port directly; launchd must be
+handing it ports at spawn.
+
+So the next lever is the cache, not the plist: either remove the name from
+`xpcd_cache.dylib` as well (it is a Mach-O data section, so the layout has to be
+understood first), or delete the cache and see whether launchd rebuilds it from
+the plists — which would settle whether the cache is authoritative at all.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
