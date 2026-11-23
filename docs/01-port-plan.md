@@ -400,6 +400,71 @@ in its body, with launchd's queue at `q=2/128` (B164: `q=0/128`). Reply-port
 names are recycled, so those are almost certainly two different ports — which is
 also why a name-keyed map is the right structure and a pointer-keyed one is not.
 
+### B167: the watch counters answer it, and the answer is launchd
+
+The destination sample (below) is a side issue. The decisive numbers were
+already in the log, in `OP2 WATCH`, which reports *counters* rather than
+samples — so they cannot be a coincidence of when the dump ran:
+
+```
+OP2 WATCH: t=120s sb-reply   port=0xfffffff065672dc0 snd=0(+0) rcv=0(+0) q=0/5 wt=0
+OP2 WATCH: t=120s ld-nm13571 port=0xfffffff064c64100 snd=0(+0) rcv=0(+0) q=1/6 wt=0 \
+    head=id=0x77303074 sz=68
+OP2 WATCH: t=120s ld-nm16643 port=0xfffffff064c631e0 snd=0(+0) rcv=0(+0) q=1/6 wt=0 \
+    head=id=0x77303074 sz=68
+OP2 WATCH: t=120s ld-nm19971 port=0xfffffff064c64940 snd=0(+0) rcv=0(+0) q=1/6 wt=0 \
+    head=id=0x77303074 sz=68
+OP2 WATCH: t=120s ld-nm24067 port=0xfffffff064b9c8e0 snd=0(+0) rcv=0(+0) q=1/6 wt=0 \
+    head=id=0x77303074 sz=68
+```
+
+Three things follow, none of them ambiguous:
+
+- **`sb-reply snd=0(+0)`** — not one message was ever *sent* to SpringBoard's
+  reply port, over the whole watch window. Not "the reply was stolen by another
+  thread": it never existed. The peer never answered.
+- **`ld-nm19971` is the port SpringBoard sent to.** It is the same address that
+  B167's SEND[6] prints as its destination (`0xfffffff064c64940`, launchd,
+  `nm=19971`), and its queued head is `id=0x77303074 sz=68` — `0x77303074` is
+  `"w00t"`, libxpc's handshake message id, and 68 = the 52-byte send plus one
+  16-byte port descriptor. So SpringBoard's request is *sitting unread* in a
+  launchd port.
+- **`rcv=0(+0)` and `wt=0` on all four** — launchd never receives it and no
+  thread is waiting on it. Four different launchd ports, each holding one
+  unserviced `w00t`, none drained over 120 s.
+
+launchd's own census agrees and shows it is not transient:
+
+```
+t=60s   launchd recv=986 kl=691 wt=0 backlog=28 deadend=27
+t=120s  launchd recv=987 kl=728 wt=0 backlog=16 deadend=16
+t=180s  launchd recv=985 kl=731 wt=0 backlog=16 deadend=16
+t=240s  launchd recv=921 kl=685 wt=0 backlog=20 deadend=19
+```
+
+`deadend ≈ backlog` means almost every backlogged launchd port has **no
+waiter**, and `recv` does not grow — launchd stops servicing its ports early and
+never resumes.
+
+The thread states say the same thing. `x16` is negative for Mach traps
+(`mach_msg_trap = -31`) and positive for BSD syscalls, and **no launchd thread
+is in a Mach trap at any sample**: T0 is in `sigsuspend_nocancel` (410) and the
+rest are libdispatch workers parked in `workq_kernreturn` (368).
+
+```
+OP2 TASK: pid=1 launchd n=4 T0 pc=... x16=410 x0=0x0 mopt=0xffffffffffffffff(SND+RCV)
+OP2 TASK: pid=1 launchd n=4 T1 pc=... x16=368 x0=0x100 mopt=0x171603b40
+```
+
+(The `(SND+RCV)` decoration on T0 is a probe misread: `mopt` is `x4`, which is
+`-1` garbage for a non-`mach_msg` syscall, and the probe expands all-ones to
+every flag. It has been labelling launchd's main thread as "in mach_msg" in
+every boot.)
+
+So M4's blocker is not SpringBoard and not the kernel IPC path. **launchd stops
+reading its own ports, and every Mach service lookup behind it blocks.** SpringBoard's
+is simply the first one, and it happens to be AttentionAwareness's.
+
 ### B167: sample the destination at send time
 
 The conclusion from B166 is that a pointer captured at send time cannot be
