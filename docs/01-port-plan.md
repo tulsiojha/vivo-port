@@ -29,10 +29,11 @@ Two deviations from what M3 originally specified, both deliberate:
 - The launchd job cache is not installed; daemons run with
   `cs_enforcement_disable=1 launchd_unsecure_cache=1`.
 
-M4 is open. The framebuffer path works end to end — SpringBoard presents a
-1242×2208 surface and our driver scales it down to 480×854 — but the presented
-surface is blank (`nz≈456` of 2.7 M pixels), so the panel still shows the splash
-logo. Exit criterion (**visible lock screen, touch acknowledged**) is not met.
+M4 is open. The framebuffer path works end to end — SpringBoard allocates and
+presents a 1242×2208 surface, our driver scales it down to 480×854 — and
+userland has drawn exactly one thing into it: the Apple boot logo at its native
+194×237, centred. Nothing follows it, so the panel shows a logo and never a lock
+screen. Exit criterion (**visible lock screen, touch acknowledged**) is not met.
 The current blocker is described at the end of M4.
 
 Disk headroom is a live constraint: the volume burns ~4–15 MiB per boot, so the
@@ -131,22 +132,60 @@ presents a 1242×2208 surface, backboardd notifies (types 3 and 5), and our
 driver copies it down to the 480×854 panel:
 
 ```
-OP2 FB: present #2 surf 2 (1242x2208 bpr 5120) mask 0x1 shown 2 nz~456
+OP2 FB CP: copy=2 skip_src=0 skip_bounds=0 surf=1242x2208 bpr=5120 off=0x0 len=0xac8000 dst_nz=4
+OP2 FB: userland content bbox x 524..717 y 929..1165 in 1242x2208 (29457 px)
 OP2 FB: copy 1242x2208 -> 480x854 stride 1920 dst_nz=4/412
 ```
 
-`nz~456` is the problem: the surface exists but is essentially black, so the
-copy has nothing to show. SpringBoard is not hung — it is idle, blocked in a
-plain `mach_msg_trap` receive with no trapped-message block, and it is still
-exchanging messages (`OP2 SBMSG`, ~40 records). Only three processes remain
-alive (launchd, SpringBoard, backboardd), so the open question is **what should
-be telling SpringBoard to draw**, not who failed to answer it.
+The surface is genuinely open and readable (11.3 MB, `kernelAddress()` valid,
+bounds check passed, zero skipped copies), and it is **not** empty. It contains
+one 193×236 blob of 29457 pixels, dead centre — the Apple logo at its native
+194×237. That is userland's own draw, not our splash: the splash is painted into
+`fPixels` (the 480×854 panel buffer) at 74×90, while this bbox is measured on
+the client surface at 1242×2208. So ProgressUI rendered the boot logo 1:1 and
+then stopped, which is why the panel looks unchanged — the two logos are the
+same asset at the same relative size.
+
+SpringBoard is not hung either: it is idle in a plain `mach_msg_trap` receive
+with no trapped-message block, and still exchanging messages (~40 `OP2 SBMSG`).
+The system is not collapsed to three processes — `OP2 TASKDUMP: begin, 64
+task(s)` — the dump just prints a hardcoded whitelist (SpringBoard, backboardd,
+launchd). The open question is **what should be telling SpringBoard to leave the
+boot logo**, not who failed to answer it.
 
 That question is the successor to the long-running "dead XPC peer" hunt, which
 is now closed: the peer was `mobileactivationd`, dying at a startup branch this
 port already had a patch for but had never applied to the image (see
 `tools/mkroot-hfs.sh`). With the patch it survives a whole capture — 0 exits,
 0 traps, against 8–22 SIGTRAP deaths per boot before.
+
+### Open issue, not the M4 blocker: available memory collapses late
+
+`memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
+that varies by minutes:
+
+```
+b159  t=60 91057   t=120   102    t=180   100    t=240   112
+b160  t=60 147015  t=120 136729   t=180 135912   t=240 134502   <- no collapse
+b162  t=60 140843  t=120 131792   t=180   295    t=240   294
+b163  t=60 148406  t=120 136509   t=180 134367   t=240   307
+```
+
+In B163 the drop from 134367 to 307 pages (≈525 MB in ~40 s) coincides with an
+8–12× eMMC read ramp — 18096 reads in the 20 s before t=180, then 164704 and
+225640 in the next two intervals. The allocator behind that is not yet
+identified.
+
+Two traps in reading this:
+
+- `pressure=0` in `OP2 MSPRESS` does **not** mean memory is healthy. The field is
+  `memorystatus_available_pages_pressure` — the *threshold* — which the
+  `/defaults` override sets to 0. So `OP2 VMPRESSURE: not killing -- memorystatus
+  reports no pressure` means "the tripwire is set to zero", not "there is no
+  pressure". With it zeroed, a collapsing system thrashes instead of culling.
+- It is not the M4 blocker: SpringBoard's two presents happen before t=60, with
+  ~580 MB available, minutes before any collapse. B156 had already tested the
+  hypothesis directly by disabling jetsam outright, and the stall was identical.
 
 ## M5 — beyond (not in current scope)
 
