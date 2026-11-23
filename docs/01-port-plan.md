@@ -678,6 +678,62 @@ The next instrument has to produce it, and it cannot come from the port: `nm`
 is only launchd's local name number. It has to come from the `bootstrap_*`
 request bodies, which do carry the service name as a `string_t`.
 
+### B170: the hook works, and finds the port in limbo
+
+The bootstrap hook fires and names real services — 2160 lookups, 578
+handshakes, 325 name bindings, 15 distinct names:
+
+```
+OP2 BSTRAP: pid=30 id=0x10000000 loc=4867 sz=196 name=com.apple.mobile.keybagd.mach
+OP2 BSNAME: nm=4611 pid=60 name=com.apple.cfprefsd.daemon
+OP2 BSNAME: nm=5895 pid=50 name=com.apple.logd
+```
+
+Sixth identical stack for SpringBoard (`pid=42`, `x16=-31`, `mopt=0x400400e(RCV)`).
+
+Three things it settles, and one it does not.
+
+**Settled: the parked destination is a port in limbo.** The RPMAP HIT reads
+`right=SEND(0x10000) sor=0 ms=0 q=0/6 rnm=0` — the same shape as B167, but
+`ipc_port.c:608-612` names it:
+
+```c
+} else {
+        /* make port be in limbo */
+        port->ip_receiver_name = MACH_PORT_NULL;
+        port->ip_destination = IP_NULL;
+}
+```
+
+Releasing a receive right clears `ip_receiver_name` and `ip_mscount` (line 590)
+but leaves `ip_receiver` valid, so the port still passes `st=1`. XNU's own kmsg
+tracing calls the same state "in-transit" (`ipc_kmsg.c:692`). So `rnm=0` is not
+a missing reading and not a stale pointer — **the service released its receive
+right and the send right SpringBoard holds now points at a port nothing can
+ever receive from.** My B167 guess ("a port whose receive side is gone") was
+right in substance; the mechanism is limbo, and `ms=0` is a *consequence* of
+it (line 590), not independent evidence.
+
+**Settled: four launchd ports hold `w00t` handshakes that never drain**, with
+`kl=0 wt=0` and `q` frozen across three samples 120 s apart:
+
+```
+ld-nm15363 q=2/6   ld-nm19459 q=1/6   ld-nm25091 q=1/6   ld-nm31491 q=3/6
+```
+
+**Not settled: their names.** None of the four is in the 325 bindings, and the
+reason is instrumentation, not absence. The hook printed its *first* 200 events;
+the budget ran out at log line 925 and SpringBoard's dump does not begin until
+1650, so every lookup SpringBoard made was invisible — the log appears to say
+SpringBoard never performed one. It also lost 184 handshakes to thread-local
+keying (lookup and handshake on different threads) and 72 to `dnm == 0`, which
+is the limbo case above: those handshakes arrived at ports that had *already*
+lost their names, so the nm table could not record them.
+
+B171 addresses all three: a 32-entry ring of the last lookups printed at dump
+time, a port-object→name table keyed on the address so a limbo port can still
+be named, and consume-once pending names with an owner re-check.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
