@@ -673,6 +673,14 @@ more than one name in this state and SpringBoard's next call blocks the same
 way. The stack being identical is consistent with that: the *code path* is the
 same whether the name is A or B.
 
+> **Superseded by B174.** The name was right and the "more than one name"
+> inference was wrong. SpringBoard performs exactly five bootstrap lookups in
+> the whole boot, the last of them `com.apple.AttentionAwareness` on the reply
+> port it parks on, and no process ever checks that name in. B165's plist
+> removal could not have shown anything: the instrument to see whether the
+> lookup still happened did not exist until B174. See "B174: the blocked
+> service is `com.apple.AttentionAwareness`" below.
+
 What is still missing is the **name of the port that is actually unclaimed**.
 The next instrument has to produce it, and it cannot come from the port: `nm`
 is only launchd's local name number. It has to come from the `bootstrap_*`
@@ -859,6 +867,57 @@ B174 keeps SpringBoard's lookups in a separate 16-entry table that nothing
 else writes. This is not a guess about which lookups are interesting:
 SpringBoard is the process that parks, so only its lookups can name the call
 it parks on.
+
+### B174: the blocked service is `com.apple.AttentionAwareness`
+
+SpringBoard performs exactly **five** bootstrap lookups in the entire boot, and
+the table survives all four samples unchanged:
+
+```
+OP2 BSSB: t=240s total=5
+OP2 BSSB: seq=1 pid=42 loc=3075 sz=260 name=com.apple.system.notification_center
+OP2 BSSB: seq=2 pid=42 loc=3843 sz=236 name=com.apple.logd
+OP2 BSSB: seq=3 pid=42 loc=3843 sz=220 name=com.apple.cfprefsd.daemon
+OP2 BSSB: seq=4 pid=42 loc=3843 sz=248 name=com.apple.CARenderServer
+OP2 BSSB: seq=5 pid=42 loc=3843 sz=224 name=com.apple.AttentionAwareness
+```
+
+Four of the five use reply port **3843**, which is also the port SpringBoard is
+parked on. `SEND[4]` — the send carrying `BOOT` — is byte-for-byte the fifth
+lookup (`sz=224`, loc=3843), and the parked `SEND[7]` is the very next thing on
+that reply port (`sz=228`, to a port whose owner is gone). The last lookup
+before the park is `com.apple.AttentionAwareness`.
+
+So the chain is:
+
+1. SpringBoard looks up `com.apple.AttentionAwareness` on its bootstrap port
+   (proved: destination object == `task->itk_bootstrap`).
+2. launchd returns a send right to a port whose receive right is released —
+   `active=1 q=1/6 nm=0 sr=0 ms=0`, the limbo signature from B170.
+3. SpringBoard sends its 228-byte handshake there and blocks on reply port
+   3843, which will never receive.
+4. **No process ever checks in for that name.** Not one `OP2 BSTRAP` line in
+   the boot carries `AttentionAwareness` from any pid other than SpringBoard's
+   own lookup.
+
+The name was right in B164 for the wrong reason, and B165 discarded it for a
+reason that no longer holds. B164 read it from a body scan on a message with no
+evidence it was a lookup; B165 removed the plist registration and saw nothing
+change, but that boot could not show whether SpringBoard still performed the
+lookup, because the instrument to see it did not exist yet. B174 does show it.
+
+**The one link still inferred, not proved:** that the port launchd returned for
+this lookup is the same port SpringBoard parked on (`rmt=7427`). The evidence
+is the shared reply port and the ordering; the proof would be the port
+descriptor in launchd's reply, which nothing captures yet.
+
+The obvious next test is therefore the one B165 attempted, now with an
+instrument that can read the result: remove `com.apple.AttentionAwareness` from
+backboardd's `MachServices` and check whether SpringBoard's fifth lookup
+disappears and it stops parking. If launchd creates the port from that plist
+entry and backboardd never checks in — plausible, since `strings backboardd`
+has no such string — then removing the entry makes the lookup fail cleanly and
+SpringBoard should take its no-service path instead of blocking forever.
 
 ### Open issue, not the M4 blocker: available memory collapses late
 
