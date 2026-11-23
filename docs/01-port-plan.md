@@ -125,6 +125,13 @@ Remaining for this milestone:
 
 **Exit criterion:** a visible iOS lock screen; touch input acknowledged.
 
+**Status after B176:** the launchd/bootstrap block that stalled SpringBoard for
+thirteen boots is **cleared**. SpringBoard no longer parks on a service lookup;
+it runs eight threads and services its reply port. The first frame has still
+not been drawn (`presents=2`, unchanged), so M4 remains open — but the thing
+that was preventing SpringBoard from getting anywhere is gone. See
+"B176: the cache edit unblocks SpringBoard" at the end of this section.
+
 ### Where M4 stands (B163)
 
 The display pipeline is proven up to the last step. SpringBoard allocates and
@@ -963,6 +970,70 @@ So the next lever is the cache, not the plist: either remove the name from
 `xpcd_cache.dylib` as well (it is a Mach-O data section, so the layout has to be
 understood first), or delete the cache and see whether launchd rebuilds it from
 the plists — which would settle whether the cache is authoritative at all.
+
+### B176: the cache edit unblocks SpringBoard
+
+The cache turned out to be a **binary plist embedded in a Mach-O section**, not
+a compiled database:
+
+```
+section __xpcd_cache, segname __TEXT, offset 2820, size 0xa04b4
+blob starts: bplist00 ...
+top keys: AppExtensions, LaunchDaemons, VersionNumber,
+          SystemLibraryTreeState, AppRemovalServices, SystemXPCServicesState
+```
+
+`LaunchDaemons` is a dict of 348 entries keyed by **plist path**, and each value
+is a full copy of that daemon's plist — including `MachServices`. That is the
+job database launchd actually uses, and the backboardd entry still carried all
+20 service names after the on-disk plist had been edited to 19.
+
+Because it is a plist, the edit can be surgical: the name occurs exactly once,
+framed as a 28-byte bplist ASCII string (`0x1c` length byte + 28 bytes at file
+offset `0x71f3f`). Replacing it with another 28-byte string keeps every object
+offset identical — no resize, no section fixup, no Mach-O surgery:
+
+```
+com.apple.AttentionAwareness  ->  com.apple.op2.DisabledSvc001
+```
+
+The image was verified after the edit (embedded plist still parses, 20 entries,
+real name absent, replacement present, section offset/size unchanged) and
+flashed. The code signature over the dylib is invalidated by this, which
+`cs_enforcement_disable=1` already covers.
+
+**Result — a regime change, not variance:**
+
+| | B174 | B175 (plist) | B176 (plist + cache) |
+|---|---|---|---|
+| SpringBoard `sent` at t=240 | 124 | 291 (+0) | **2451 (+1945)** |
+| SpringBoard `recv` at t=240 | 39 | 116 (+0) | **978 (+808)** |
+| SpringBoard threads | 2 | 2–3 | **8** |
+| T0 state | `mach_msg_trap` RCV | `mach_msg_trap` RCV | **BSD syscall `x16=334`** |
+| `sb-reply` | `snd=0(+0) rcv=0(+0)` | `snd=0(+0) rcv=0(+0)` | **`snd=68(+68) rcv=68(+68) KL+ DRAIN`** |
+| bootstrap lookups | 5 | 6 | **69** |
+
+SpringBoard still looks `com.apple.AttentionAwareness` up — it cannot know the
+service is gone — but the lookup now **fails cleanly** instead of returning a
+limbo port, and it moves on. Exactly one lookup appears, so this is not a retry
+loop. It then goes on to look up bulletinboard, frontboard, mediaremoted,
+coremedia, passd, analyticsd, `com.apple.springboard.statusbarservices` and
+sixty more.
+
+Two launchd ports still hold unread `w00t` handshakes at t=240
+(`ld-nm34563` q=3/6, `ld-nm25347` q=1/6, both `kl=0`), but SpringBoard is not
+blocked on them. One port that *was* stuck now resolves and drains:
+`ld-nm38915 … svc=com.apple.distributed_notifications@1v3 KL+ DRAIN`.
+
+**What this does and does not prove.** It proves the `attention` stage's premise
+was right all along — a missing service is a normal condition clients handle,
+and a registered-but-never-claimed one is the case that blocks — and that the
+only reason B165 and B175 changed nothing was that neither reached launchd's
+database. It does **not** fix the underlying defect: launchd still hands out
+send rights to ports whose receive right has been released, and two such ports
+remain. It also does not produce a frame: `presents=2 kicks=104 shown=2` is
+unchanged across all three boots, so the display path is the next problem, not
+the bootstrap path.
 
 ### Open issue, not the M4 blocker: available memory collapses late
 
