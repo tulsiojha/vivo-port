@@ -38,6 +38,17 @@ TASK_RE = re.compile(
     r"pc=0x([0-9a-fA-F]+) lr=0x([0-9a-fA-F]+) x16=(\S+) .*?"
     r"why=(\S+) st=(\S+)")
 
+# User backtraces and the task's own dyld image list (B164). The image list
+# matters because SpringBoard is a standalone executable, not a cache member:
+# without its per-boot load address, every frame inside SpringBoard resolves to
+# nothing. dyld places images contiguously, so each image's extent runs to the
+# next image's base.
+IMG_RE = re.compile(r"OP2 IMG: T(\d+) +\d+ 0x([0-9a-fA-F]+) (\S+)")
+UBT_RE = re.compile(r"OP2 UBT: T(\d+) 0x([0-9a-fA-F]+)")
+USTK_RE = re.compile(
+    r"OP2 USTK: T(\d+) pc=0x([0-9a-fA-F]+) lr=0x([0-9a-fA-F]+) "
+    r"fp=0x([0-9a-fA-F]+) sp=0x([0-9a-fA-F]+)")
+
 
 def flags_str(v):
     try:
@@ -90,6 +101,36 @@ class Resolver:
         return nm, static - base
 
 
+def load_task_images(text):
+    """{thread index: [(load address, name)]} from OP2 IMG lines."""
+    imgs = {}
+    for t, base, name in IMG_RE.findall(text):
+        imgs.setdefault(int(t), []).append((int(base, 16), name))
+    for t in imgs:
+        imgs[t].sort()
+    return imgs
+
+
+def resolve_in_task(imgs, addr):
+    """Resolve an address against a task's own image list.
+
+    The bound matters: a bare "nearest preceding base" answer is confidently
+    wrong for any address below the first image or past the last one (a
+    synthetic frame at 0x20813f5a0 resolved to "SpringBoard + 0x10413f5a0").
+    Beyond 256 MiB from the base, decline and let the cache resolver try.
+    """
+    if not imgs:
+        return None
+    bases = [b for b, _ in imgs]
+    j = bisect.bisect_right(bases, addr) - 1
+    if j < 0:
+        return None
+    base, name = imgs[j]
+    if addr - base > (256 << 20):
+        return None
+    return name, addr - base
+
+
 def main():
     args = sys.argv[1:]
     cache = DEFAULT_CACHE
@@ -121,8 +162,11 @@ def main():
     print("slide 0x%x from %s" % (slide, log))
 
     tasks = TASK_RE.findall(text)
-    if not tasks:
-        sys.exit("no OP2 TASK lines found")
+    ubt = {}
+    for t, a in UBT_RE.findall(text):
+        ubt.setdefault(int(t), []).append(int(a, 16))
+    if not tasks and not ubt:
+        sys.exit("no OP2 TASK or OP2 UBT lines found")
 
     res = Resolver(cache, slide)
     print("%-5s %-24s %-3s %-16s %s" % ("pid", "process", "T", "state", "pc -> symbol"))
@@ -147,6 +191,28 @@ def main():
     print("grouped:")
     for (name, nm, off), cnt in sorted(seen.items(), key=lambda kv: -kv[1]):
         print("  %3dx  %-24s %s + 0x%x" % (cnt, name[:24], nm, off))
+
+    if ubt:
+        timgs = load_task_images(text)
+        heads = {int(t): (pc, lr, fp, sp)
+                 for t, pc, lr, fp, sp in USTK_RE.findall(text)}
+        print()
+        print("user backtraces (frame 0 = pc at sample time, 1..n = callers):")
+        for t in sorted(ubt):
+            h = heads.get(t)
+            print("  thread T%d  (%d images known)" % (t, len(timgs.get(t, []))))
+            if h:
+                print("    pc=0x%s lr=0x%s fp=0x%s sp=0x%s" % h)
+            for i, a in enumerate(ubt[t]):
+                hit = resolve_in_task(timgs.get(t), a)
+                if hit:
+                    nm, off = hit
+                    where = "task image"
+                else:
+                    nm, off = res.resolve(a)
+                    where = "cache"
+                print("    #%-2d 0x%x  %-34s + 0x%-8x (%s)" %
+                      (i, a, nm, off, where))
 
 
 if __name__ == "__main__":
