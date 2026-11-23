@@ -614,6 +614,60 @@ The three leaders are all on the reference's `disabled.plist` list, which exists
 because the reference saw the same churn. That is the `services` stage, and it
 is the next thing to try.
 
+### B169: the services stage works, and does not unblock anything
+
+`M4_STAGES="services logs"` — 18 jobs disabled, including `fairplayd.H2`,
+`mediaserverd` and the crash reporters. It demonstrably took effect, and the
+system is visibly healthier:
+
+| | B168 | B169 |
+|---|---|---|
+| `fairplayd.H2` mentions | 85 | **0** |
+| `PROC_EXIT` lines | 53 | 11 |
+| SpringBoard pid | 46 | **42** |
+| SpringBoard receive ports | 12 | **110** |
+| SpringBoard knotes | 5 | **45** |
+| framebuffer selector calls | 38 | **52** |
+
+So SpringBoard starts earlier, holds nine times as many ports, and touches the
+framebuffer more. The churn the reference disabled was real and is gone.
+
+And SpringBoard is still in the identical place — **fifth boot, frames 0–16
+unchanged**, still AttentionAwareness client init, still the synchronous reply
+wait, `sb_w=0 sb_s=0`, `sb-reply snd=0(+0)`, still 96 images loaded.
+
+launchd is marginally better too (`backlog` 19→18→13→12, `deadend` tracking it)
+but the shape is the same: no waiter on any of its ports at any sample, and the
+`w00t` handshakes still sitting unread.
+
+### The diagnosis, converged
+
+Five boots, three rootfs configurations, and the same stack every time. The
+chain is now consistent with every observation:
+
+1. launchd holds the receive right for a Mach service port whose job has never
+   called `bootstrap_check_in`. That is what launchd does for a registered name
+   nobody claims: it creates the port and keeps the receive right until the job
+   checks in.
+2. A client's `w00t` handshake to that port therefore lands in **launchd's**
+   queue and stays there — `q=1/6`, `rcv=0(+0)`, `kl=0`, `wt=0`. launchd never
+   reads it because launchd services ports through kqueue knotes, and this port
+   has none.
+3. The client waits on a reply port that never receives (`snd=0(+0)`).
+
+SpringBoard's client is AttentionAwareness, whose service name is
+`com.apple.AttentionAwareness`, registered only by `com.apple.backboardd.plist`
+— and `strings backboardd` has no such string, so backboardd cannot check in
+for it. Removing the registration (B165) did not help, which means there is
+more than one name in this state and SpringBoard's next call blocks the same
+way. The stack being identical is consistent with that: the *code path* is the
+same whether the name is A or B.
+
+What is still missing is the **name of the port that is actually unclaimed**.
+The next instrument has to produce it, and it cannot come from the port: `nm`
+is only launchd's local name number. It has to come from the `bootstrap_*`
+request bodies, which do carry the service name as a `string_t`.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
