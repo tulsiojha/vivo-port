@@ -422,15 +422,18 @@ OP2 RPMAP: nm=4611 slot=3 total=40 coll=7 HIT seq=40 id=0x10000000 st=1 dstowner
 OP2 RPMAP: HIT right=SEND(0x10000) sor=0 ms=0 q=0/6 rnm=0
 ```
 
-`right=SEND` rules out the dead-name and spent-send-once explanations. But
-`ms=0` on a port the sender holds a *copy-send* right to is internally
-inconsistent: `ipc_port_copy_send()` increments `ip_mscount`
-(`ipc_port.c:2012`), and `ip_mscount` is only zeroed at init
-(`ipc_port.c:637`) or when the receive right is destroyed (`ipc_port.c:590`).
-So the leading hypothesis is that the sample landed while the port was being
-torn down — a send racing a destroy. That is a hypothesis, not a finding: one
-number cannot separate "destroyed before the send" from "destroyed during it",
-and the next instrument has to.
+`right=SEND` rules out the dead-name and spent-send-once explanations. `ms=0`
+then says no `make_send` was ever recorded on that port. That is not
+self-contradictory — `ipc_port_copy_send()` only bumps `ip_srights`
+(`ipc_port.c:2057`), so a copy-send does not touch `ip_mscount` — but
+`ip_mscount` is zeroed in exactly two places: `ipc_port_init()`
+(`ipc_port.c:637`) and receive-right destruction (`ipc_port.c:590`). Together
+with `rnm=0` (no receiver name) and `q=0` (nothing queued), the reading is a
+port whose receive side is gone.
+
+Whether it was gone *before* the send or *during* it cannot be settled from one
+sample, and the difference matters: the first is a missing service, the second
+is a race in port teardown. The next instrument has to separate them.
 
 What B167 does settle is the shape of the question. It is not "which process is
 slow to answer". At the moment SpringBoard sent, its destination had no receive
