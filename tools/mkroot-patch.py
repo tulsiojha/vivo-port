@@ -267,26 +267,41 @@ def stage_logs(root, dry):
 def stage_attention(root, dry):
     """Stop launchd queueing SpringBoard's AttentionAwareness lookup forever.
 
-    B164's backtrace ends the guesswork about M4: SpringBoard is not in a
-    lockdown or activation query, it is parked in
+    SpringBoard is parked in
 
         bootstrap_look_up2("com.apple.AttentionAwareness")
 
-    sent to launchd (send-ring entry, id=0x10000000, <=REPLY-WAIT). backboardd
-    hosts that name -- it is in this very plist -- but never checks it in, so
-    launchd holds the request (its port queue is empty: q=0/128, i.e. launchd
-    took the message and is waiting on the service, not on I/O). SpringBoard
-    waits forever on a reply that cannot come.
+    and B174 established the mechanism, not just the name:
+
+    * the lookup is a genuine bootstrap request -- its destination port
+      object is literally `task->itk_bootstrap` (the probe's `BOOT` flag),
+      so the service name in the body is the lookup argument and not padding;
+    * it is the fifth and last of the five lookups SpringBoard makes in a
+      boot, and it shares reply port 3843 with the send it parks on;
+    * the port launchd returns is in **limbo** -- `active=1 q=1/6 nm=0 sr=0
+      ms=0`, i.e. ipc_port.c:608-612 has cleared the receiver name and the
+      mscount because the receive right was released;
+    * no process ever checks the name in (zero `OP2 BSTRAP` lines carry it
+      from any pid other than SpringBoard's own lookup).
+
+    So backboardd hosts the name -- it is in this very plist -- but never
+    checks it in, and launchd keeps handing out a send right to a port with
+    no receiver. SpringBoard's handshake lands in that queue and its reply
+    never comes.
 
     A missing service is a *normal* condition that every client handles: the
-    lookup returns BOOTSTRAP_UNKNOWN_SERVICE immediately and libxpc reports an
-    unavailable connection. A registered-but-never-checked-in service is the
-    one case that blocks, so removing the registration converts an infinite
-    hang into the error path the client already has.
+    lookup returns BOOTSTRAP_UNKNOWN_SERVICE immediately and libxpc reports
+    an unavailable connection. A registered-but-never-checked-in service is
+    the one case that blocks, so removing the registration converts an
+    infinite hang into the error path the client already has.
 
     This is a probe, not a fix: if SpringBoard then blocks on the next
     backboard.* name, the finding is that backboardd is not checking in at
-    all, which is a different (and larger) problem.
+    all, which is a different (and larger) problem. B165 tried exactly this
+    and saw no change, but that boot could not show whether the lookup still
+    happened -- no instrument existed. `OP2 BSSB` now reports SpringBoard's
+    lookups directly, so the same edit is finally readable: the fifth entry
+    should disappear, or the lookup should fail without parking.
     """
     name = 'com.apple.AttentionAwareness'
     p = os.path.join(root, 'System/Library/LaunchDaemons/'
