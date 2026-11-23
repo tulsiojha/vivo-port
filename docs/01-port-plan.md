@@ -461,9 +461,19 @@ OP2 TASK: pid=1 launchd n=4 T1 pc=... x16=368 x0=0x100 mopt=0x171603b40
 every flag. It has been labelling launchd's main thread as "in mach_msg" in
 every boot.)
 
-So M4's blocker is not SpringBoard and not the kernel IPC path. **launchd stops
-reading its own ports, and every Mach service lookup behind it blocks.** SpringBoard's
-is simply the first one, and it happens to be AttentionAwareness's.
+So M4's blocker is not SpringBoard and not the kernel IPC path. It is on
+launchd's side of the bootstrap protocol.
+
+> **Correction after B169.** I originally wrote here that "launchd stops reading
+> its own ports, and every Mach service lookup behind it blocks". B169 falsifies
+> the "every lookup" half: `ld-nm4867` — launchd's **bootstrap** port — services
+> 1062 messages in one sample and 1269 in the next (`snd=1062(+1062)
+> rcv=1064(+1064) q=0/128 kl=1 wt=0`, `KL+@180 DRAIN@180`). launchd answers
+> bootstrap traffic perfectly well. What is true is narrower and still
+> actionable: launchd registers a per-service port for jobs that never check in,
+> never wakes those ports (`kl=0 wt=0`), and the `w00t` handshakes accumulate
+> there while the bootstrap port itself is healthy. The `deadend ≈ backlog`
+> numbers above are those per-service ports, not the bootstrap port.
 
 ### B167: sample the destination at send time
 
