@@ -217,8 +217,10 @@ call is it in when it stops**, and has it even loaded those frameworks.
 
 ### B164: the parked call, apparently named
 
-B164 narrowed it to a synchronous `bootstrap_look_up2` issued from
-AttentionAwareness during client construction:
+B164 narrowed it to a synchronous XPC send issued from AttentionAwareness
+during client construction. `msgh_id=0x10000000` is libxpc's message id, not a
+MIG routine id (`bootstrap_look_up2` is 1000/0x3e8); the body of that message
+starts with the `CPX@` libxpc magic, which `sleh.c` already recorded in B150.
 
 ```
 OP2 SEND[4]: rmt=1799 loc=3331 id=0x10000000 sz=224 bits=0x131513 \
@@ -261,18 +263,53 @@ plist in `LaunchDaemons`/`LaunchAgents` registers it), and a 30 s boot cadence
 confirms the fresh image was the one booted. Result:
 
 - `grep -ci attention` over the whole 262 KiB capture: **0**.
-- `grep -c "id=0x10000000"`: **0**. There is no bootstrap lookup in the ring at
-  all, so the probe did not observe a *different* lookup either.
-- SpringBoard is in the **same** parked state, to the byte: T0 `pc`/`lr` are the
-  same offsets, `mopt=0x400400e(RCV)`, and its reply port is still `q=0/5` and
-  never receives anything.
-- Still 96 images loaded, still no `write()`. FB draws 52 → 51 → 38.
+- `grep -c "id=0x10000000"`: **0**. There is no XPC send in the ring at all, so
+  the probe did not observe a *different* lookup either.
+- SpringBoard's T0 user backtrace is **identical to B164's**, frame for frame,
+  including all eight AttentionAwareness frames. It is still the XPC reply wait
+  inside AttentionAwareness's client construction:
 
-So the `name=` field in B164's send ring was **not** the lookup argument. The
-send ring captures `name=` by scanning the message body for a `com.`-prefixed
-string; a 224-byte `bootstrap_look_up2` request body is mostly padding and the
-match was a string that happened to be in the buffer. Removing the registration
-changed nothing because the blocked lookup was never for that name.
+```
+#0  libsystem_kernel + 0x180f4   mach_msg_trap
+#1  libdispatch     + 0x17884
+#2  libdispatch     + 0x17d14
+#3  libxpc          + 0xa91c
+#4  Foundation      + 0x230828
+#5  Foundation      + 0x13910
+#6  Foundation      + 0x12938
+#7  Foundation      + 0x236320
+#8  AttentionAwareness + 0x9a40      <- identical in B164 and B165
+#9  AttentionAwareness + 0x9e9c
+#10 AttentionAwareness + 0xa348
+#11 AttentionAwareness + 0x9228
+#12 AttentionAwareness + 0x90fc
+#13 libdispatch     + 0x607d4
+#14 libdispatch     + 0x3eb8
+#15 AttentionAwareness + 0x908c
+#16 libobjc.A       + 0x13cc
+```
+
+- Reply port still `q=0/5`, never receives. Still 96 images loaded, still no
+  `write()`. Every one of the 38 framebuffer selector calls lands before t=60;
+  none after.
+
+So removing the registration did **not** move the call site. The `name=` field
+in B164's send ring was read out of a message body rather than parsed from a
+lookup argument, which is why it could not be trusted at the time — but static
+disassembly later showed the framework really does connect to
+`com.apple.AttentionAwareness` (see "Static: the service name was right"
+below). The name was right; the reading of *what was blocked* was wrong.
+
+What this leaves is narrower than before: SpringBoard is provably inside
+AttentionAwareness's client setup, waiting for an XPC reply, and **removing the
+service registration changed nothing** — so the block is not that lookup
+failing to resolve. B166's reply-port map exists to name the peer.
+
+Note on the evidence: B164 and B165 agree on `pc`/`lr` only because both are
+inside `mach_msg_trap`, which every `mach_msg` call goes through. The identity
+that matters is the user backtrace, and it has to be resolved with
+`tools/op2task-sym.py` — reading those addresses by hand, with two different
+slides, produced a wrong answer here once already.
 
 ### What B165 does establish
 
@@ -308,8 +345,138 @@ means "the parked send predates the ring", never "the send was not to a port".
 
 The fix is a small reply-port→destination map updated on every send that carries
 a reply port, keyed by `loc`, so the parked port's `nm` can be resolved directly
-instead of hoping it is still in an 8-deep ring. That is the next instrument
-change; it is not yet written.
+instead of hoping it is still in an 8-deep ring. That is B166.
+
+### B166: the map works, and exposes an unsound read
+
+No rootfs change — the image is B165's. The only difference is the reply-port
+map (`op2_rp_*` in `sleh.c`, 64 direct-mapped slots keyed by reply-port name).
+
+It resolves the parked call on the first try, which the ring never did:
+
+```
+OP2 RPMAP: nm=3587 slot=3 total=41 coll=7 HIT seq=41 id=0x10000000 st=1 dstowner=[<gone>] body=
+OP2 SEND[6]: rmt=7427 loc=3587 id=0x10000000 sz=228 bits=0x111513 dstowner=[<gone>] <=REPLY-WAIT
+OP2 PORT: dst port=0xfffffff05bf58760 is=0xfffffff05b46aaa0 owner=[?] sp=NOTASK kot=0x0 q=1/6 nm=0
+```
+
+`total=41 coll=7` says the table is barely used and 64 slots are ample. `HIT`
+says the parked port's own `nm` resolves to the send that used it — no recency
+guess, no ring-depth luck.
+
+**But the destination report cannot be trusted, and the same dump proves it.**
+Two sends earlier, the same dump prints a *live port object* at exactly the
+address that SEND[6]'s destination claims as its receiver space:
+
+```
+OP2 SEND[5]: rmt=7175 loc=0 id=0x77303074 sz=52 bits=0x80130013 dstowner=[launchd]
+OP2 PORT: dst port=0xfffffff05b46aaa0 is=0xfffffff05b1c42d0 owner=[launchd] q=1/6 nm=19203
+```
+
+`0xfffffff05b46aaa0` is a port owned by launchd in SEND[5], and an `ipc_space`
+in SEND[6]. An address cannot be both, so one of the two reads is of freed
+memory — and since SEND[5]'s report resolves an owner and a queue consistently,
+it is SEND[6]'s `port=0xfffffff05bf58760` that has been recycled. `q=1/6 nm=0`
+is then not "a stranded message in a dead port", it is whatever now occupies
+that chunk.
+
+The send-once explanation the probe used to cover this case is **wrong for this
+kernel**. `op2_port_report` says "for a send-once right `data` holds the target
+port", but `ipc_port_make_sonce_locked()` returns *the same* `ipc_port_t` and
+only bumps `ip_sorights` (`ipc_port.c:2216`); there is no separate naked
+object, so `data` is always the receiver space. Consequently the guard
+(`nm == MACH_PORT_NULL && ip_sorights > 0`) can never hold for the case it
+describes, and the branch has produced output **zero times in four boots**,
+while its `sp=NOTASK` fallback fires exactly twice in B164 and twice in B166 —
+both times on the parked request.
+
+So the honest state after B166: the parked call is `id=0x10000000, sz=228,
+bits=0x111513`, reply port name 3587, and the peer is **still unnamed** because
+the only pointer that could have named it is stale by dump time.
+
+One more datum worth keeping: the send immediately before it used the *same*
+reply-port name 3587 and went to launchd carrying `com.apple.AttentionAwareness`
+in its body, with launchd's queue at `q=2/128` (B164: `q=0/128`). Reply-port
+names are recycled, so those are almost certainly two different ports — which is
+also why a name-keyed map is the right structure and a pointer-keyed one is not.
+
+### B167: sample the destination at send time
+
+The conclusion from B166 is that a pointer captured at send time cannot be
+dereferenced minutes later. So B167 stops doing that. Everything the dump needs
+is copied out of the entry while `ipc_entry_lookup` still holds it:
+
+- `IE_BITS_TYPE(e->ie_bits)` — SEND / SEND_ONCE / DEAD_NAME / RECEIVE,
+- `ip_sorights`, `ip_mscount`,
+- `imq_msgcount`, `imq_qlimit`, `imq_receiver_name`.
+
+Those six numbers classify the destination without touching it again, and the
+right's type is the fact the pointer was standing in for: a `DEAD_NAME` means
+the send could not have been delivered, a spent `SEND_ONCE` means the same, and
+a plain `SEND` with `mscount` advanced means the peer had it and did not answer.
+
+Result, at the parked request (reply port `nm=4611`):
+
+```
+OP2 RPMAP: nm=4611 slot=3 total=40 coll=7 HIT seq=40 id=0x10000000 st=1 dstowner=[<gone>] body=
+OP2 RPMAP: HIT right=SEND(0x10000) sor=0 ms=0 q=0/6 rnm=0
+```
+
+`right=SEND` rules out the dead-name and spent-send-once explanations. But
+`ms=0` on a port the sender holds a *copy-send* right to is internally
+inconsistent: `ipc_port_copy_send()` increments `ip_mscount`
+(`ipc_port.c:2012`), and `ip_mscount` is only zeroed at init
+(`ipc_port.c:637`) or when the receive right is destroyed (`ipc_port.c:590`).
+So the leading hypothesis is that the sample landed while the port was being
+torn down — a send racing a destroy. That is a hypothesis, not a finding: one
+number cannot separate "destroyed before the send" from "destroyed during it",
+and the next instrument has to.
+
+What B167 does settle is the shape of the question. It is not "which process is
+slow to answer". At the moment SpringBoard sent, its destination had no receive
+right in a usable state, and no reply was ever going to arrive.
+
+### Static: the service name was right, the mechanism was not
+
+`AttentionAwareness.framework` does create an XPC connection to
+`com.apple.AttentionAwareness`. Disassembling the cache at the frame the
+backtrace keeps landing on:
+
+```
+1a2ef9ac4  adrp x0, 0x1a2f09000
+1a2ef9ac8  add  x0, x0, #0x159   ; "com.apple.AttentionAwareness"
+1a2ef9ad0  add  x1, x1, #0x921   ; "AttentionAwareness"
+1a2ef9ad4  bl   0x1a2f089fc
+```
+
+So B164's `name=` string was substantively right even though the message was a
+libxpc message (`msgh_id=0x10000000`, `CPX@` body) and not a `bootstrap_look_up2`.
+
+The name is registered by exactly one thing — `com.apple.backboardd.plist`'s
+`MachServices` — and **no provider binary contains the string**:
+
+```
+$ grep -rl com.apple.AttentionAwareness \
+    /Volumes/<image>/{usr/libexec,usr/sbin,bin,sbin,System/Library/...}
+System/Library/PrivateFrameworks/AttentionAwareness.framework/Info.plist
+System/Library/PrivateFrameworks/TelephonyUtilities.framework/callservicesd
+System/Library/LaunchDaemons/com.apple.backboardd.plist
+```
+
+`strings backboardd | grep -i attentionaware` is empty. So launchd registers a
+name for a job whose code never calls `bootstrap_check_in` for it — the
+registered-but-never-claimed case.
+
+Except B165 removed that `MachServices` entry, re-verified in the flashed image
+(19 names left, `com.apple.AttentionAwareness` absent), and SpringBoard's
+backtrace is **unchanged** — same frames, all eight AttentionAwareness frames.
+So the hang is not that lookup resolving to a stale registration either. A
+missing service fails fast; this does not.
+
+Three boots (B164, B165, B167) now show the identical stack, and B165 shows the
+one obvious cause removed. The next question is therefore about the reply wait
+itself, not about the service: `Foundation + 0x230828` is the synchronous
+`NSXPCConnection` reply wait, and it is not timing out.
 
 **backboardd's stuck thread is pre-existing.** In both boots exactly one
 backboardd thread is in `ulock_wait` (`x16=515`) instead of a receive, at the
