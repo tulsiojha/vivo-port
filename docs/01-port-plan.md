@@ -159,6 +159,68 @@ port already had a patch for but had never applied to the image (see
 `tools/mkroot-hfs.sh`). With the patch it survives a whole capture — 0 exits,
 0 traps, against 8–22 SIGTRAP deaths per boot before.
 
+### Reference comparison (OnePlus 2, read 2026-11-23)
+
+Our M4 corresponds to the reference's M6 → M7, not to its M4. Its lock screen
+(M19) came only after Metal; we do not need Metal for a first frame, because the
+reference's own blank-screen root cause was the opposite: with `metal=2` the
+`AGXAccelerator` stub made CoreAnimation encode hardware command buffers and
+produce black surfaces (`nz=0`). `metal=0` and the CPU rasterizer is the working
+configuration, and that is what we run.
+
+The reference fixes that could plausibly have been missing here were all checked
+and are already present: `kOP2SurfaceRelease` (selector 1) really frees,
+`kOP2FBSurfaceIsReplaceable` (selector 49) returns 1, `kOP2FBGetDisplaySize`
+and `kOP2FBSupportedFrameInfo` both report 1242×2208, and the carveout is 12 MiB
+× 3 slots for 11.3 MiB surfaces. So M4 is not a case of a known fix that was
+never ported — unlike `mobileactivationd`.
+
+The one thing the reference had that this port did not is **userland logs**.
+Its SpringBoard evidence is all `|SpringBoard|` lines, and its decisive sequence
+is a checklist we can now compare against directly:
+
+```
+|SpringBoard| [FBSDisplaySource 1-1] initialized <FBSDisplayConfiguration: ... 414x736@3x>
+|SpringBoard| Entering FBSystemAppMain()
+|SpringBoard| [com.apple.springboard] Bootstrap complete with label: com.apple.SpringBoard
+|SpringBoard| [BKSSystemApplication] Bootstrapping complete!
+|backboardd|  System app connected: <BKSystemApplication: com.apple.springboard>
+|backboardd|  Locking backlight to current value:YES
+```
+
+### What B163 says SpringBoard is doing
+
+Three independent kernel-side facts, all from B163:
+
+- `OP2 ULOGCNT: sb_w=0 sb_s=0` — SpringBoard has made **zero** `write()` and
+  zero `sendto()` calls. It is parked before its own first log statement, which
+  is why the reference's checklist above cannot be matched yet.
+- `n=2` threads. The reference's SpringBoard had a full thread set.
+- Its XPC traffic names exactly 16 services: notify, cfprefsd, logd,
+  `com.apple.springboard`, keybagd, managedconfiguration, purplebuddy. **No
+  backboardd, no FrontBoard, no CARenderServer, no iohideventsystem.** A process
+  that has not connected to backboardd cannot be waiting on it.
+- `OP2 PORT: rcv ... owner=[SpringBoard] q=0/5` — it is blocked *receiving* on a
+  reply port it owns, i.e. waiting for an answer to something it already sent.
+
+So the open question is now narrow and answerable: **which FrontBoard/BackBoard
+call is it in when it stops**, and has it even loaded those frameworks.
+
+### Next boot (B164) measures
+
+The kernel now dumps, for SpringBoard at `op2_dump_at`:
+
+- `OP2 IMGS:` the dyld image list — which frameworks are loaded, and where
+  SpringBoard itself is loaded (it is a standalone executable, not a cache
+  member, so this is also what makes its own frames readable).
+- `OP2 UBT:` / `OP2 USTK:` the user backtrace from the saved frame pointer,
+  with a raw stack scan as fallback.
+- `|SpringBoard|` lines via the newly enabled userland relay, budgeted to
+  32 KiB (`op2ulogbudget`). This may legitimately stay empty while `sb_w=0`.
+
+Decode with `tools/op2task-sym.py <log>`: frames resolve against the task's own
+image list first and the shared cache second.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
