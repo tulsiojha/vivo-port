@@ -42,9 +42,19 @@ All XNU work is in `xnu/` on branch `msm8916`, derived directly from
 - `iokit/Kernel/arm/OP2CPU.cpp`, `OP2KeyStore.cpp` — guards widened so the
   CPU and key-store stubs build for MSM8916.
 
+## Ported since this file was written
+
+- **eMMC** — `bsd/dev/op2_emmc.c` drives SDHCI `0x7824900` (CMD18 multi-block,
+  CMD12 abort, retries) and mounts the journaled HFS+ root on the `system`
+  partition. See `docs/01-port-plan.md`, M3.
+- **Display** — `iokit/Kernel/arm/OP2Framebuffer.cpp` is retargeted to the
+  MDSS 480×854 panel at `0x83000000` and copies a 1242×2208 client surface
+  down to it. M4 depends on this and it works.
+- **I²C** — `iokit/Kernel/arm/OP2I2C.cpp` is up on the QUP blocks.
+
 ## Not yet ported
 
-Display/framebuffer (`OP2Framebuffer` uses MDP5 1080×1920; ours is MDSS
-480×854), digitizer (RMI4 on I²C-5), GPU (A306 vs A430), eMMC driver,
-battery, USB console in XNU. These need real hardware feedback before they
-are worth writing — the M0 gate is still open.
+Digitizer (Synaptics RMI4 on I²C-5 `0x20` — the I²C controller exists, the HID
+digitizer does not), GPU (A306 vs A430), battery/fuel gauge, and a USB console
+inside XNU (ChipIdea is only used by the shim today). Each needs hardware
+feedback before it is worth writing.

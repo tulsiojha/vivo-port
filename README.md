@@ -69,8 +69,16 @@ was loaded through the full handoff: payload detection, segment relocation to
 PA `0x90000000`, ADT/boot_args construction, and jump. The progress ladder
 produced the predicted ~20 s logo duration on hardware.
 
-Next: M2 — a real `xnu-4903.270.47` kernel Mach-O for
-`ARM64_BOARD_CONFIG_MSM8916`.
+**M2 and M3 PASSED.** MSM8916 platform bring-up (GICv2, arch timer, two-core
+SMP via `qcom,arm-cortex-acc`) reaches BSD init, and an HFS+ root on the eMMC
+`system` partition brings up `/sbin/launchd` as PID 1 with SpringBoard and
+backboardd exec'd.
+
+**M4 in progress.** The display path works end to end — SpringBoard allocates
+and presents a 1242×2208 surface and our driver scales it to the 480×854 panel
+— but userland draws only the boot logo and then stops. The open question is
+which call SpringBoard is parked in; see `docs/01-port-plan.md`, "Where M4
+stands".
 
 ### Capturing an early XNU log
 

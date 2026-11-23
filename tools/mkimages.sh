@@ -33,12 +33,25 @@ PAYLOAD="out/payload-xnu.bin"
 # them, so rebuilding silently reset the cmdline that the working runs used.
 #
 # op2_maxboot is the unconditional wall-clock cap; op2_deadline is the *hang*
-# detector (no console output AND no eMMC reads for N s). They are deliberately
-# ordered so the hang detector wins: the maxboot panic only calls
-# op2_cpu_dump_status(), while the deadline panic dumps the exit ring, spawn
-# ring, eMMC stats and FB stats first -- those rings are what actually
-# explains a stuck boot. Host side, tools/cycle.sh DEADLINE must be >=
-# op2_maxboot or it polls for fastboot on a device that has not reset yet.
+# detector (no console output AND no eMMC reads for N s). Host side,
+# tools/cycle.sh DEADLINE must be >= op2_maxboot or it polls for fastboot on a
+# device that has not reset yet -- and because the ramoops ring is circular,
+# a boot that runs longer than the host waits produces a capture that looks
+# empty rather than late.
+#
+# Correction (B164): the deadline panic does NOT dump more than the maxboot
+# panic on this board. Both call op2_cpu_dump_status() and then panic(); the
+# exit-ring/spawn-ring/eMMC/FB dumps sit inside
+# `#if defined(ARM64_BOARD_CONFIG_MSM8994)` in
+# pexpert/arm/pe_identify_machine.c and are compiled out for MSM8916. An
+# earlier version of this comment claimed otherwise and the idea propagated
+# into a review of the port. If those rings are wanted, widen that guard.
+#
+# Keep the two in the same ratio the working runs use (290/300). They were
+# 590/600 for one experiment (B159) and the default was left behind, which
+# meant a plain `tools/mkimages.sh` produced an image that cycle.sh would
+# abandon 285 s early. The defaults now match the command line that B163 and
+# B164 actually booted (253/255 bytes).
 #
 # The cap used to be 120 s, on the reasoning that "every diagnostic completes
 # by ~t=50 s". That was wrong about where the boot time goes. B97c showed the
@@ -63,7 +76,7 @@ PAYLOAD="out/payload-xnu.bin"
 # makes the overflow loud instead. Dropped to pay for it: op2_top, op2_poke
 # (default 0) and trace_syscalls -- the syscall trace floods the 256 KB
 # ramoops ring, and ring space is worth more than the trace now.
-CMDLINE="${CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 op2_deadline=590 op2_maxboot=600 op2_dump_at=60 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
+CMDLINE="${CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 op2_deadline=290 op2_maxboot=300 op2_dump_at=60 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
 
 if (( ${#CMDLINE} > 255 )); then
     echo "refusing: cmdline is ${#CMDLINE} bytes, limit is 255 (boot_args.CommandLine[256])." >&2

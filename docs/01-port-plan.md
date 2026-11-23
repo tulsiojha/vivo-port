@@ -172,8 +172,17 @@ The reference fixes that could plausibly have been missing here were all checked
 and are already present: `kOP2SurfaceRelease` (selector 1) really frees,
 `kOP2FBSurfaceIsReplaceable` (selector 49) returns 1, `kOP2FBGetDisplaySize`
 and `kOP2FBSupportedFrameInfo` both report 1242×2208, and the carveout is 12 MiB
-× 3 slots for 11.3 MiB surfaces. So M4 is not a case of a known fix that was
-never ported — unlike `mobileactivationd`.
+× 3 slots for 11.3 MiB surfaces.
+
+That check was scoped to the framebuffer IOKit selectors, and an earlier
+version of this paragraph generalised it to "M4 is not a case of a known fix
+that was never ported". That generalisation was wrong. The reference's *rootfs*
+bring-up set in `tools/mkop2root.py` — SpringBoard's setup/bricked/lockdown
+branches, the activation ark, `disabled.plist`, the FrontBoard schema — has
+never been applied to this image; `tools/mkroot-hfs.sh` carries only four of
+its steps. B164 showed none of that is the current blocker (see below), but the
+gap is real and is now ported in selectable stages by
+`tools/mkroot-patch.py`.
 
 The one thing the reference had that this port did not is **userland logs**.
 Its SpringBoard evidence is all `|SpringBoard|` lines, and its decisive sequence
@@ -206,20 +215,113 @@ Three independent kernel-side facts, all from B163:
 So the open question is now narrow and answerable: **which FrontBoard/BackBoard
 call is it in when it stops**, and has it even loaded those frameworks.
 
-### Next boot (B164) measures
+### B164: the parked call, apparently named
 
-The kernel now dumps, for SpringBoard at `op2_dump_at`:
+B164 narrowed it to a synchronous `bootstrap_look_up2` issued from
+AttentionAwareness during client construction:
 
-- `OP2 IMGS:` the dyld image list — which frameworks are loaded, and where
-  SpringBoard itself is loaded (it is a standalone executable, not a cache
-  member, so this is also what makes its own frames readable).
-- `OP2 UBT:` / `OP2 USTK:` the user backtrace from the saved frame pointer,
-  with a raw stack scan as fallback.
-- `|SpringBoard|` lines via the newly enabled userland relay, budgeted to
-  32 KiB (`op2ulogbudget`). This may legitimately stay empty while `sb_w=0`.
+```
+OP2 SEND[4]: rmt=1799 loc=3331 id=0x10000000 sz=224 bits=0x131513 \
+    name=com.apple.AttentionAwareness dstowner=[launchd] <=REPLY-WAIT
+OP2 PORT: dst port=... owner=[launchd] th=5 kot=0x0 q=0/128 nm=2307
+```
 
-Decode with `tools/op2task-sym.py <log>`: frames resolve against the task's own
-image list first and the shared cache second.
+```
+#0 libsystem_kernel.dylib + 0x180f4      mach_msg_trap
+#1 libdispatch.dylib     + 0x17884
+#3 libxpc.dylib          + 0xa91c
+#4 Foundation            + 0x230828
+#7 Foundation            + 0x236320
+#8 AttentionAwareness    + 0x9a40
+#12 AttentionAwareness   + 0x90fc
+#15 AttentionAwareness   + 0x908c
+```
+
+The lookup went to launchd and launchd did not answer: its queue was empty
+(`q=0/128`), so it consumed the message and is holding the reply, which is what
+launchd does for a name that is registered but has never been checked in.
+`com.apple.AttentionAwareness` is registered in
+`com.apple.backboardd.plist`'s `MachServices`, which made "backboardd is the
+peer that never checks in" the natural reading.
+
+**That reading is wrong.** See B165.
+
+### B165: the plist probe, and why the name was wrong
+
+One system change: `M4_STAGES="attention logs"` removes
+`com.apple.AttentionAwareness` from backboardd's `MachServices` (see
+`tools/mkroot-patch.py`). A missing service is a normal, handled condition —
+the lookup fails immediately with `BOOTSTRAP_UNKNOWN_SERVICE` — whereas a
+registered-but-never-checked-in one blocks forever. `logs` is diagnostic only:
+SpringBoard's stdout/stderr go to `/dev/console` with `CFLOG_FORCE_STDERR=1`,
+the reference's own configuration.
+
+The flashed plist verifiably lost the name (19 `MachServices` left, and no other
+plist in `LaunchDaemons`/`LaunchAgents` registers it), and a 30 s boot cadence
+confirms the fresh image was the one booted. Result:
+
+- `grep -ci attention` over the whole 262 KiB capture: **0**.
+- `grep -c "id=0x10000000"`: **0**. There is no bootstrap lookup in the ring at
+  all, so the probe did not observe a *different* lookup either.
+- SpringBoard is in the **same** parked state, to the byte: T0 `pc`/`lr` are the
+  same offsets, `mopt=0x400400e(RCV)`, and its reply port is still `q=0/5` and
+  never receives anything.
+- Still 96 images loaded, still no `write()`. FB draws 52 → 51 → 38.
+
+So the `name=` field in B164's send ring was **not** the lookup argument. The
+send ring captures `name=` by scanning the message body for a `com.`-prefixed
+string; a 224-byte `bootstrap_look_up2` request body is mostly padding and the
+match was a string that happened to be in the buffer. Removing the registration
+changed nothing because the blocked lookup was never for that name.
+
+### What B165 does establish
+
+**The census fix works.** B163 printed `wt=0` at every sample while T0 was
+demonstrably parked on that very port; B165 prints `wt=1` at every sample:
+
+```
+B163  SpringBoard recv=12 kl=5 wt=0 backlog=1 deadend=1
+B165  SpringBoard recv=12 kl=5 wt=1 backlog=1 deadend=1
+```
+
+`deadend` is still 1 because `kl=5` (knotes present) short-circuits it, but the
+input is now truthful, so a future port with no knote and a real waiter will no
+longer be miscounted as dead. The mechanism is documented in `op2_port_census`:
+port waiters live on the receive turnstile's priority queue, not on
+`imq_wait_queue`, so the census membership-tests `thread->waitq` instead.
+
+**The parked call still cannot be named, and the instrument is why.** B165's
+parked reply port is `nm=4099`. No entry in the 8-slot send ring carries
+`loc=4099`, so nothing is marked `<=REPLY-WAIT`. The dedicated "last send that
+carried a reply port" slot had been overwritten by notifyd traffic:
+
+```
+OP2 SBREQ: n=117 rmt=3587 loc=7939 id=0x4b49af9 sz=0 sendsz=40 st=1 dstowner=[notifyd]
+OP2 SBREQP: port=... active=1 q=0/6 nm=4355 sr=0 ms=0 recv=1
+```
+
+`recv=1` and `q=0/6` mean notifyd is alive and drained the message — a healthy
+round-trip, not the stall. B164 satisfied "last reply-carrying send == the
+parked one" by luck (`loc=3331 == nm=3331`); B165 does not, because SpringBoard
+keeps doing notifyd round-trips after parking. Absence of `<=REPLY-WAIT` now
+means "the parked send predates the ring", never "the send was not to a port".
+
+The fix is a small reply-port→destination map updated on every send that carries
+a reply port, keyed by `loc`, so the parked port's `nm` can be resolved directly
+instead of hoping it is still in an 8-deep ring. That is the next instrument
+change; it is not yet written.
+
+**backboardd's stuck thread is pre-existing.** In both boots exactly one
+backboardd thread is in `ulock_wait` (`x16=515`) instead of a receive, at the
+same static address `0x180a639d4`, reached from `0x1808a7a5c`; only its thread
+index moves (T2 → T7). The other 14-15 threads are ordinary `mach_msg` RCV
+threads and `MSGCNT` advances (sent 1650→1942, recv 759→911 over the run), so
+backboardd is up and serving something. B164's `ulock_wait` thread was not a
+B165 regression and its userland site is unchanged.
+
+**SpringBoard ran further before parking, then fell back.** 7 threads at t=60
+(B164: 2), then back to 2 by t=120. The extra `logs` stage changed how far it
+got, not whether it stalls.
 
 ### Open issue, not the M4 blocker: available memory collapses late
 

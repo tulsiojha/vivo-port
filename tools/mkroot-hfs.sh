@@ -185,6 +185,30 @@ sync
 echo "== used =="
 df -h /Volumes/root | tail -1
 
+# --- staged M4 userland patches (opt-in) -----------------------------------
+# The four steps above are the only reference tweaks this image has ever had.
+# The rest of the reference's bring-up set lives in tools/mkop2root.py, which
+# is the OnePlus 2 pipeline and has never run against this tree -- see
+# tools/mkroot-patch.py for why it is ported in stages instead of wholesale.
+#
+# Off by default so an ordinary rebuild keeps reproducing the image that
+# B159-B163 ran. Turn one stage on per boot:
+#
+#   M4_STAGES="activation" tools/mkroot-hfs.sh
+#   M4_STAGES="activation logs" tools/mkroot-hfs.sh
+#
+# Byte guards and idempotency live in the python script, not here.
+if [[ -n "${M4_STAGES:-}" ]]; then
+    echo "== m4 stages: ${M4_STAGES} =="
+    # shellcheck disable=SC2086  # deliberate word splitting: space-separated stages
+    python3 "$HERE/mkroot-patch.py" /Volumes/root \
+        $(for s in ${M4_STAGES}; do printf -- '--stage %s ' "$s"; done)
+else
+    echo "== m4 stages: none (set M4_STAGES to apply; see tools/mkroot-patch.py) =="
+fi
+
+sync
+
 # --- HFS+ journaling --------------------------------------------------------
 # The root is mounted READ-WRITE (emmcrw=1) and every test cycle ends with a
 # hard reset at the op2_maxboot cap, which calls panic() with no sync() and no
