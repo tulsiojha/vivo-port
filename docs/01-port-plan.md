@@ -821,6 +821,45 @@ destination is literally `task->itk_bootstrap`, and `op2_bs_loc_*` records the
 service name against the reply port it was looked up on — which is the port
 SpringBoard is parked on.
 
+### B173: `SEND[4]` is a bootstrap request, and the name survives the test
+
+The `BOOT` flag settles the inference:
+
+```
+OP2 SEND[4]: rmt=1799 loc=3587 id=0x10000000 sz=224 bits=0x131513
+             name=com.apple.AttentionAwareness dstowner=[launchd] BOOT <=REPLY-WAIT
+OP2 SEND[7]: rmt=7427 loc=3587 id=0x10000000 sz=228 bits=0x111513
+             dstowner=[<gone>] <=REPLY-WAIT
+```
+
+`BOOT` is set only when the destination port object is **the same pointer** as
+`task->itk_bootstrap`. So the 224-byte message to a launchd-owned port really
+is a bootstrap request, and the name in its body is the lookup argument — not
+padding. That is the difference from B164, where the same string appeared on a
+message with no such evidence behind it.
+
+The parked destination is still limbo, unchanged across boots:
+
+```
+OP2 SBREQP: port=0xfffffff068ccc620 active=1 q=1/6 nm=0 sr=0 ms=0 recv=0
+```
+
+So the picture is now: SpringBoard looks `com.apple.AttentionAwareness` up on
+its bootstrap port, launchd hands back a send right to a port whose receive
+right has been released, SpringBoard's 228-byte handshake lands in that port's
+queue and stays (`q=1/6`, no name, still active), and SpringBoard waits on
+reply port 3587 forever.
+
+**What B173 did not deliver** is the `LOOKUP` line:
+`OP2 RPMAP: LOOKUP loc=3587 svc=<none>`. The record was written and then
+evicted — ~2100 lookups a boot against a 64-slot direct-mapped table, and
+SpringBoard looks up early. Same failure as the ring, one level down.
+
+B174 keeps SpringBoard's lookups in a separate 16-entry table that nothing
+else writes. This is not a guess about which lookups are interesting:
+SpringBoard is the process that parks, so only its lookups can name the call
+it parks on.
+
 ### Open issue, not the M4 blocker: available memory collapses late
 
 `memorystatus_available_pages` falls to roughly 1 MB in most boots, at a time
