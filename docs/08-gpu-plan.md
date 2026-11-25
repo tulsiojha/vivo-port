@@ -1,0 +1,728 @@
+# 08 — GPU and Metal: the road, not a dead end
+
+Started 2026-11-25. Direction: *"we will work on metal/gpu next … if we make our
+own driver/translator for metal it will work."*
+
+**Correction to my first draft of this file.** I wrote that Metal-on-Adreno "is not
+a port, it is a new graphics stack" and implied it should not be started. That was
+wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
+(`unixnu.com/porting/gpu`) document exactly that stack, working, on an Adreno 740.
+The three locks I listed are real — they are the work, not a prohibition. What
+follows is the plan that takes them in order.
+
+## The reference architecture
+
+Their runtime path, verbatim:
+
+    Metal -> AdrenoMetal -> metal2vulkan -> Turnip -> Darwin KMD -> Adreno740
+
+and the shader path, from their `AirNir` component:
+
+    AIR -> SPIR-V -> NIR -> IR3
+
+Read that carefully, because it answers the question I got wrong: **the Metal
+driver is replaced, not the framework.** `AdrenoMetal` is a driver-side bundle
+(`NativeAdrenoMetal`, `NativeOfflineAccelerator`, `OfflineMetalWire`) that
+implements the driver ABI Metal.framework expects and lowers it to Vulkan; Turnip
+does Vulkan; the KMD does the hardware. `AGXCompilerCore`-equivalent shader work is
+done offline by `AirNir`, because **AIR is LLVM bitcode** — that is the whole trick,
+and it is why a shader compiler for a foreign GPU is a project rather than a
+miracle.
+
+## What does not transfer to this device
+
+Everything below must be redone for MSM8916, and each one is a different kind of
+work:
+
+| their A740 | our A306 | consequence |
+|---|---|---|
+| GMU firmware (`a740_zap.mbn` signed, `a740_sqe.fw`, `gmu_gen70200.bin`) | **no GMU at all** — a3xx drives RBBM/CP directly with `a300_pm4.fw` / `a300_pfp.fw` | simpler power model, different bring-up, different firmware to source |
+| Arm-SMMU-v2 + per-instance page tables | **qcom IOMMU** (a3xx/a4xx generation) | different mapping code; bypass is available for bring-up |
+| a6xx/a7xx PM4 command stream | a3xx PM4 | their packet encoders are not reusable |
+| Turnip (Vulkan, a6xx+) | **Turnip has no a3xx backend** | see below |
+| `RenderBox` (iOS 17) | `backboardd` + CoreAnimation (iOS 12) | different render server, different compositor contract |
+
+The Turnip gap is the one that changes the shape of the plan. Turnip targets a6xx
+and later; a3xx is served by freedreno's **Gallium** driver. Adding an a3xx Vulkan
+backend means implementing the entire Vulkan object model for a GPU generation that
+never had one — and we only have *one* GPU to support.
+
+So for this device the chain should be shortened:
+
+    Metal -> [our driver bundle] -> NIR -> ir3 -> [our KMD] -> A306
+
+Skipping Vulkan removes the largest layer, and it is only possible because we are
+not trying to be general. `metal2vulkan` exists in their stack because it lets them
+reuse Turnip across GPUs; we do not need that generality.
+
+## The ABI we have to implement — enumerated from our own cache
+
+Extracted from `dyld_shared_cache_arm64` in the 12.5.7 image (the driver binary is
+in the cache, not on disk — see the inventory below). These are the real names:
+
+| symbol | meaning |
+|---|---|
+| `AGXPrincipalDevice` | the principal class Metal.framework instantiates (`NSPrincipalClass`) |
+| `AGXA8CommandBuffer` | command buffer, A8 variant — the object every Metal call ends in |
+| `AGXA8FragmentRenderContext` | render pass state |
+| `AGXA8ComputePipeline` | compute pipeline |
+| `AGXCompilerCore`, `AGXInliner` | **the shader compiler, LLVM-based, inside the driver** |
+| `AGXHalZLSConfigGen1` | tiling / zero-bandwidth-clear configuration |
+| `AGXAccelerator` | **the kernel service it matches** (no `IOGPU*` anywhere — iOS 12 predates IOGPU) |
+
+That is a finite, enumerable surface — which is the first genuinely good news in
+this workstream. And it tells us the kernel contract precisely:
+`AGXAccelerator` + `IOAcceleratorFamily2` + `IOSurface`, none of which we stage
+today.
+
+### M0 result — the ABI counted, not estimated
+
+`tools/dsc-peek.py` reads an image out of the cache in place (segments, ObjC class
+and method names, C strings, local symbols) without reconstructing a Mach-O.
+Against `AGXMetalA8`:
+
+| | count |
+|---|---|
+| classes defined | **33** |
+| protocols implemented | **34** |
+| selectors | **931** |
+| `__TEXT` | 728 KB |
+| `__objc_const` | 50 KB |
+
+The classes are the Metal object model itself, not a private layer:
+
+```
+AGXPrincipalDevice
+AGXA8Device  AGXA8CommandQueue  AGXA8CommandBuffer
+AGXA8Buffer  AGXA8Texture  AGXA8Heap  AGXA8Sampler
+AGXA8RenderPipeline  AGXA8ComputePipeline  AGXA8DepthStencilState
+AGXA8RenderContext  AGXA8FragmentRenderContext  AGXA8SampledRenderContext
+AGXA8ComputeContext  AGXA8SampledComputeContext  AGXA8BlitContext
+AGXA8VertexProgram  AGXA8FragmentProgram  AGXA8ComputeProgram  AGXA8WarpFunction
+AGXA8IndirectCommandBuffer  AGXA8IndirectRenderCommand  AGXA8IndirectArgumentEncoder
+AGXA8ThreadedRenderPass  AGXA8DebugContext  AGXA8TextureLayout  …
+```
+
+and `__objc_classname` also carries the protocol names it conforms to —
+`MTLDevice`, `MTLCommandBuffer`, `MTLBlitCommandEncoder`, `MTLBuffer`,
+`MTLTexture`, `MTLComputeCommandEncoder`, … **The driver's objects *are* the Metal
+objects**: Metal.framework does not wrap a private device interface, it calls these
+classes directly. So "implement the driver" means "implement 34 MTL protocols", with
+no framework internals to reverse-engineer.
+
+### The kernel contract is tiny, and it self-reports
+
+The C strings in the image name the whole KMD interface:
+
+```
+acceleratorPort                                  <- IOKit connection to the service
+IOConnectCallStructMethod method:%u for:%s       <- struct methods on a user client
+getDriverInfo                                    <- the first call it makes
+*** Could not query driver information from the KMD
+__IOSurface / iosurface / iosurfacePlane / iosurfaceTextureAlignmentBytes
+/BuildRoot/.../AppleEmbeddedGPUDrivers-133.6/Shared/Utility/agxs_driver_connection.cpp
+```
+
+So the driver opens `acceleratorPort`, calls struct method **`getDriverInfo`**, and
+gives up with that exact message if it fails. Everything after that is discoverable
+the same way: **the driver names the method and selector that failed**, so a stub
+KMD that logs every struct method and returns success is a discovery loop, not a
+reverse-engineering project.
+
+That reframes M1: before any hardware, publish an `AGXAccelerator` service whose
+user client answers `getDriverInfo` with plausible data, and read what the driver
+asks for next. No A306 bring-up needed to start — the two run in parallel.
+
+## Milestones, each with a decisive test
+
+### M0 — interception (days, host-side only, no flash)
+
+Extract `AGXMetalA8` from the dyld cache, dump its symbols and ObjC metadata,
+then install a stub dylib under the same image path and log the first call.
+
+**Decisive test:** one line printed from our code while SpringBoard starts. If we
+cannot be loaded and called, nothing downstream matters and we have lost only a
+few days.
+
+Two ways to install: patch the image in the cache, or remove the image from the
+cache so dyld falls back to the on-disk bundle (we control the image and the trust
+cache; AMFI is stubbed).
+
+### M1 — a device and one encoder (weeks)
+
+Return a real `MTLDevice`, a command queue, and a render encoder. No drawing yet.
+
+**Decisive test:** CoreAnimation stops failing at device creation, and the render
+server stops refusing to composite. Note the reference's warning: **never return a
+nil encoder** — the render server caches encoder methods, so a nil return poisons it
+permanently rather than failing one frame.
+
+### M2 — a backend that composites (weeks, and the first visible win)
+
+CA's compositor needs blits, fills, alpha and simple transforms — not shaders.
+Service that subset with **MDP5 layer pipes**, which we already program for the
+panel and which have per-pipe scaling and blending.
+
+**Decisive test:** a composed frame — status bar over an app over a wallpaper —
+instead of the current "show the fullest client surface" heuristic.
+
+This is the milestone that changes what the device *is*. It needs no shader
+compiler, and it makes backboardd a real compositor.
+
+### M3 — shaders (months)
+
+`AIR -> SPIR-V -> NIR -> ir3`, following `AirNir`'s approach, plus the A306 KMD to
+execute it. This is where the project becomes long, and it is only worth starting
+once M2 proves the plumbing.
+
+## Prerequisite running in parallel: the A306 KMD
+
+Nothing above can execute without a kernel driver, and we have none for MSM8916
+(`OP2GPU.cpp` is Adreno 430 / MSM8994 only, and is compiled out for us by its own
+board guard — it is a donor, not a driver we have).
+
+**Where the reference got to, and what that means for us.** The OnePlus 2 port did
+not write a Metal driver against the AGX ABI at all. It linked **Mesa's freedreno**
+and wrote a KMD that speaks the **msm DRM ABI**:
+
+    op2mtl (C API)  ->  freedreno fd4 (Gallium)  ->  drmOpenWithType("msm")
+                                                   ->  OP2GPUUserClient
+
+with `hakios-drm`, a libdrm stand-in, translating `DRM_IOCTL_MSM_*` into
+`IOConnectCallStructMethod` on that user client. Measured on their hardware: a
+pixel-exact sysmem draw from an iOS 12 QuartzCore shader (`clear_frag`), one submit,
+no hang. So the KMD contract is the ~13 msm selectors, not the 34 `MTL*` protocols —
+those are the *userland* driver's problem, and Mesa already implements them.
+
+For us the same shape works, and better than Turnip would: freedreno has an **a3xx
+Gallium backend**, which is the generation we actually own.
+
+### Settled A306 facts (each from a source, not from memory)
+
+The device tree (`vivo.dtb`) and two public sources between them fix every constant:
+
+```
+qcom,kgsl-3d0@01c00000                       vivo.dtb
+  reg        = <0x1c00000 0x10000>   reg_memory   <- MMIO, 64 KiB
+               <0x1c10000 0x10000>   shader_memory
+               <0x5c00c 0x8>         efuse (speed bin)
+  chipid     = <0x3000600>           Adreno 306
+  interrupts = <0 0x21 0>            SPI 33
+  clocks     = GCC phandle 0x42: core_clk iface_clk mem_clk
+               mem_iface_clk alt_mem_iface_clk gtcu_iface_clk
+  vdd-supply = phandle 0x57          gdsc_oxili_gx
+  iommu      = phandle 0x58          qcom,iommu@1f00000, secure-id 0x12 (18)
+  pwrlevels  = 400 / 310 / 200 / 19.2 MHz
+
+qcom,gdsc@185901c                    vivo.dtb  ->  GCC 0x1800000 + 0x5901c
+```
+
+and `drivers/clk/qcom/gcc-msm8916.c` gives the rest of the GCC page:
+
+| register | byte offset | note |
+|---|---|---|
+| `oxili_gdsc` `.gdscr` | **0x5901c** | bit 0 SW_COLLAPSE, bit 31 PWR_ON |
+| `gcc_oxili_gfx3d_clk` | **0x59020** | enable bit 0, halt bit 31 |
+| `gcc_oxili_gmem_clk` | **0x59024** | GMEM; unused (sysmem only) |
+| `gcc_oxili_ahb_clk` | **0x59028** | register-interface clock |
+| `gfx3d_clk_src` `.cmd_rcgr` | **0x59000** | M/N/D at +4/+8/+0xc, CFG at +0x10 |
+
+**The trap in that table.** `gfx3d_clk_src`'s parent map is *not* in the order the
+parent list is written:
+
+    { P_XO 0, P_GPLL0_AUX 3, P_GPLL1 1, P_GPLL2_AUX 2 }
+
+so 400 MHz is `src_sel = 3, div = 2` (`CFG_RCGR = 0x103`), not `src_sel = 1`. Writing
+1 there selects GPLL1, which is not the GPU's parent at all. This is exactly the
+class of error the "settle it from source" rule exists for, and it is why the stage A
+driver **reads** the rate and does not write it.
+
+Note also that MSM8916 has **no RPM clock vote** for the GPU — the A430 needed one
+(`op2_rpm_power_on_gfx`) or the core clock stayed off and VBIF writes hung the bus.
+Here the clock is a GCC branch and the rate an RCG, both local.
+
+### a3xx register file, from Mesa's `a3xx.xml` (dword offsets)
+
+| register | dword | a4xx equivalent | |
+|---|---|---|---|
+| `RBBM_HW_VERSION` | 0x0000 | — | identification |
+| `RBBM_HW_RELEASE` | 0x0001 | — | |
+| `RBBM_SW_RESET_CMD` | 0x0018 | 0x022 | |
+| `RBBM_STATUS` | 0x0030 | 0x191 | idle/busy bits |
+| `RBBM_INT_0_MASK` | 0x0063 | 0x037 | |
+| `RBBM_GPU_BUSY_MASKED` | 0x0088 | 0x17a | |
+| `RBBM_PERFCTR_CTL` | 0x0080 | 0x170 | |
+| `RBBM_AHB_ERROR_STATUS` | 0x0027 | 0x18f | |
+| `CP_RB_BASE` | 0x01c0 | 0x200 | ring |
+| `CP_RB_CNTL` | 0x01c1 | 0x201 | |
+| `CP_RB_RPTR_ADDR` | 0x01c3 | 0x203 | |
+| `CP_RB_RPTR` / `WPTR` | 0x01c4 / 0x01c5 | 0x204 / 0x205 | |
+| `CP_PFP_UCODE_ADDR/DATA` | 0x01c9 / 0x01ca | 0x223 / 0x224 | |
+| `CP_ME_CNTL` | 0x01f6 | 0x22d | halt bits |
+| `CP_ME_RAM_WADDR/DATA` | 0x01f8 / 0x01fa | 0x225 / 0x227 | |
+| `CP_DEBUG` | 0x01fc | 0x22c | |
+| `RB_GMEM_BASE_ADDR` | 0x0cc0 | 0xcc0 | same |
+
+Two things this table settles that the A430 notes got wrong for us: the CP block is
+at **0x01c0–0x01fc**, not 0x200–0x22d, and `RBBM_STATUS` is at 0x0030, not 0x191.
+`RBBM_POWER_CNTL_IP` / `RBBM_POWER_STATUS` (the a4xx "SP/TP power" dance) **do not
+exist** on a3xx; neither does `UCHE_CACHE_WAYS_VFD`.
+
+Everything stage B writes, with the same dword convention (verified against
+`a3xx.xml` and `adreno_common.xml` from the Mesa 25.0.7 tarball, not from memory):
+
+| register | dword | value written | |
+|---|---|---|---|
+| `VBIF_ROUND_ROBIN_QOS_ARB` | 0x3049 | `0x3` | **a306 needs three VBIF regs, not the a330 block** |
+| `VBIF_OUT_RD_LIM_CONF0` | 0x3034 | `0xa` | |
+| `VBIF_OUT_WR_LIM_CONF0` | 0x3035 | `0xa` | |
+| `RBBM_CLOCK_CTL` | 0x0010 | `0xaaaaaaaa` | a306/a305b/a306a value; a330 is `0xbffcffff` |
+| `RBBM_SP_HYST_CNT` | 0x0012 | `0x10` | |
+| `RBBM_WAIT_IDLE_CLOCKS_CTL` | 0x0033 | `0x10` | |
+| `RBBM_AHB_CTL0` / `CTL1` | 0x0020 / 0x0021 | `0x1` / `0xa6ffffff` | error reporting |
+| `RBBM_RBBM_CTL` | 0x0100 | `0x00030000` | power counters |
+| `RBBM_INTERFACE_HANG_INT_CTL` | 0x0050 | `0x00010fff` | |
+| `UCHE_CACHE_MODE_CONTROL_REG` | 0x0e82 | `0x1` | 64-byte cacheline |
+| `CP_PROTECT_CTRL` | 0x045e | `0x7` | before the windows |
+| `CP_PROTECT(0..12)` | 0x0460+i | 13 values | see below |
+| `CP_QUEUE_THRESHOLDS` | 0x01d5 | `0x000e0602` | IB1=2, IB2=6, ST=14 |
+
+The 13 `CP_PROTECT` values are themselves register addresses in dword units with
+permission bits on top, which is a free cross-check on the offsets above:
+`0x610007d8>>2 = 0x1f6` = `CP_ME_CNTL`, `0x61001178>>2 = 0x45e` = `CP_PROTECT_CTRL`,
+`0x64001180>>2 = 0x460` = `CP_PROTECT(0)`. Three independent agreements.
+
+### Firmware
+
+`a300_pm4.fw` (9,220 B = 2,305 words) and `a300_pfp.fw` (1,156 B = 289 words), from
+`linux-firmware` under `qcom/` — not the repo root, which 404s. The reference's
+`a420_*` blobs are the wrong generation and 4× the size on the PFP side.
+
+They are **not** pasted into the source. `tools/mk-ucode.py` reads the two blobs and
+emits `xnu/iokit/Kernel/arm/OP2GPU8916Ucode.h`, recording each file's sha256 in the
+header. 2,594 words typed by hand would be a GPU that loads "fine" and faults on the
+first packet, with no way to tell the two apart from a log. Cross-check that the
+header is byte-exact: `gOP2A300Pfp - gOP2A300Pm4` must equal 9,220.
+
+Word 0 of each blob is 0 and is skipped by the loader (mainline's loop is
+`for (i = 1; i < len; i++)`), so the arrays hold the files verbatim and the version
+words stay at index 1 (PM4) and index 5 (PFP). **The read-back must apply the same
+shift**: `CP_ME_RAM_WADDR = 0` then pushing words 1..n-1 means RAM address *k* holds
+file word *k+1*. Comparing them unshifted reports every word as mismatched, which
+looks exactly like a dead CP.
+
+### Stage A: what exists now
+
+`xnu/iokit/Kernel/arm/OP2GPU8916.{h,cpp}` — gated behind `op2_gpu=1`, publishes a
+service named `OP2GPU` (the name the ported libdrm shim looks up) with
+`ChipID = 0x03000600`. It:
+
+1. maps GCC 0x01859000 and the GPU 0x01c00000,
+2. reads GDSCR, clears SW_COLLAPSE if needed, **polls PWR_ON** — and if PWR_ON never
+   comes, stops there rather than reading a core-clocked block with its clock off
+   (on MSM8994 that class of access cost a SoC reset),
+3. enables `oxili_ahb` then `oxili_gfx3d`, each verified by its own halt bit,
+4. reads and logs the RCG's src/div **without writing it**,
+5. reads `HW_VERSION`, `HW_RELEASE`, `HW_CONFIG`, `RBBM_STATUS`, `AHB_ERROR_STATUS`.
+
+**Decisive test:** one boot with `op2_gpu=1` shows a plausible `HW_VERSION` and
+`RBBM_STATUS` with `idle=1`. That is the first time this kernel has ever touched the
+GPU, and everything after it — ring, microcode, fences, then Mesa — depends on it.
+
+**Result on silicon (b271):** `GDSCR=0x00222001` (domain collapsed by aboot — our
+sequence brought it up), both branch clocks out of halt, `HW_VERSION=0x00060000`,
+`HW_RELEASE=0x79f00000`, `RBBM_STATUS=0xc0008001 idle=1`, `ahb_error=0`.
+
+**A decode bug that mattered.** Stage A logged `gfx3d_clk_src cmd=0x0 cfg=0x0` and I
+concluded the core clock root was off. It was reading the wrong register: `clk-rcg2.c`
+puts `CFG_REG` at `cmd_rcgr + 0x4`, and `+0x10` is `D_REG`, which is legitimately 0
+for an even divider. `CFG_REG 0x4` was then confirmed against the driver source. So
+the "clock is off" premise was an artifact, and stage B does **not** write a rate —
+writing one on a bad premise is how you get a GPU at the wrong speed for no benefit.
+
+### Stage B: program the block, load the microcode
+
+Order is mainline `a3xx_hw_init()` with its a306 branches taken. One thing that came
+out of reading it rather than assuming: a306's VBIF setup is **three** registers, not
+the fifteen-register a330 block — writing those would be another chip's tuning.
+
+1. read `CP_ME_CNTL` / `CP_ME_STATUS` (pre-state),
+2. **soft reset** (`RBBM_SW_RESET_CMD` 1 → read → 0) and poll `RBBM_STATUS` idle.
+   Not ceremony: aboot ran this GPU for the boot splash, so the ME may still be
+   executing aboot's microcode against aboot's ring. Writing `CP_ME_RAM_*` while it
+   runs is undefined, and `CP_PROTECT` would fault packets mid-flight. The reset is
+   what makes "the ME is halted" true rather than assumed.
+3. VBIF (3), RBBM tuning, `RBBM_CLOCK_CTL`, `CP_PROTECT_CTRL` + 13 windows,
+4. `CP_DEBUG` = `DYNAMIC_CLK_DISABLE | MIU_128BIT_WRITE_ENABLE`, then PM4 ucode, then
+   PFP ucode, then `CP_QUEUE_THRESHOLDS`,
+5. read back: all 13 `CP_PROTECT`, `CP_QUEUE_THRESHOLDS`, `CP_DEBUG`, the whole PM4
+   RAM (2,304 words, shifted), `CP_ME_CNTL`, `CP_HW_FAULT`, `CP_PROTECT_STATUS`.
+
+**Deliberately not done, with reasons:**
+
+- `CP_RB_CNTL` / `CP_RB_BASE` / `CP_ME_CNTL = 0` / `CP_ME_INIT`. The CP fetches from
+  `CP_RB_BASE`, which here is an IOVA behind `gfx_iommu`. With no IOMMU programmed and
+  no ring, unhalting the ME makes it fetch from address 0 → garbage opcodes →
+  `CP_AHB_ERROR_HALT`, which wedges register access to the whole GPU block. So the
+  microcode is loaded and verified **with the ME left halted**. That is stage C, and
+  it needs the IOMMU first.
+- `RBBM_INT_0_MASK` is written **0**, where mainline writes `A3XX_INT0_MASK`. Nothing
+  in this kernel services GPU SPI 33, so unmasking only leaves the line asserted with
+  no owner. Error *reporting* (`RBBM_AHB_CTL0/1`) stays on — that lands in
+  `RBBM_AHB_ERROR_STATUS`, which we can read.
+
+**Decisive test:** `CP_PROTECT 13/13` read back, `QTHRESH=0x000e0602`,
+`CP_DEBUG=0x0a000000`, CP RAM read-back matches all 2,304 words, `CP_ME_CNTL` halted,
+`CP_HW_FAULT=0`, `ahb_error=0`. That proves the CP subsystem is functional and the
+firmware is correct — everything except execution.
+
+**Result on silicon — stage B passes.**
+
+```
+before:     CP_ME_CNTL=0x50000000 halted=1 ME_STATUS=0x86a6b4a9
+proceeding: CP_ME_CNTL=0x50000001 halted=1
+bimc_gfx running after 10 us / bimc_gpu running after 0 us
+B: vbif 1/3 -> 2/3 -> vbif done
+PM4 ucode 2304 words loaded (ver 0x003ff041), PFP 288 words (ver 0x003ff016)
+CP RAM read-back matches all 2304 words
+CP_PROTECT 13/13 read back, QTHRESH=0x000e0602 (want 0x000e0602) CP_DEBUG=0x0a000000
+CP_ME_CNTL=0x50000001 halted=1 ME_STATUS=0xb8193250 HW_FAULT=0x00000000 PROTECT_STATUS=0x00000000
+post-program RBBM_STATUS=0x80004001 idle=1 ahb_error=0x00000000
+stage B complete
+```
+
+The a300 microcode is in the Adreno 306's command processor and reads back
+byte-exact. The boot also reaches `DISPLAY HAND-OFF TO USERLAND`.
+
+### What actually killed the boot, and the clock that fixed it
+
+The first three attempts died at t≈5 s. The **live console is not authoritative**
+here: its TX buffer loses whatever is queued when the device resets, so the visible
+end of the log is not the death point. The ramoops ring is what pins it.
+
+Isolation, one flag at a time through `op2_gpu` as a bitmask (bit 0 probe, bit 1
+tuning, bit 2 VBIF) — using the existing argument because the cmdline is at 248 of
+255 bytes and `mkimages.sh` refuses to build over 255:
+
+| `op2_gpu` | VBIF | tuning | result |
+|---|---|---|---|
+| 1 | off | off | stage B complete, ucode 2304/2304 |
+| 3 | off | **on** | stage B complete, `CP_PROTECT 13/13`, `ahb_error=0x9c` |
+| 5 | **on** | off | **died on the first VBIF write**, no `vbif 1/3` |
+| 7 | on | on | stage B complete |
+
+**Cause: a missing clock, not a bad write.** The device tree lists **six** clocks for
+`kgsl-3d0` — `core_clk, iface_clk, mem_clk, mem_iface_clk, alt_mem_iface_clk,
+gtcu_iface_clk` — and stage A only ungated two of them. `mem_iface_clk` is
+`gcc_bimc_gfx_clk` (`enable_reg = halt_reg = 0x31024`, i.e. GCC **0x1831024**, a
+*different* GCC page from the oxili page at 0x1859000), and VBIF is clocked from it.
+Writing VBIF with the AXI side gated hangs the bus. Ungating it first makes all three
+VBIF writes land.
+
+Two lessons worth keeping:
+- **The DTB's clock list is a checklist.** "Two clocks came out of halt" was true and
+  still incomplete; the hang was the four we never asked about.
+- `ahb_error=0x9c` appears only once `RBBM_AHB_CTL0/1` error reporting is on. With
+  tuning off that register reads 0 because nothing is recording, not because nothing
+  happened — the absence of an error counter is not the absence of an error.
+
+
+
+### Stage C1: the GPU SMMU is TrustZone-owned
+
+`vivo.dtb` gives `qcom,iommu@1f00000` `qcom,iommu-secure-id = <0x12>` (18) — the
+same secure id the reference port found on MSM8994. So its page tables cannot be
+built from the non-secure side; TZ must be asked through SCM.
+
+**Do not read the SMMU global register space.** The reference measured that doing so
+resets the SoC. That kills the obvious recon step ("peek at the IOMMU to see if aboot
+left it configured") — it is the one thing not to try.
+
+**SCM works on this device, and TZ answers.** b281, read-only queries only:
+
+```
+OP2 GPU8916: TZ GET_FEAT_VERSION available=1 rc=0
+OP2 GPU8916: TZ MP version=0x00401000 (1.1.0) rc=0 need>=1.1.1
+OP2 GPU8916: TZ PTBL_SIZE=94208 status=0 rc=0
+```
+
+The version is **1.1.0, not the reference's 1.1.1**, and that selects a different
+sequence rather than blocking one: the reference only issues `SET_CP_POOL_SIZE` when
+TZ MP >= 1.1.1, so on 1.1.0 that call is not required and `PTBL_INIT` follows
+`PTBL_SIZE` directly. Pool request is 92 KiB here (148 KiB on MSM8994).
+
+So C1 decomposes into: `PTBL_SIZE` (done) → allocate 92 KiB contiguous, hand the
+**physical** address to TZ → `PTBL_INIT` → `restore_sec_cfg(18, ctx 0)` and
+`(18, ctx 1)`. Afterwards the reference found the context banks readable with
+`SCTLR = 0`, i.e. **bypass with physical addresses** — which means C2's ringbuffer may
+need no page tables at all.
+
+#### C1 result — closed on silicon (b284)
+
+All of it ran, in order, and the SoC stayed up:
+
+```
+TZ MP version=0x00401000 (1.1.0) rc=0
+TZ PTBL_SIZE=94208 status=0 rc=0
+SMC PTBL_INIT(phys 0x91b40000, 94208) rc=0 ret=0
+SMC restore_sec_cfg(18, ctx 0) rc=0 ret=0
+SMC restore_sec_cfg(18, ctx 1) rc=0 ret=0
+CB0 gfx3d_user SCTLR=0x30000000 M=0 TTBR0=0x00000000 FSR=0x00000000 FAR=0x00000000
+CB1 gfx3d_priv SCTLR=0x30000000 M=0 TTBR0=0x00000000 FSR=0x00000000 FAR=0x00000000
+both GPU contexts are in BYPASS - the GPU uses physical addresses, no page tables needed from us
+```
+
+`SCTLR.M = 0` on both banks, `TTBR0 = 0`, no fault recorded. The guess in the
+paragraph above is now a measurement: **C2 does not need an IOMMU page table, an
+iova allocator, or an SMMU driver.** The GPU's addresses are physical.
+
+That is a large deletion from the plan, and it is also the reason the rest of C2 is
+small: a 32 KiB ring at a physical address the CP reads directly, plus cache
+maintenance on the CPU side.
+
+#### The clock that had to be ungated, again
+
+b283 read the context banks *without* ungating the SMMU's own clocks and **reset the
+SoC** — the ring ended mid-line at `OP2 GPU8916: SMMU secur`, which is the same
+signature as the VBIF hang earlier (`mem_iface_clk`). `vivo.dtb` names the pair on
+`qcom,iommu@1f00000` as `iface_clk` and `core_clk`; mainline `msm8916.dtsi` calls
+them `GCC_SMMU_CFG_CLK` and `GCC_GFX_TCU_CLK`. In `gcc-msm8916.c` both are
+`clk_branch2` and — the trap — **share one enable register**:
+
+```
+gcc_gfx_tcu_clk   .enable_reg = 0x4500c  mask BIT(2)   .halt_reg = 0x12020
+gcc_smmu_cfg_clk  .enable_reg = 0x4500c  mask BIT(12)  .halt_reg = 0x12038
+```
+
+So the write is a read-modify-write of one bit, and the proof of success is the
+separate halt register clearing (`clk_branch2_ops` halts on bit 31):
+
+```
+smmu_cfg running after 0 us (halt=0x20008000, en=0x00001000)
+gfx_tcu  running after 0 us (halt=0x00004ff0, en=0x00001004)
+```
+
+Writing the whole register would have clobbered the other branch — and, given what
+`0x4500c` gates, probably the display. This is the third block on this SoC that
+resets the device when touched with its clock gated; the rule that now holds is
+**read the DTB's clock list before the first register access, not after it hangs.**
+
+
+SCM plumbing is not new work: `xnu/iokit/Kernel/arm/OP2GPU.cpp` already carries a
+working `op2_gpu_scm()` (SMCCC 32-bit SIP, `SCM_INTERRUPTED` retried, bounded) plus
+the whole TZ MP sequence from the a4xx port. It was ported into `OP2GPU8916.cpp` for
+the query.
+
+### Stage C2: the ringbuffer path works end to end (closed, b292)
+
+**Result on silicon.** The ME executes, and a packet it runs writes memory:
+
+```
+scratch=0xc0ffee01 exec=1 | mem cached=0xbeef5678 uncached=0xbeef5678
+                            want=0xbeef5678 fill=0xdeadbeef  RPTR=5 WPTR=5
+RBBM=0x00000001 HW_FAULT=0x00000000 AHB_ERR=0x00000000 INT0=0x00000000
+scratch AND memory both landed - the ringbuffer path works end to end
+```
+
+`RB_CNTL = 0x0800000c` (`BUFSZ(12) | NO_UPDATE`) and `RB_BASE` read back as written;
+`RPTR` advances by exactly the packet size. `BUFSZ = log2(bytes/8)` (12 → 4096
+quadwords = 32 KiB), taken from our own a4xx driver.
+
+**The thing that actually blocked it: the GPU's memory-interface clock.**
+
+`gcc_bimc_gfx_clk` / `gcc_bimc_gpu_clk` were enabled *inside the VBIF-tuning flag*
+(`op2_gpu` bit 2), on the old reasoning that "VBIF buys nothing yet". That is wrong:
+`vivo.dtb` lists six clocks for `kgsl-3d0` and `mem_iface_clk` is one of them — it is
+the GPU's memory interface, not a tuning knob. With it gated the ME did not execute
+**at all**; b289 measured `scratch=0x00000000 exec=0`. Enabling it unconditionally in
+`programBlock()` produced `exec=1` immediately (b290). It also cleaned `RBBM_STATUS`
+from `0xc000c001` to `0x00000001`.
+
+**How that was proved, and why it took so long.** `RPTR` advancing looks exactly like
+execution and is not: it is the PFP. The discriminator is a **type-0 PM4 register write
+to `CP_SCRATCH_REG0`** (dword `0x0578`), which the CPU reads back — borrowed from the
+reference's G0 "write probe". It is GPU-internal, so it tests execution with no
+dependence on VBIF, the SMMU or DRAM. That is what turned "the write path is broken"
+into "the ME never ran", and it retired four boots of wrong hypotheses.
+
+**Two more traps, both silent:**
+
+1. **`CP_MEM_WRITE` on a3xx takes a 32-BIT address** — header, address, value. The
+   64-bit form (`addr_lo, addr_hi, value`) writes **zero**, not nothing: with only two
+   payload dwords the CP takes them as `ADDR_LO`/`ADDR_HI` and finds no data words.
+   b292 sent both forms into a page pre-filled with `0xdeadbeef` and the difference was
+   unmissable. A zero-filled page could never have shown it — which is why the status
+   page is now pre-filled with a pattern.
+2. **Reading a block whose clock is gated resets the SoC.** b289 read `VBIF_CLKON`,
+   `ARB_CTL` and `GATE_OFF_WRREQ` while `gcc_bimc_gfx_clk` was still off: every register
+   read `0x00000000` and the boot died. Third instance of this law (b283's context
+   banks, the original VBIF hang). The zeros were a symptom of an unclocked block, not
+   a value — and the reads themselves were the fault.
+
+**A retraction.** An earlier reading of `CP_MEQ_ADDR` treated `MEQ=0` as "the queue is
+empty, so the ME drained it". `CP_MEQ_ADDR` is a read-*index* register that defaults to
+0, so that inference was never valid. It sent one boot down a false path.
+
+**Also invalid, in hindsight:** every memory-write test from b285 to b289 happened while
+the ME was not executing, so none of them was evidence about the write path at all.
+
+### Stage C3: the 3D pipe (in progress)
+
+C2 left a working submit path: allocate → program `CP_RB_*` → write packets → unhalt →
+poll a fence. C3 has to turn that into a draw.
+
+#### First, a correction to the plan above
+
+The earlier version of this section said C3 needs "`RBBM_POWER_CNTL`-class block power".
+**a3xx has no `RBBM_POWER_CNTL` at all** — it is an a4xx register (the reference's
+`RBBM_POWER_CNTL_IP`, `OP2GPU.cpp:406`, which powers SP/TP *inside* the core). On a306 the
+3D blocks are powered by the oxili GDSC and clocked by `oxili_gfx3d`, both already on since
+stage A. So there is no in-core power gate to poke, and the a4xx recipe must not be copied
+here — looking for that register would have wasted a boot on a write to an undefined offset.
+
+#### The a3xx register map, recovered
+
+Worth recording because the source is no longer obvious:
+
+- **mesa 23.0 and later ship a stripped `a3xx.xml`** (84 KB, 376 registers, RBBM and CP
+  only) — fd3 was dropped, so `UCHE`/`SP`/`TPL1`/`GRAS` definitions are simply gone.
+  Extracting it from mesa 25.0.7 or 23.1.9 and concluding "a3xx has no UCHE registers" is
+  wrong; the file is incomplete, not the hardware.
+- **mesa 22.3.6 still has the full file.** `archive.mesa3d.org` only keeps 23.x, but
+  Debian's pool has `mesa_22.3.6.orig.tar.gz`. That is where the map below came from.
+- **Offsets are in DWORDS, not bytes.** Byte address = offset × 4. Three independent
+  cross-checks: `CP_ME_CNTL` 0x1f6 → 0x7d8 matches `a3xx_hw_init()`'s protect window
+  `0x610007d8 >> 2`; `RBBM_INT_0_STATUS` 0x64 → 0x190; `VBIF_CLKON` 0x3001 → 0xc004.
+
+Two register windows, which is why the same block name appears twice:
+
+| window | dwords | bytes | holds |
+| --- | --- | --- | --- |
+| control | 0x0000–0x0f09 | 0x0000–0x3c24 | RBBM, CP, VSC, PC, GRAS, RB, SQ, HLSQ, SP, VFD, VPC, UCHE, TP |
+| pipe | 0x2040–0x2343 | 0x8100–0x8d0c | GRAS, RB, VGT, PC, HLSQ, VFD, VPC, SP, PA, TPL1 |
+| — | 0x3001–0x307c | 0xc004–0xc1f0 | VBIF |
+
+#### Step 1 (b294): an indirect buffer, and the first packet a 3D block must answer
+
+Deliberately **not** a draw. A draw is hundreds of register writes — HLSQ state uploads,
+two shaders, VSC/GRAS/RB/PC setup, a render target — and a hang anywhere in it says nothing
+about *which* write hung the pipe. So step 1 adds exactly two new things:
+
+1. **`CP_INDIRECT_BUFFER`** (op `0x3f`, payload = 32-bit physical address + size **in
+   dwords**). Proven by memory writes that exist only inside the IB, plus a `CP_MEM_WRITE`
+   *after* the IB in the ring, which is the only evidence that the CP came back.
+2. **`CP_EVENT_WRITE(CACHE_FLUSH_TS)`** (op `0x46`, event `4`). The CP must issue a flush,
+   wait for UCHE to acknowledge, and only then write the value — so a landing value means
+   the CP completed a handshake with a 3D block. This is the real C3 threshold.
+
+`CP_WAIT_FOR_IDLE` is left out on purpose: it retires only when the engine reports idle, and
+we do not yet know that it ever will. A wait that never retires would block the ring and
+destroy the evidence from (1) and (2) in the same boot.
+
+Ordering is by destructiveness, not by convenience. The reference measured that once
+`CACHE_FLUSH_TS` was issued before the 3D blocks were up, **no later memory write ever
+landed** — the pipe wedged. So the flush goes last, a write follows it, and every result is
+logged the moment it is known. One boot then separates three outcomes:
+
+| `pre` | `flush` | `post` | reading |
+| --- | --- | --- | --- |
+| ✓ | ✓ | ✓ | CP↔UCHE handshake works; the 3D front end answers |
+| ✓ | ✗ | ✓ | the event was dropped, not fatal |
+| ✓ | ✗ | ✗ | the CP stopped at the flush — same wedge as a4xx |
+
+Two smaller instruments come free in the same boot:
+
+- **`RBBM_STATUS` decoded per block.** Bit 0 is "always on" (idle); bits 1–31 are per-block
+  busy flags (ME, PFP, VBIF, TSE, RAS, RB, VFD, VPC, **UCHE**, **SP**, **TPL1**, MARB, VSC,
+  ARB, HLSQ). This is the cheapest way to see how far into the pipe a packet got, and it
+  costs one register read.
+- **A CPU-side UCHE invalidate** (`UCHE_CACHE_INVALIDATE0/1`, dwords 0x0ea0/0x0ea1 → bytes
+  0x3a80/0x3a84; `INVALIDATE1 = (1<<28) | (1<<31)` for a whole-cache invalidate). Weaker
+  evidence than the flush — it proves the block answers register writes, not that the CP
+  can talk to it — but it is independent, and it is the mechanism a3xx actually uses for
+  cache maintenance: `fd3_emit_cache_flush()` writes these two registers rather than
+  sending a PM4 event.
+
+#### Step 1 result — closed on silicon (b294)
+
+```
+C3: IB 0x91b0f000 15 dw, status 0x91b19000; submit at ring[5] -> WPTR 11
+C3: scratch=0xc3ffee03 pre=0xc3000001 flush=0xc300000f post=0xc3000002
+    alive=0xc3000003 ringtail=0xc3000004 (fill=0xc3c3c3c3)
+C3: RPTR=11 WPTR=11 HW_FAULT=0x00000000 INT0=0x00000000 AHB_ERR=0x0000009c
+C3: RBBM_STATUS=0x80004001 [NRT,BUSY]
+C3: the CP follows an indirect buffer and returns from it - IB addressing and
+    dword sizing are right
+C3: CACHE_FLUSH_TS retired - the CP completed a flush handshake with UCHE,
+    so the 3D front end answers
+```
+
+Every one of the six words landed, and `RPTR == WPTR == 11` — the CP consumed the whole
+submission including the return from the IB. So:
+
+- **`CP_INDIRECT_BUFFER` works**, with a 32-bit physical address and a size in dwords.
+  Confirmed empirically, which is what the two-source reasoning above was for.
+- **The CP can complete a `CACHE_FLUSH_TS` handshake with UCHE.** This is the first time in
+  the port that a 3D block has been required to answer, and it did. It is *not* the same as
+  "the 3D pipe is initialised": the flush is a UCHE operation, and says nothing about
+  VSC/GRAS/RB/SP. But the front end is not dead, which was the open question.
+- **The a4xx wedge did not reproduce.** On the reference, `CACHE_FLUSH_TS` before 3D init
+  stopped every later memory write. Here `post` and `alive` both landed after it. Most
+  likely because a3xx has no in-core SP/TP power gate to be closed — see the correction
+  above.
+
+One instrument behaved as a command register rather than a register: `UCHE_CACHE_INVALIDATE0/1`
+read `0` both before and after writing `0x90000000`. `UCHE_CACHE_MODE_CTL` read back `1`
+(the value stage B wrote), so UCHE reads do work — the invalidate pair simply self-clears.
+Do not read that as "the write failed".
+
+`AHB_ERR=0x9c` is non-zero and **pre-existing**: it is already `0x9c` at the end of stage B,
+before any of this code runs, and is unchanged by the ring or the IB. Not a symptom of C3.
+
+#### Step 2: the first draw
+
+Now the real work. The pipe has never executed a draw, and a draw is where a hang has no
+localisation — so it goes in sub-steps, each closed by its own `CP_MEM_WRITE` fence. The last
+fence that lands names the step that failed:
+
+| sub-step | what it adds | fence proves |
+| --- | --- | --- |
+| 2a | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs |
+| 2b | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config |
+| 2c | `CP_DRAW_INDX` | the pipe consumed a draw |
+| 2d | read the render target back | the triangle is actually there, pixel-exact |
+
+The recipe source is `/tmp/mesa-src/src/gallium/drivers/freedreno/a3xx/` — `fd3_emit.c`
+(state), `fd3_draw.c` (the draw packet, 170 lines), `fd3_gmem.c` (binning and resolve),
+`fd3_program.c` (shader upload). That tree is from an older mesa, before fd3 was removed;
+it is the only complete a3xx draw implementation available anywhere.
+
+## Why this matters beyond speed
+Our own driver says it:
+
+> *GPU-less policy: the render server cannot composite without a GPU, so its target
+> stays blank or half-black (status bar only). Clients still rasterize into their
+> own full-screen surfaces on CPU; show the fullest one instead of a black or
+> half-black frame.*
+
+The image on the glass today is **one client's surface**, chosen by a nonzero-pixel
+heuristic. No status bar over an app, no wallpaper under one. Every UI symptom that
+looks like "the app closed" is downstream of that.
+
+## The lever that is not GPU work, and is still 6.7×
+
+CoreAnimation rasterizes the client surface at 1242×2208 = **2.74 M px**, and we
+throw 6.7× of it away downscaling to 480×854 = 0.41 M. Claiming the iPhone 6
+(N61AP, also iOS 12.5.7) makes that surface 750×1334 = 1.0 M px: 2.7× less
+rasterisation, and a sharper image because the downscale becomes 1.56× instead of
+2.59×. One identity change, one flash, no driver.
+
+## Inventory: where the pieces live
+
+| piece | location | size |
+|---|---|---|
+| `AGXMetalA8.bundle` | `/System/Library/Extensions/` | 312 KB — **no executable on disk** |
+| `metal_rt.bc`, `ds.A8` | inside that bundle | 564 KB + 8.6 KB |
+| `AGXMetalA8` (the driver) | `dyld_shared_cache_arm64` | inside a 1.28 GB cache |
+| `IOAcceleratorFamily2`, `IOSurface`, `AGXAccelerator` | prelinked into `kernelcache.release.iphone7` (14 MB, in the IPSW) — **we load no kexts** | — |
+| `/System/Library/Extensions` on the volume | 14 entries total | — |

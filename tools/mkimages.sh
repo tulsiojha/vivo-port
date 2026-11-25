@@ -97,7 +97,17 @@ PAYLOAD2="out/payload-xnu-b2.bin"
 #
 # op2_dump_at is dropped (0 disables it). A task dump at 60 s is noise in an
 # interactive run, and the 16 bytes it frees matter against the 255-byte limit.
-BASE_CMDLINE="${BASE_CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
+#
+# op2_gpu=1 runs the Adreno 306 stage A probe (OP2GPU8916.cpp) at platform-expert
+# start: power the oxili domain, enable its GCC clocks, read the identification
+# registers back. Baked into the base line on purpose -- B89 lost a cycle because
+# a diagnostic arg lived only on the command line and the next rebuild silently
+# dropped it. The probe fails safe: if the GDSC never asserts PWR_ON it returns
+# without writing a clock or reading the core, so a missing GPU rail costs the
+# probe and nothing else. It re-logs its result every 60 s, because the ramoops
+# ring keeps only its tail and an early-boot line is scrolled out long before the
+# capture at the cap.
+BASE_CMDLINE="${BASE_CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1 op2_gpu=1}"
 MAXBOOT1="${MAXBOOT1:-900}"; DEADLINE1="${DEADLINE1:-880}"
 MAXBOOT2="${MAXBOOT2:-60}";  DEADLINE2="${DEADLINE2:-50}"
 

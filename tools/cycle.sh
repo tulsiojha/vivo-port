@@ -29,21 +29,27 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 SECS="${1:-80}"
-# How long boot 1 runs before the op2_maxboot cap fires. This must be >= the
-# op2_maxboot baked into the cmdline by tools/mkimages.sh (currently 300), plus
-# a few seconds of margin: if it is shorter, we poll for fastboot on a device
-# that has not reset yet and the whole cycle fails. It was 125 back when the cap
-# was 120; the cap is now 300 because SpringBoard needs the time to page the
-# dyld cache in over 512-byte PIO reads (see the note in mkimages.sh).
-DEADLINE="${DEADLINE:-305}"
-# How long to wait for the device to come back to fastboot after boot 1. The
-# reset is triggered by the op2_maxboot cap, so this only has to cover the
-# reset + LK enumeration.
-FBWAIT="${FBWAIT:-180}"
+# How long boot 1 runs before the op2_maxboot cap fires, and how long to wait
+# for the device to come back to fastboot after it. DEADLINE must be the cap
+# plus real margin: B267 (cap 900, deadline 920) and B268 (cap 600, deadline
+# 620) both failed at "did not return to fastboot" with only 20 s of it, so the
+# margin is now 60 s and the cap is read from the image itself rather than
+# repeated here -- a hard-coded number drifts the moment mkimages changes.
+FBWAIT="${FBWAIT:-300}"
 OUT="${2:-out/m2-b$(date +%H%M).log}"
 B1="${B1:-out/vivo-xnu-b1.img}"
 B2="${B2:-out/vivo-xnu-b2.img}"
 BOOT2_ONLY="${BOOT2_ONLY:-0}"
+
+if [[ -z "${DEADLINE:-}" ]]; then
+    _cap=$(strings "$B1" 2>/dev/null | sed -n 's/.*op2_maxboot=\([0-9]*\).*/\1/p' | head -1)
+    if [[ -n "$_cap" ]]; then
+        DEADLINE=$((_cap + 60))
+    else
+        DEADLINE=305
+        echo "!! no op2_maxboot in $B1 -- assuming a 300 s cap" >&2
+    fi
+fi
 
 for f in "$B1" "$B2"; do
     [[ -f "$f" ]] || { echo "no image $f" >&2; exit 1; }

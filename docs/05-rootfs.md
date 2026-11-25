@@ -99,10 +99,19 @@ loop retries; stop and ask for the power cycle.
 
 Rollback image: `out/ios12-root-rollback.hfs`.
 
-## Known open gap
+## Known open gap: apps close while opening (cause identified, fix unverified)
 
-Apps close while opening or navigating (reported 2026-11-25). Not yet diagnosed — no
-`PROC_EXIT` line has been captured for it yet, and zero jetsam kills have been seen,
-so a missing resource is the leading hypothesis and this inventory is the place to
-start. Capture the failing app's exit line first; it distinguishes "missing resource"
-from "killed for memory", which need opposite fixes.
+Reported 2026-11-25: apps close while opening or navigating. It is **not** a missing
+resource and **not** memory (zero jetsam kills, see B156) — it is our own input driver.
+
+`op2_autoinput` defaults to **1**, whose contract is "pulse Home until the Lock Screen
+is lit, then stop forever". The stop test is `op2_lock_screen_lit()`, the framebuffer
+heuristic that is blind under `op2fb_scanout=1`. Whenever it fails — app launch,
+surface change, page swipe — `case 18` returns the state machine to `case 0`, which
+presses Home every ~6 s and closes the app the user just opened. Old log evidence:
+`pulsing Home button to wake display (poll cycle 33)` at t=100 s.
+
+The fix (gate both transitions on `sHandsOnUnlocked`) is compiled and packed but has
+**never been booted**. Verify by looking for the absence of `pulsing Home button`
+after `=== HANDS-ON MODE ===`. If apps still close after that, *then* return to this
+inventory and capture a `PROC_EXIT` line.

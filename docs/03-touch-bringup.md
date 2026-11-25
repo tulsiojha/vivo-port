@@ -184,3 +184,9 @@ ASCII dump of the *presented surface*.
 
 226 bytes. `boot_args.CommandLine[256]` refuses anything over 255, so
 `op2fb_double` and `op2fb_client_ui` are omitted — both already default to 1.
+
+That is the touch-era line, where one image served both boots. Since then the two
+boots carry **different** caps (boot 1 runs long enough to interact, boot 2 only long
+enough to replay the ring): b1 `op2_maxboot=900 op2_deadline=880` = 238 bytes, b2
+`60`/`50` = 236 bytes, `op2_dump_at` dropped. Check the byte count in the pack output
+every time — a stale number here has already cost one failed pack.

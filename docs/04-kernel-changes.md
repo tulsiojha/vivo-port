@@ -72,8 +72,14 @@ All XNU work is in `xnu/` on branch `msm8916`, derived directly from
   `op2_blend_pixel()` exists but is `__unused` — "the per-frame CPU path must
   not blend".
 
+- **USB console inside XNU** — `bsd/dev/op2_usb_ci.c`, installed from
+  `PE_init_iokit()`, piggybacks on the shim's ChipIdea enumeration and streams
+  `kprintf` live in boot 1. It works for tens of kilobytes and then the link
+  dies for good, because nothing services EP0 after handoff. Status, the three
+  faults it cost, and the options for making it permanent are in
+  `docs/06-live-console.md`.
+
 ## Not yet ported
 
-GPU (A306 vs A430), battery/fuel gauge, and a USB console inside XNU (ChipIdea
-is only used by the shim today). Each needs hardware feedback before it is worth
-writing.
+GPU (A306 vs A430) and battery/fuel gauge. Each needs hardware feedback before
+it is worth writing.
