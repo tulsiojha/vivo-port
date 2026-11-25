@@ -679,6 +679,62 @@ Do not read that as "the write failed".
 `AHB_ERR=0x9c` is non-zero and **pre-existing**: it is already `0x9c` at the end of stage B,
 before any of this code runs, and is unchanged by the ring or the IB. Not a symptom of C3.
 
+#### Step 2a: which blocks answer, and one that bites (b295–b297)
+
+Before pushing a draw through blocks the port has never touched, it is worth knowing which of
+them are reachable at all. A draw that hangs says nothing about *where*, and there is no hang
+recovery yet (that is C4). So the probe is a write followed by a read back on one register per
+block — `PERFCOUNTER0_SELECT` where the block has one (writable, readable, and it only chooses
+what a counter counts, so writing it cannot affect rendering), and a real config register for
+VSC, which does not.
+
+**b295 got the method wrong, in an instructive way.** It wrote `0x5a5a0000|i` and required the
+read back to equal it. Eleven of twelve blocks "failed" — yet each one had echoed the *low
+half* of the write:
+
+```
+UCHE dw 0x0e84 wrote=0x5a5a0001 read=0x00000001
+VSC  dw 0x0c01 wrote=0x5a5a0002 read=0x00000002     ... all eleven alike
+TPL1 dw 0x2340 wrote=0x5a5a000b read=0x5a5a000b     the only full echo
+```
+
+A dead block cannot echo anything. That is **unimplemented-bit masking**: a
+`PERFCOUNTER0_SELECT` implements only its low bits, so the `0x5a5a` half reads back zero. The
+"11 dead" verdict was an artefact of an equality test against a full 32-bit write — and the
+control "failed" for the same reason, because its low half was `0x0000`.
+
+> **Rule.** A register write/read probe must be *width-agnostic*: write three different small
+> values and require the read back to take more than one of them. That works for a 1-bit field
+> and a full 32-bit register alike, and a register that ignores writes cannot pass it. And take
+> the positive control from a register known to be full-width (`CP_SCRATCH_REG0`), not from the
+> same class as the thing under test — otherwise a systematic property of the register class
+> looks exactly like a dead block.
+
+**b296/b297, with that fixed, give a clean answer for the control window:**
+
+```
+C4: control CP_SCRATCH_REG0 read back a full 32-bit value
+C4: VSC  dw 0x0c01 ... w5->0x5 w2->0x2 w0->0x0 REACHABLE
+    PC 0x0c48, GRAS 0x0c88, RB 0x0cc6, HLSQ 0x0e00, SP 0x0ec4,
+    VFD 0x0e44, VPC 0x0e64, UCHE 0x0e84, TP 0x0f04        all REACHABLE
+```
+
+**Ten of ten 3D blocks in the control window (dwords 0x0c00–0x0f09) answer reads and writes
+from the CPU.** That is the aperture a draw's state can be programmed through.
+
+**The pipe window (dwords ≥ 0x2000, bytes ≥ 0x8000) is a different story and is left alone.**
+b295 read `TPL1_TP_VS_TEX_OFFSET` (dw 0x2340) and survived a full boot. b296 and b297 both
+reset the SoC at that same entry once the probe wrote a different sequence (5, 2, 0 rather than
+one value). So the hazard there is value- or sequence-dependent, and it is not understood.
+It is not worth more boots to find out: **the draw programs those registers through the CP as
+type-0 packets**, which is how freedreno does it, so the CPU never needs that aperture. The
+sweep table now stops at TP and says so.
+
+One methodological note that cost a boot to learn: b296's console died *mid-line*, which cannot
+distinguish "the last line was truncated" from "the next access killed it". b297 added a line
+printed *before* each pipe-window touch, which is what made the culprit nameable. Any probe
+whose failure mode is a bus hang needs the announcement before the touch, not after.
+
 #### Step 2: the first draw
 
 Now the real work. The pipe has never executed a draw, and a draw is where a hang has no
