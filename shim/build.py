@@ -39,6 +39,11 @@ if os.environ.get("VIVO_SKIP_SDHCI"):
     CFLAGS.append("-DSKIP_SDHCI_PROBE=1")
 if os.environ.get("VIVO_DUMP_RAMOOPS"):
     CFLAGS.append("-DVIVO_DUMP_PREV_RAMOOPS=1")
+# Boot 1 live console: bring the CDC-ACM gadget up in a normal boot so XNU's
+# op2_usb_ci.c has a configured bulk-IN endpoint to append to. Without this the
+# controller is left detached by LK and boot 1 produces no USB output at all.
+if os.environ.get("VIVO_USB_LIVE"):
+    CFLAGS.append("-DVIVO_USB_LIVE=1")
 if os.environ.get("VIVO_USB_PHY_TIMING"):
     CFLAGS.append("-DVIVO_USB_PHY_TIMING=1")
 if os.environ.get("VIVO_USB_PROBE"):

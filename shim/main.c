@@ -600,6 +600,55 @@ void shim_main(uint64_t fdt_addr, uint64_t entry_pc)
 	shim_stage = "CONSOLE";
 	PROGRESS(2);
 	ramoops_init();
+#if defined(VIVO_USB_LIVE) && !defined(VIVO_DUMP_PREV_RAMOOPS)
+	/*
+	 * Bring the CDC-ACM gadget up in a NORMAL boot, not just in the
+	 * replay boot.
+	 *
+	 * Until now usb_console_init() only ever ran inside
+	 * dump_prev_ramoops(), which is compiled for boot 2 alone -- so in
+	 * boot 1 the controller was left exactly as LK's boot path left it,
+	 * which is detached: `fastboot reboot` clears USBCMD_ATTACH on the
+	 * way out. The host saw no device at all in boot 1, which is why
+	 * every capture had an empty "SESSION 2".
+	 *
+	 * That matters because XNU's new live console (bsd/dev/
+	 * op2_usb_ci.c) does not enumerate anything: it appends to an
+	 * already-configured bulk-IN endpoint. It needs this to have run.
+	 *
+	 * The waits are shorter than the replay boot's on purpose. That boot
+	 * needs the host to have OPENED the tty before it starts a 256 KB
+	 * burst, or the first bytes go nowhere. This one has the whole of
+	 * XNU's boot to keep writing, so it only has to reach "configured"
+	 * and give the host a moment to open the port.
+	 *
+	 * Bounded on both counts: an absent host must cost seconds, not the
+	 * boot. The shim's watchdog is the reason.
+	 */
+	{
+		uint64_t f, t0;
+
+		shim_stage = "USB-LIVE";
+		usb_console_init();
+
+		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+		if (f == 0) f = 19200000ULL;
+
+		t0 = get_cntvct();
+		while (get_cntvct() - t0 < 6 * f && !usb_console_ready())
+			usb_console_poll();
+
+		/* The host opens the tty asynchronously after it sees the
+		 * device; without this the first lines race the open(). */
+		t0 = get_cntvct();
+		while (get_cntvct() - t0 < f * 3 / 2)
+			usb_console_poll();
+
+		ramoops_puts(usb_console_ready()
+		    ? "[SHIM] live USB console up; XNU appends to it after handoff\n"
+		    : "[SHIM] live USB console NOT configured; boot 1 will be silent\n");
+	}
+#endif
 	ramoops_puts("\n=======================================================\n");
 	ramoops_puts("  [VIVO-Y21L-SHIM] MSM8916 Boot Stage Active\n");
 	ramoops_puts("=======================================================\n");
