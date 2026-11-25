@@ -46,15 +46,34 @@ All XNU work is in `xnu/` on branch `msm8916`, derived directly from
 
 - **eMMC** — `bsd/dev/op2_emmc.c` drives SDHCI `0x7824900` (CMD18 multi-block,
   CMD12 abort, retries) and mounts the journaled HFS+ root on the `system`
-  partition. See `docs/01-port-plan.md`, M3.
+  partition. See `docs/01-port-plan.md`, M3. **ADMA2 is implemented but opt-in**
+  (`op2_emmc_dma=1`); with it on, multi-block PIO commands drop 15,893 → 7 and
+  reads run ~2.8× faster. The self-test compares DMA against PIO byte for byte
+  and falls back automatically.
 - **Display** — `iokit/Kernel/arm/OP2Framebuffer.cpp` is retargeted to the
   MDSS 480×854 panel at `0x83000000` and copies a 1242×2208 client surface
   down to it. M4 depends on this and it works.
 - **I²C** — `iokit/Kernel/arm/OP2I2C.cpp` is up on the QUP blocks.
+- **Digitizer** — Synaptics S3202 (RMI4, I²C-5 `0x20`) delivers real touches and
+  the Home Screen responds to a finger, including page swipes. The queue is
+  proven drained by backboardd (`head == tail`, 0 drops). Full detail, and the
+  LDO6 trap that made it look broken for a whole session, in
+  `docs/03-touch-bringup.md`.
+
+## Two traps worth remembering
+
+- **`op2fb_hz`** defaulted to 60 while its own comment said 15. At 60 Hz the
+  1242×2208 → 480×854 downscale runs every 16.6 ms and overwrites the splash;
+  it also cost ~200 s of boot time. Now 15, which took handover from t≈315 s
+  to t≈116 s.
+- **The panel downscale point-samples** (`dst_row[x] = src_row[x*sw/fw]`), so at
+  2.59× only one source pixel in ~6.7 survives and the UI looks soft. A 2×2 box
+  average is available behind `op2fb_box=1`. Bilinear is deliberately excluded:
+  `op2_blend_pixel()` exists but is `__unused` — "the per-frame CPU path must
+  not blend".
 
 ## Not yet ported
 
-Digitizer (Synaptics RMI4 on I²C-5 `0x20` — the I²C controller exists, the HID
-digitizer does not), GPU (A306 vs A430), battery/fuel gauge, and a USB console
-inside XNU (ChipIdea is only used by the shim today). Each needs hardware
-feedback before it is worth writing.
+GPU (A306 vs A430), battery/fuel gauge, and a USB console inside XNU (ChipIdea
+is only used by the shim today). Each needs hardware feedback before it is worth
+writing.
