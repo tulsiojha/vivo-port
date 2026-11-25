@@ -16,6 +16,7 @@ cd "$(dirname "$0")/.."
 KERNEL="${KERNEL:-xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916}"
 ADT="${ADT:-out/vivo.adt}"
 PAYLOAD="out/payload-xnu.bin"
+PAYLOAD2="out/payload-xnu-b2.bin"
 
 # Override with CMDLINE=... to run a focused diagnostic without editing this file.
 #
@@ -76,20 +77,56 @@ PAYLOAD="out/payload-xnu.bin"
 # makes the overflow loud instead. Dropped to pay for it: op2_top, op2_poke
 # (default 0) and trace_syscalls -- the syscall trace floods the 256 KB
 # ramoops ring, and ring space is worth more than the trace now.
-CMDLINE="${CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 op2_deadline=290 op2_maxboot=300 op2_dump_at=60 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
+#
+# PER-IMAGE TIME CAPS.
+#
+# Boot 1 and boot 2 want opposite things, so they no longer share a cmdline:
+#
+#   boot 1 is the real boot. Its cap is how long the phone stays usable, so
+#   it should be long enough to unlock it, open apps and reproduce a problem.
+#   It was 300 s, which is roughly when SpringBoard finally reaches the Home
+#   Screen -- so every interactive session ended just as it became useful.
+#
+#   boot 2 exists only to replay boot 1's ring over USB, and that replay is
+#   finished seconds after the shim starts. Its cap is pure dead time between
+#   one cycle and the next fastboot window, so keep it short.
+#
+# op2_deadline is the silence detector, not the cap: it fires when the console
+# has said nothing for that many seconds. It must stay just under the cap or
+# it will reset a healthy but quiet boot.
+#
+# op2_dump_at is dropped (0 disables it). A task dump at 60 s is noise in an
+# interactive run, and the 16 bytes it frees matter against the 255-byte limit.
+BASE_CMDLINE="${BASE_CMDLINE:--v debug=0x14e serial=3 cpus=2 keepsyms=1 cs_enforcement_disable=1 launchd_unsecure_cache=1 op2fb_hz=15 op2fb_scanout=1 op2fb_client_ui=1 op2fb_double=0 op2fb_keepon=1 rd=emmcroot0 emmcroot=system emmcrw=1}"
+MAXBOOT1="${MAXBOOT1:-900}"; DEADLINE1="${DEADLINE1:-880}"
+MAXBOOT2="${MAXBOOT2:-60}";  DEADLINE2="${DEADLINE2:-50}"
 
-if (( ${#CMDLINE} > 255 )); then
-    echo "refusing: cmdline is ${#CMDLINE} bytes, limit is 255 (boot_args.CommandLine[256])." >&2
-    echo "          the tail would be silently truncated; drop something." >&2
-    exit 1
+if [[ -n "${CMDLINE:-}" ]]; then
+    # Explicit override: the same line for both images, as before.
+    CMDLINE_B1="$CMDLINE"
+    CMDLINE_B2="$CMDLINE"
+else
+    CMDLINE_B1="$BASE_CMDLINE op2_deadline=$DEADLINE1 op2_maxboot=$MAXBOOT1"
+    CMDLINE_B2="$BASE_CMDLINE op2_deadline=$DEADLINE2 op2_maxboot=$MAXBOOT2"
 fi
-echo "   cmdline ${#CMDLINE}/255 bytes"
+
+for pair in "boot1:$CMDLINE_B1" "boot2:$CMDLINE_B2"; do
+    name="${pair%%:*}"
+    line="${pair#*:}"
+    if (( ${#line} > 255 )); then
+        echo "refusing: $name cmdline is ${#line} bytes, limit is 255 (boot_args.CommandLine[256])." >&2
+        echo "          the tail would be silently truncated; drop something." >&2
+        exit 1
+    fi
+    echo "   $name cmdline ${#line}/255 bytes"
+done
 
 [[ -f "$KERNEL" ]] || { echo "missing kernel $KERNEL" >&2; exit 1; }
 [[ -f "$ADT" ]]    || { echo "missing adt $ADT" >&2; exit 1; }
 
-echo "== payload =="
-python3 tools/mkpayload.py "$KERNEL" "$ADT" "$PAYLOAD" --cmdline "$CMDLINE"
+echo "== payloads =="
+python3 tools/mkpayload.py "$KERNEL" "$ADT" "$PAYLOAD"  --cmdline "$CMDLINE_B1"
+python3 tools/mkpayload.py "$KERNEL" "$ADT" "$PAYLOAD2" --cmdline "$CMDLINE_B2"
 
 echo
 # VIVO_SKIP_SDHCI: the shim carries an early eMMC probe from the M0 work. It
@@ -99,12 +136,20 @@ echo
 # shim's probe is dead weight -- keep it off.
 export VIVO_SKIP_SDHCI=1
 
-echo "== boot 1 (no dump) =="
-python3 shim/build.py --payload "$PAYLOAD" --output out/vivo-xnu-b1.img
+echo "== boot 1 (no dump, live USB console) =="
+# VIVO_USB_LIVE brings the CDC-ACM gadget up in a normal boot so that XNU's
+# op2_usb_ci.c has a configured bulk-IN endpoint to append to. LK's boot path
+# detaches the device on the way out, so without this boot 1 emits nothing over
+# USB at all. Set LIVE=0 to go back to a silent boot 1 (and keep needing boot 2).
+if [[ "${LIVE:-1}" == "1" ]]; then
+    VIVO_USB_LIVE=1 python3 shim/build.py --payload "$PAYLOAD" --output out/vivo-xnu-b1.img
+else
+    python3 shim/build.py --payload "$PAYLOAD" --output out/vivo-xnu-b1.img
+fi
 
 echo
 echo "== boot 2 (ramoops dump) =="
-VIVO_DUMP_RAMOOPS=1 python3 shim/build.py --payload "$PAYLOAD" --output out/vivo-xnu-b2.img
+VIVO_DUMP_RAMOOPS=1 python3 shim/build.py --payload "$PAYLOAD2" --output out/vivo-xnu-b2.img
 
 echo
 echo "== sanity =="
