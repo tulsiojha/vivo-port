@@ -106,7 +106,33 @@ ditto --norsrc --noextattr --noqtn "$SRC" /Volumes/root/
 # The OP2 port never hit this because it mounts emmcroot=userdata, which has a
 # real /var. We mount emmcroot=system, so the skeleton has to be created here.
 # Fail loudly rather than booting a system whose /var is empty.
+#
+# `mobile/Library/Caches/com.apple.springboard` is in this list because B177
+# logged, twice:
+#
+#   Failed to obtain sandbox extension for path=
+#       /var/mobile/Library/Caches/com.apple.springboard. Errno:2
+#
+# Do NOT read that errno as "the directory is missing". B178 created the
+# directory, verified it in the flashed image through both /private/var and the
+# /var symlink, and the identical two lines came back. The errno is manufactured
+# by the kernel: op2_amfi.c's mpo_policy_syscall stub returns ENOENT for the
+# container/extension calls outright --
+#
+#     case 4:   /* container path */
+#     case 5:   /* extension issue */
+#     case 6:   /* extension consume */
+#     case 0x43:/* container expected */
+#         return ENOENT;
+#
+# so no rootfs change can fix it. Callers treat a missing extension as "no
+# extension" and carry on; SpringBoard did.
+#
+# The directory is staged anyway because a real device has it and launchd
+# creates per-app cache dirs at first launch -- we mount emmcroot=system, so
+# nothing does it for us. It is inert with respect to the message above.
 for d in mobile mobile/Library mobile/Library/Caches mobile/Library/Preferences \
+         mobile/Library/Caches/com.apple.springboard \
          mobile/Library/Logs keybags db log run tmp; do
     if [[ ! -d "/Volumes/root/private/var/$d" ]]; then
         echo "refusing: /private/var/$d is missing from the root image." >&2
@@ -178,6 +204,56 @@ elif d[off:off + 4] == tbz:
 else:
     sys.exit("   mobileactivationd: unexpected bytes at 0x3718c: %s -- refusing"
              % d[off:off + 4].hex())
+PY
+fi
+
+# --- launchd's service database: unregister com.apple.AttentionAwareness -----
+# launchd does NOT read /System/Library/LaunchDaemons/*.plist for MachService
+# registration; it reads the compiled cache
+#
+#     /System/Library/Caches/com.apple.xpcd/xpcd_cache.dylib
+#
+# so editing `MachServices` in a plist changes nothing. B175 proved it: it
+# removed the name from backboardd's plist, verified the edit in the image, and
+# got a byte-identical 20-frame backtrace to B165 (which had concluded the
+# hypothesis was wrong). The hypothesis was right; the edit never reached what
+# launchd consults.
+#
+# AttentionAwareness is registered but never claimed, so launchd hands out a
+# send right to a port in limbo (ipc_port.c:608-612: receive right released,
+# ip_receiver_name cleared, ip_mscount zeroed, ip_receiver still valid). Any
+# client that looks it up then parks in mach_msg_trap forever -- this is what
+# pinned SpringBoard at 291 sends / 2 threads for weeks.
+#
+# B176 renamed it in the live image and SpringBoard came alive: 2451 sends /
+# 978 recvs, 8 threads, T0 in a BSD syscall, 69 bootstrap lookups. That edit
+# lived ONLY in out/ios12-root.hfs, so any re-stage silently undid M4. This
+# step is what makes the fix survive a rebuild.
+#
+# The name occurs exactly once, as a 28-byte bplist string (0x1c length byte +
+# 28 bytes). Replacing it with another 28-byte string needs no resize and no
+# Mach-O fixup. The signature is invalidated, which cs_enforcement_disable=1
+# covers. Idempotent: re-running on a patched cache says so and moves on.
+XPCD=/Volumes/root/System/Library/Caches/com.apple.xpcd/xpcd_cache.dylib
+if [[ -f "$XPCD" ]]; then
+    python3 - "$XPCD" <<'PY'
+import sys
+p = sys.argv[1]
+OLD = b'com.apple.AttentionAwareness'
+NEW = b'com.apple.op2.DisabledSvc001'
+assert len(OLD) == len(NEW) == 28, (len(OLD), len(NEW))
+d = bytearray(open(p, 'rb').read())
+o, n = d.count(OLD), d.count(NEW)
+if n == 1 and o == 0:
+    print("   xpcd_cache: AttentionAwareness already renamed")
+elif o != 1:
+    sys.exit("   xpcd_cache: expected exactly 1 %r, found %d -- refusing"
+             % (OLD, o))
+else:
+    i = d.find(OLD)
+    d[i:i + 28] = NEW
+    open(p, 'wb').write(d)
+    print("   xpcd_cache: AttentionAwareness -> DisabledSvc001 at 0x%x" % i)
 PY
 fi
 
