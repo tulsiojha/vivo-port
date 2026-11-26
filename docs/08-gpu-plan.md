@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b324)**: the draw retires, no fragment reaches the RB; next is the SP program binding |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b326)**: the draw retires, no fragment reaches the RB. b325 fixed 2c's zeroed VFD block (accepted, no pixel); b326 falsified the draw packet (primtype and `PC_PRIM_VTX_CNTL`). Next is a pipe-side signal, not another register |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1407,12 +1407,118 @@ every draw, no fault is raised anywhere, and neither five 64 KiB targets nor the
 GPU is known to reach receives a single byte. A draw that retires without producing a fragment is a
 draw whose vertex never became one.
 
-The next hypothesis is therefore about the vertex path, and the most likely candidate is the one thing
-2b never proved: **the shader is uploaded but not bound to the SP as a program**. `fd3_program.c:232`
-writes `SP_VS_CTRL_REG0/1` (THREADMODE, INSTRBUFFERMODE, **LENGTH**, CONSTLEN) and the FS equivalent;
-this driver has never written either. With `LENGTH = 0` the VS executes a zero-instruction program,
-writes no position, produces no primitive, raises no fault — and the draw retires. That is the same
-signature as everything above, and it is the first candidate that is upstream of the fragment.
+The next hypothesis was therefore about the vertex path, and the first candidate was **the shader is
+uploaded but not bound to the SP as a program**: `fd3_program.c:232` writes `SP_VS_CTRL_REG0/1`
+(THREADMODE, INSTRBUFFERMODE, **LENGTH**, CONSTLEN) and the FS equivalent. With `LENGTH = 0` the VS
+executes a zero-instruction program, writes no position, produces no primitive, raises no fault — and
+the draw retires.
+
+#### b325: that hypothesis dies on the call graph, and the gap was 2c's own zero
+
+The "never written" half of it is false, and the driver says so: one writer each for `0x22c4`, `0x22df`,
+`0x22e0`, `0x22ff`, all four in 2b (lines 2172–2209), and no later stream touches them. `drawState()`
+refuses unless 2b landed **8/8**; `drawSysmem()` refuses unless 2c landed **4/4**. So a boot that
+reaches the ladder is a boot in which 2b ran, `SP_VS_CTRL_REG0.LENGTH` was set to 5, and nothing since
+has cleared it — `op2_gpu_rewind()` writes only `CP_RB_CNTL`/`CP_RB_RPTR_WR`/`CP_RB_WPTR`, and a CP halt
+does not reset the pipe. `LENGTH` is 5 at draw time. Writing it again would have been a no-op that cost
+a boot and then read like a falsification.
+
+**The registers were never the gap. The fetch block was.** `drawState()` writes dword `0x2240` as `0`
+and `0x2242..0x2245` as four zeros, which against `a3xx.xml` is:
+
+| dword | register | 2c's value | what that means |
+|---|---|---|---|
+| 0x2240 | `VFD_CONTROL_0` | **0** | TOTALATTRTOVS 0, PACKETSIZE 0, STRMDECINSTRCNT 0, STRMFETCHINSTRCNT 0 |
+| 0x2241 | `VFD_CONTROL_1` | never written | MAXSTORAGE 0 |
+| 0x2242 | `VFD_INDEX_MIN` | 0 | |
+| 0x2243 | `VFD_INDEX_MAX` | 0 | |
+| 0x2246 | `VFD_FETCH(0)` | never written | no fetch instruction |
+| 0x2266 | `VFD_DECODE(0)` | never written | no decode instruction |
+| 0x227e | `VFD_VS_THREADING_THRESHOLD` | never written | |
+
+`STRMDECINSTRCNT` and `STRMFETCHINSTRCNT` are the fields the XML documents as "# of VFD_DECODE_INSTR
+registers valid" and "# of VFD_FETCH_INSTR registers valid". Zero of each is a vertex-fetch block with
+nothing to hand the vertex shader, and `PACKETSIZE 0` says the same about the packet it would assemble.
+That is a vertex shader never given a vertex — and a draw that produces no primitive is not an error,
+so it retires silently, which is every boot since 2c.
+
+fd3 never leaves it that way, and says why (`fd3_emit.c:462`):
+
+> hw doesn't like to be configured for zero vbo's, it seems:
+
+— then emits a const-fill fetch anyway: `FETCHSIZE 0`, `TOTALATTRTOVS 1`, `PACKETSIZE 2`, one decode
+(`CONSTFILL | WRITEMASK 1 | VFMT_8_UNORM | SHIFTCNT 1 | LASTCOMPVALID`), and
+`VFD_VS_THREADING_THRESHOLD`. The one configuration freedreno documents the hardware as disliking is
+the one this driver has been drawing with since 2c.
+
+**b325 emits that group** in `op2_c3_sysmem_stream()`, before F1, so a group that wedges the pipe costs
+the *state* fence and is named as state rather than as another draw that produced nothing:
+
+```
+VFD_CONTROL_0 = 0x08480001   VFD_CONTROL_1 = 0x00000001
+VFD_FETCH(0)  = 0x01000000 + statusPhys   (FETCHSIZE 0 still needs *something* valid)
+VFD_DECODE(0) = 0x21000b11   VS_THREADING  = 0x0000000f
+```
+
+Composed from the XML bitfields by script, not by hand. `SWAP` is 0 rather than fd3's `XYZW` because
+`a3xx_color_swap` is not in `a3xx.xml` and the field is provably inert here: `FETCHSIZE 0` reads no
+bytes, and `kIr3CopyConst`'s first instruction overwrites `r0.xyzw` from `c0` before anything reads it.
+
+What the boot decides: `changed > 0` at step 0 means the fetch block was the gap; `changed 0` with
+`fences 3/3` means it was necessary but not sufficient; `fences 2/3` means the group itself stopped the
+pipe, and the sub-packet is then named by dropping CONTROL/FETCH/DECODE one at a time.
+
+#### b325 result: accepted, and not the gap
+
+```
+C3Y: VFD group in every step: ctl 0x08480001/0x00000001 fetch 0x01000000@0x91b28000 decode 0x21000b11 thresh 0x0000000f
+C3Y: step 0/3 ...: idle=1 at=98 rptr 98->151 wptr=151 w=53 fences 3/3 changed 0 red -1
+C3Y: step 1/3 ...: idle=1 at=151 rptr 151->213 wptr=213 w=62 fences 3/3 changed 0 red -1
+C3Y: step 2/3 ...: idle=1 at=213 rptr 213->280 wptr=280 w=67 fences 3/3 changed 0 red -1
+C3Y: page draw into 0x91b28400 (status page): ... fences 3/3 changed 0
+```
+
+Identical on boot 2. `w` rose from 52 to 53/62/67 as the group went in, every fence landed, and not one
+byte of six targets changed. So the fetch block was accepted by the pipe, did not wedge it, and was not
+the reason no fragment arrives. It stays in the stream — it is what fd3 emits and 2c's zero was wrong —
+but it is base state now, not a rung.
+
+#### b326: the draw packet, falsified twice
+
+While writing b325 up, two things in the draw path turned out to be *provably* wrong rather than merely
+untested, so b326 spent one boot on them, one variable per rung, against a control that was b325's step 2
+in substance:
+
+| rung | change from control | result |
+|---|---|---|
+| 0 | none — initiator `PRIM_TYPE` 9, `PC_PRIM_VTX_CNTL` 9 | `fences 3/3 changed 0` |
+| 1 | initiator `PRIM_TYPE` **1** | `fences 3/3 changed 0` |
+| 2 | `PC_PRIM_VTX_CNTL` = `1 << 25` (fd3's `PROVOKING_VTX_LAST`, `STRIDE_IN_VPC` 0) | `fences 3/3 changed 0` |
+
+**`PC_PRIM_VTX_CNTL` (0x21ec) has no PRIMTYPE field.** a3xx.xml: `STRIDE_IN_VPC` 0:4, `POLYMODE_FRONT_PTYPE`
+5:7, `POLYMODE_BACK_PTYPE` 8:10, `POLYMODE_ENABLE` 12, `PRIMITIVE_RESTART` 20, `PROVOKING_VTX_LAST` **25**,
+`PSIZE` 26. 2c writes 9, which is `STRIDE_IN_VPC = 9` and nothing else — and 2c's comment ("PRIMTYPE uses
+the same enum as the PM4 VGT_DRAW_INITIATOR, so 9 is POINTLIST") describes a field that does not exist.
+Rung 2 replaced it with fd3's value. No change.
+
+**The initiator's 9 is not the blocker either.** fd3's `primtypes[]` maps `PIPE_PRIM_POINTS` to
+`DI_PT_POINTLIST` and sends 9 only as `DI_PT_POINTLIST_PSIZE` (`fd3_draw.c:85`), the variant that takes
+the point size from the vertex — and with `SP_VS_PARAM_REG = 0`, `PSIZEREGID` is r0, whose x is
+−0.96875, which clamps sub-pixel. That was a good story and it is wrong: rung 1 sent `PRIM_TYPE` 1 and
+the target stayed empty.
+
+So the draw packet is clean: three payload dwords, `NumIndices` 1, auto-index, `PRE_DRAW_INITIATOR_ENABLE`,
+both plausible primtypes, and the PC register at fd3's value. Every state group and every packet variant
+this project can source now retires with `fences 3/3` and writes nothing.
+
+**That is the end of "add another register".** The next measurement has to come *from* the pipe rather
+than be another guess about its state, and the tool for that is the one packet shape this part has
+already retired: `CP_EVENT_WRITE, 3` with `CACHE_FLUSH_TS` (C3 proved it, "the CP completed a flush
+handshake with UCHE"). The same shape with `VS_DONE_TS` (2) and `PS_DONE_TS` (3) writes into the status
+page when the vertex and fragment stages drain — with `CACHE_FLUSH_TS` in the same stream as the control,
+so a dword that does not change cannot be confused with a packet the hardware ignored. That splits the
+remaining space in one boot: VS ran ⇒ the gap is rasterisation/VPC/RB; VS never ran ⇒ the draw does not
+reach the SP, and the question moves to what the PC accepts as a draw at all.
 
 
 ## Why this matters beyond speed
