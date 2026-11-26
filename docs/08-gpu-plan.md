@@ -891,6 +891,19 @@ the rewind.** `rptrAfterRewind` is measured in the same boot (16), dwords below 
 `CP_NOP` filler, and nothing is written before the start — so nothing can be skipped. b310 is that
 change, built and imaged, waiting on a device that b309 left needing a power cycle.
 
+**b310 result: 0/8, `RPTR` 48 — the same wedge as b309, and it says why.** Writing the stream at 16
+left dwords 0–15 holding the *stale* C2 stream and C3 indirect buffer. The CP re-executed them,
+which means a second `CACHE_FLUSH_TS` — the packet the reference measured as wedging the pipe
+before 3D init. So the rule is not "start at the pointer", it is **always write from dword 0**, and
+b309/b310 share a second property worth noticing: in both, dword 0 held ring filler rather than a
+real packet, and in both the CP stopped at `RPTR` 48.
+
+**b311 (built, imaged): stream from dword 0, dead line filled with real packets.** Four sacrificial
+`CP_MEM_WRITE` fences into a scratch status word plus two single-register type-0 writes —
+4×3 + 2×2 = exactly 16 dwords, asserted at compile time. Structurally this is b308's shape (which
+executed) with the first line's contents swapped from config groups to fences, so the expectation
+is 8/8 and every real fence at dword 16 or above.
+
 Two consequences. Multi-submit becomes possible again — a real driver needs it, and it was never a
 `CP_ME_INIT` problem. And step 2c can be written as several submissions, each closed by its own
 fence, instead of one 300-dword stream where the first failure hides the rest.
