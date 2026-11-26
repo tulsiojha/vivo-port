@@ -32,8 +32,10 @@
 #   4/4 + nothing changed
 #       The draw retired and produced nothing. The CP is fine; the suspects in
 #       order are the target (BUF_INFO/ENABLE_GMEM), the fragment stage
-#       (SP_FS_MRT[0] had never been set before this boot) and the shader
-#       upload. HW_FAULT and RBBM's busy bits in the same log narrow it.
+#       (SP_FS_MRT[0] had never been set before this boot), the shader upload,
+#       and last the missing CACHE_FLUSH/HLSQ_FLUSH event before the draw --
+#       last because testing it risks a wedge and would make a null result
+#       ambiguous. HW_FAULT and RBBM's busy bits in the same log narrow it.
 #
 #   pre landed, post did not
 #       CP_DRAW_INDX itself stopped the pipe -- a draw needs something the

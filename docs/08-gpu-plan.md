@@ -1082,7 +1082,11 @@ Predicted outcomes, in the order they would be read:
   offset names the encoding and the fix is one shift.
 - **4/4 and nothing changed** — the draw retired and produced nothing. The CP is exonerated; the
   suspects in order are the target (`BUF_INFO`/`ENABLE_GMEM`), the fragment stage (which had no
-  `SP_FS_MRT[0]` until this boot) and the shader upload.
+  `SP_FS_MRT[0]` until this boot), the shader upload, and — last, because it is the one that costs
+  a wedge to test — the absence of freedreno's `CACHE_FLUSH`/`HLSQ_FLUSH` event before the draw.
+  That event is deliberately *not* in 2d: it is the one packet the reference measured as wedging
+  this pipe before 3D init (`CACHE_FLUSH_TS`), and adding it here would make a null result
+  ambiguous between "the draw is wrong" and "the flush is wrong".
 - **pre-draw fence landed, post-draw fence not** — `CP_DRAW_INDX` itself stopped the pipe, and the
   state groups are proven innocent by the fence before it.
 
