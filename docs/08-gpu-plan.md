@@ -898,15 +898,39 @@ before 3D init. So the rule is not "start at the pointer", it is **always write 
 b309/b310 share a second property worth noticing: in both, dword 0 held ring filler rather than a
 real packet, and in both the CP stopped at `RPTR` 48.
 
-**b311 (built, imaged): stream from dword 0, dead line filled with real packets.** Four sacrificial
-`CP_MEM_WRITE` fences into a scratch status word plus two single-register type-0 writes —
-4×3 + 2×2 = exactly 16 dwords, asserted at compile time. Structurally this is b308's shape (which
-executed) with the first line's contents swapped from config groups to fences, so the expectation
-is 8/8 and every real fence at dword 16 or above.
+**b311 result: 0/8, `RPTR` 48.** The head's contents are not the variable either.
 
-Two consequences. Multi-submit becomes possible again — a real driver needs it, and it was never a
+**b312 result: 5/8, `RPTR` = `WPTR` = 131, ME idle.** b308's head with 16 harmless dwords appended
+to the *end*. Length is not the variable either.
+
+**b313 result: 8/8, `RPTR` = `WPTR` = 134.** The rule, and it fits all five boots:
+
+> **The first packet the CP executes after a rewind must be a type-0 register write.**
+
+It starts at dword 16, and that one packet decides everything:
+
+| boot | packet at dword 16 | result |
+| --- | --- | --- |
+| b308, b312 | type-0 write (`SP_SP_CTRL`) | executed |
+| b309 | `CP_NOP` pad | wedge, `RPTR` 48 |
+| b310, b311 | `CP_MEM_WRITE` fence | wedge, `RPTR` 48 |
+
+A type-0 write goes straight to the ME; a type-3 packet has to pass through the PFP's queue, which
+is not usable yet. That also explains the `RPTR` 48 signature — three lines fetched, then the first
+executable packet kills it — and why `CP_ME_INIT` was never going to help.
+
+**The stream template, now the driver's contract:**
+
+```
+dwords  0..15   sacrificial line — the rewind's prefetch consumes it
+dword  16       type-0 primer (CP_SCRATCH_REG0 = 0), no VBIF, no DRAM
+dword  19+      real work, every group closed by a CP_MEM_WRITE fence
+```
+
+`stateProbe()` emits exactly that, and b313 landed all eight fences with the whole chain retiring.
+Two consequences. Multi-submit is possible again — a real driver needs it, and it was never a
 `CP_ME_INIT` problem. And step 2c can be written as several submissions, each closed by its own
-fence, instead of one 300-dword stream where the first failure hides the rest.
+fence, instead of one long stream where the first failure hides the rest.
 
 #### 2c, prepared offline: draw with GMEM bypassed
 
