@@ -744,8 +744,8 @@ fence that lands names the step that failed:
 | sub-step | what it adds | fence proves | state |
 | --- | --- | --- | --- |
 | 2a | block reachability sweep (CPU side, no fence) | — ten of ten control-window blocks answer | **closed, b296/b297** |
-| 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | next |
-| 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | |
+| 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
+| 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | next |
 | 2d | `CP_DRAW_INDX` | the pipe consumed a draw | |
 | 2e | read the render target back | the triangle is actually there, pixel-exact | |
 
@@ -824,6 +824,59 @@ a 10,922-dword skip** — now a legal `CP_NOP` pair.
 the first group that does). A 16-dword `CP_NOP` pad made it worse (b307: 0/8, PFP stopped at dword
 48), so the pad is not the fix. The standing suspect is **`CP_ME_INIT`**, which we have never
 sent — op `0x48`, a 17-dword packet the reference sends during bootstrap.
+
+#### B308 — the head skip was a no-op rewind (built, not yet booted)
+
+The register file answers this, and the answer was one offset away from the code. From
+`adreno_common.xml` (imported by `a3xx.xml`):
+
+| reg32 | dword | byte | |
+| --- | --- | --- | --- |
+| `CP_RB_RPTR` | 0x1c4 | 0x710 | plain `type="uint"` — **a status register** |
+| `CP_RB_RPTR_WR` | 0x1c7 | 0x71c | the **writable** read pointer |
+| `CP_RB_CNTL.RPTR_WR_EN` | — | bit 31 | gate for writing 0x1c7 |
+
+`ringStart()` and `stateProbe()` both "reset both pointers" by writing 0 to `CP_RB_RPTR`. That is
+the CP's own pointer: writing it is a no-op. So no submission was ever rewound, and the stream
+executed from wherever the CP already was.
+
+That one sentence accounts for every observation, with nothing left over:
+
+- **The 11 dwords.** C3 step 1's stream ended with `WPTR = 11`. The CP's RPTR was therefore 11
+  when b305 published a stream built from dword 0, so execution began at dword 11 — exactly where
+  fence 2 sits. "The first 11 dwords are skipped" was really "the CP started at 11".
+- **b306 moving the two lost fences to status dwords 16/17 changed nothing**, because the *status*
+  offsets moved and the *ring* positions did not. That result was read as evidence against the
+  status page; it was evidence for this.
+- **b307's 16-dword pad made it worse** because it shifted the stream under a CP that starts at a
+  fixed position: execution began *inside* the pad, decoded garbage, and stopped at dword 48. A pad
+  could never have worked.
+- **b301–b304 appending to an armed ring executed nothing**: the PFP had already prefetched the
+  filler past WPTR, so the appended packets were never fetched — `RPTR` reached `WPTR` without
+  executing anything.
+
+The protocol is the one radeon uses on identically named registers (`r600.c`: set
+`CP_RB_CNTL.RB_RPTR_WR_ENA`, write `CP_RB_RPTR_WR = 0`, restore `CP_RB_CNTL`), and the Adreno CP is
+the same design. `op2_gpu_rewind()` does exactly that, as a read-modify-write so `BUFSZ` and
+`NO_UPDATE` survive, and returns the RPTR it found so the log measures the old shift instead of
+asserting it.
+
+**What b308 must show, and what each outcome means:**
+
+| `rewind a -> b` | `fence0` | reading |
+| --- | --- | --- |
+| 11 → 0 | landed | diagnosis confirmed; 8/8 expected and the ring is reusable |
+| 11 → 0 | lost | the rewind took and the CP still drops the head ⇒ **then** `CP_ME_INIT` is the suspect |
+| 11 → 11 | lost | `CP_RB_RPTR_WR` is gated differently here; do not touch `CP_ME_INIT` yet |
+
+The third row is the one worth having: it separates "our write was ignored" from "the CP drops
+packets", which b305–b307 could not distinguish. It is also why `rptrBefore` is logged rather than
+just the result.
+
+Two consequences if the first row holds. Multi-submit becomes possible again — a real driver needs
+it, and it was never a `CP_ME_INIT` problem. And step 2c can be written as several submissions,
+each closed by its own fence, instead of one 300-dword stream where the first failure hides the
+rest.
 
 ## Why this matters beyond speed
 Our own driver says it:
