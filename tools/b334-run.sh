@@ -48,7 +48,7 @@ fb() { perl -e 'alarm 120; exec @ARGV' "$@" 2>&1; }
 wait_fastboot() {
     local i
     for i in $(seq 1 "${1:-400}"); do
-        fastboot devices 2>/dev/null | grep -q . && return 0
+        fb fastboot devices 2>/dev/null | grep -q . && return 0
         sleep 1
     done
     return 1
@@ -63,7 +63,7 @@ flash_boot() {
         fi
         echo "    flash attempt ${attempt} FAILED:"
         grep -a "FAILED\|error" /tmp/flash.log | sed 's/^/      /'
-        fastboot reboot-bootloader >/dev/null 2>&1
+        fb fastboot reboot-bootloader >/dev/null 2>&1
         sleep 14
         wait_fastboot 90 || return 1
         sleep 2
@@ -78,7 +78,7 @@ start_boot() {
         echo "!! could not flash $img - NOT capturing (a stale ring would lie)"
         return 1
     fi
-    fastboot reboot >/dev/null 2>&1
+    fb fastboot reboot >/dev/null 2>&1
     python3 tools/m2-capture.py "$secs" "$out" >/dev/null 2>&1
     echo "    $out: $(wc -c < "$out" 2>/dev/null) bytes"
 }

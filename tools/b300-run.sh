@@ -35,7 +35,7 @@ fb() { perl -e 'alarm 120; exec @ARGV' "$@" 2>&1; }
 wait_fastboot() {
     local i
     for i in $(seq 1 "${1:-400}"); do
-        fastboot devices 2>/dev/null | grep -q . && return 0
+        fb fastboot devices 2>/dev/null | grep -q . && return 0
         sleep 1
     done
     return 1
@@ -44,7 +44,7 @@ wait_fastboot() {
 start_boot() {
     local img="$1" out="$2" secs="$3"
     fb fastboot flash boot "$img" | tail -2
-    fastboot reboot >/dev/null 2>&1
+    fb fastboot reboot >/dev/null 2>&1
     python3 tools/m2-capture.py "$secs" "$out" >/dev/null 2>&1
     echo "    $out: $(wc -c < "$out" 2>/dev/null) bytes"
 }
