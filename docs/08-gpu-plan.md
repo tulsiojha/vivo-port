@@ -1211,6 +1211,12 @@ Two instruments were added because "0 fences" stayed ambiguous for three boots:
 | `rptr a->b` on the step line | `b == a + w` ⇒ the CP fetched the whole stream, so the *fence write* failed; `b` short ⇒ it never got there |
 | `fault`/`int0`/`ahb`/`rbbm`/`me` after every step | a wedge names itself instead of being inferred. `AHB_ERR=0x9c` is pre-existing — 2b and 2c print it too — and is not a result |
 
+And a **canary** runs before the ladder: primer + one fence, appended exactly the way every step
+appends, nothing else. Five dwords, and it is the difference between "the ladder says nothing" and
+"the ring says nothing" — the distinction that cost three boots. `fence=LANDED` also proves two
+appends in a row work, which is the repeatability b318 could not test. On `MISSING` the ladder does
+not run at all, because it would be measuring the ring rather than the 3D pipe.
+
 `A306_RB_CP_DWORDS` (not `A306_RB_DWORDS`) is what the append bound-checks against, for the reason
 above.
 

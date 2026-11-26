@@ -44,6 +44,19 @@
 #                leaving us to infer it. AHB_ERR=0x9c is pre-existing (2b and
 #                2c print it too) and is not a result.
 #
+# And a CANARY before the ladder: primer + one fence, appended exactly the way
+# every step appends, and nothing else. It costs five dwords and it is the
+# difference between "the ladder says nothing" and "the ring says nothing".
+#
+#   C3Y: canary (primer + 1 fence at 93): ... fence=LANDED
+#       The mechanism works and appends twice in a row. Every later 0-fence
+#       is now a statement about the stream's contents.
+#
+#   C3Y: canary ... fence=MISSING
+#       The ring still will not take a submission. The ladder does not run,
+#       because it would measure the ring rather than the 3D pipe -- and the
+#       next experiment is another look at the CP, not another register.
+#
 # The seven rungs and the six outcomes are unchanged from b316 -- see its
 # header. What changed is only whether the CP runs them at all.
 set -uo pipefail
