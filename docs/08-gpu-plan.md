@@ -1854,6 +1854,106 @@ The structural candidates, now that values are exhausted:
    between them; fd3 brackets its state with waits.
 3. **Something the PC needs that is not in the register file at all** — the draw's dispatch condition.
 
+#### b334: the drain point, and what the fences actually said
+
+The driver has never emitted `CP_WAIT_FOR_IDLE`. The comment explaining why was written for the C3 probe —
+*"it retires only when the engine reports idle, and we do not yet know that it ever will; a wait packet that
+never retires would block the ring"* — and that reason expired at b329, which showed `me=0` with the barrier
+completing. The engine does report idle.
+
+freedreno brackets its state with it: `OUT_WFI()` is `CP_WAIT_FOR_IDLE` with one dword (`fr_rb.h:392`), and
+`a3xx_gpu.c:68` runs `HLSQ_FLUSH` → `CP_WAIT_FOR_IDLE` → the timestamp. We had the flush and the timestamp
+with no wait between them. b334 inserted it once, after every state group and after F1 had already proved the
+state retired, so the pipe was known idle there.
+
+Result: still wedged. But the line carries a fact that matters more than the negative:
+
+```
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0xdeadbeef   fences 2/3  me=0x20000000
+```
+
+**The control fired and `PS_DONE_TS` fired.** The control is *before* the draw and `PS_DONE` is *after* it, so
+the CP is not stuck at `CP_DRAW_INDX` — it walks past the draw, past both timestamp events, and dies at the
+`CACHE_FLUSH` barrier behind them. It is waiting for the pipe to go idle, and **the pipe has work that never
+completes**. Every earlier reading of "the draw never retires" has to be re-read with that in mind: the CP
+gets through, and it is the flush that hangs.
+
+That reframes the question from *what does the PC accept as a draw* to *what work does the draw leave
+outstanding*, which is a much narrower thing to look for.
+
+#### b335: the control for the hang itself
+
+A draw that asks for no vertex separates the two possible owners of that outstanding work:
+
+- **`NumIndices = 0` retires cleanly** — the work is vertex production. The VFD is being asked for a vertex
+  it cannot produce, and the fetch descriptor is the thing to fix.
+- **`NumIndices = 0` also wedges** — vertex production is not the owner. The draw path itself leaves work
+  outstanding, and the next suspect is the fetch the zero-vertex draw still issues rather than the vertex.
+
+#### b335 result: the second branch, on both boots
+
+```
+step 0/3 b335: NumIndices 0, control draw: idle=1 at=98 rptr 98->187 wptr=187 w=89 fences 2/3 changed 0 red -1
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0x00000000 (fences 2/3)
+page draw into 0x91b25400 (status page): idle=0 at=187 rptr 187->224 fences 0/3 changed 0
+```
+
+Byte-identical in both boots. **A draw that asks for no vertex wedges the pipe exactly as a one-vertex draw
+does**, down to `fences 2/3`, `me=0x20000000`, and a following submission that cannot even be made
+(`idle=0`, `0/3`).
+
+So vertex production is **not** the owner of the outstanding work. The draw path leaves it outstanding by
+itself. That kills the "the VFD is being asked for a vertex it cannot produce" reading, and with it the
+notion that the fetch descriptor is the next thing to fix.
+
+#### The flaw this exposed: b334 was resting on an event nobody implements
+
+b334's conclusion — *"the CP walks past the draw and dies at the barrier"* — was inferred from
+`PS_DONE_TS` firing. Before building on it further, check whether the reference emits that event at all:
+
+```
+$ grep -n "VS_DONE_TS\|PS_DONE_TS\|RB_DONE_TS" fd3_gmem.c fd3_draw.c a3xx_gpu.c
+(no hits)
+```
+
+fd3 emits `CACHE_FLUSH`, `HLSQ_FLUSH` and `ZPASS_DONE`. Nothing else. **No a3xx driver emits the stage-done
+events**, so nothing in the reference establishes that this silicon implements them, and:
+
+- a silent `VS_DONE_TS` was never evidence that the vertex stage did not run;
+- `PS_DONE_TS` writing `0` may be a real dispatch, or the CP completing the packet regardless.
+
+The b329 verdict — "the draw is accepted by the CP and never reaches the SP" — inherits the same weakness,
+because its second half rests on `VS_DONE_TS` staying silent. The fence half of it stands; the stage half
+does not.
+
+That is the same class of mistake this document has already paid for twice: trusting a probe whose failure
+mode is indistinguishable from its success mode. The fix is to ask the question in a vocabulary the driver
+has proved — `CP_MEM_WRITE`, which lands F0 and F1 on every boot — rather than in one whose silence is
+ambiguous.
+
+#### b336: fence the draw, not the stage
+
+Two fences instead of one, and the pair separates what b334 could not:
+
+| reading | meaning |
+|---|---|
+| F2 missing | the CP never got past `CP_DRAW_INDX` — the draw blocks the command processor |
+| F2 landed, F3 missing | the CP walked past the draw and died at the barrier — the pipe holds work that never completes |
+| 4/4 | the draw retired |
+
+Step 0 is a structural control, because b330 is still live: `CP_EVENT_WRITE` is not freely repeatable, and
+this stream now carries **four** event packets. Step 0 is the identical stream with the three-dword draw
+packet left out. If it does not reach 4/4, the deadlock is in the packet structure, and every reading since
+b334 is a reading of that rather than of the pipe.
+
+| step | draw |
+|---|---|
+| 0 | none — the structure control |
+| 1 | `NumIndices = 1` — the real draw |
+| 2 | `NumIndices = 0` — b335's repeat |
+
+Fence dwords: steps 48–59 (four each), confirmation 60–63, canary 72, page draw 73–76, timestamps 80/82/84.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
