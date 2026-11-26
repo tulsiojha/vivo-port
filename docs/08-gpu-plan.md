@@ -1771,6 +1771,89 @@ The cheapest next measurement is (1), and it does not need a boot: disassemble t
 reference disassembler and check that the five instructions decode as five, that the fifth is `end`, and that
 nothing in the stream can be read as a jump.
 
+#### No boot needed: the shader is encoded correctly, and the VFD group was not
+
+The IR3 ISA is described per category in `src/freedreno/isa/ir3-cat0.xml` and `ir3-cat1.xml`, and decoding
+our ten dwords against it settles suspect (1) outright:
+
+| field | bits | our value | means |
+|---|---|---|---|
+| `DST` | 32:39 | 0 | `r0` |
+| `REPEAT` | 40:41 | 0 | `rpt1` |
+| `DST_TYPE` | 46:48 | 1 | `f32` |
+| `DST_REL` | 49 | 0 | not relative |
+| `SRC_TYPE` | 50:52 | 1 | `f32` |
+| mov form | 53:54 | `01` | `mov-const` |
+| `SRC` | 0:10 | 0 | `c0.x` |
+| `OPC` (5th instr) | 55:58 | `0110` = 6 | `OPC_END` |
+| `OPC_HI` (5th instr) | 49:51 | `000` | — |
+
+So the program is `mov.f32f32 r0.<c>, c0.<c>` ×4 then `end` — five instructions, matching both
+`SP_VS_LENGTH.SHADERLENGTH = 5` and `HLSQ_VS_CONTROL.INSTRLENGTH = 5`. **"The SP never reaches `end` because
+the encoding is wrong" is dead**, and it cost nothing.
+
+Decoding the VFD group the same way — against `a3xx.xml` bitfields and `fd3_emit.c:458-500` — found the
+actual field-level difference, and it is one kind of mistake in three places:
+
+```
+regid(num, comp) = (num << 2) | (comp & 3)        instr-a3xx.h:489
+regid(63, 0)     = 0xFC                          INVALID_REG
+```
+
+| field | bits | fd3 | ours |
+|---|---|---|---|
+| `VFD_CONTROL_1.REGID4VTX` | 16:23 | `0xFC` | `0x00` |
+| `VFD_CONTROL_1.REGID4INST` | 24:31 | `0xFC` | `0x00` |
+| `VFD_VS_THREADING.REGID_VTXCNT` | 8:15 | `0xFC` | `0x00` |
+
+`regid(0,0)` is `r0.x` — **the register this vertex shader writes as its clip position**, and the only thing
+it writes. So the group was telling the VFD to deliver the vertex id, the instance id and the vertex count
+into `r0`: three writers on the shader's own output, for a shader that declares no inputs.
+
+The contrast is what makes this credible rather than another guess: `VFD_DECODE(0).REGID` *is* 0 in fd3, and
+correctly so — the const-fill attribute is deliberately delivered to `r0`. The sentinel belongs to the
+sysvals, and only the sysvals. Everything else in our group already matched fd3 field for field
+(`CONTROL_0` = 1/2/1/1, `FETCH` = `STEPRATE 1`, `DECODE` = `VFMT_8_UNORM` 0x2C + `SHIFTCNT 1` +
+`LASTCOMPVALID`, `REGID_THRESHOLD 15`).
+
+b333 sets `VFD_CONTROL_1 = 0xFC000001` and `VFD_VS_THREADING = 0x0000FC0F`, changing nothing else.
+
+#### b333 result: negative, and it lands on a boundary worth naming
+
+```
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0xdeadbeef   fences 2/3  me=0x20000000
+```
+
+Still wedged. So the three `regid` fields were wrong but were not the blocker. What matters more is *where
+this leaves the search*, because for the first time it is a bounded statement:
+
+| group | status |
+|---|---|
+| draw packet (`CP_DRAW_INDX`, `DRAW()` word) | matches fd3, `primtype` 9 confirmed from `adreno_pm4.xml` |
+| `PC_PRIM_VTX_CNTL` | `0x240`, fd3's value |
+| VFD group (5 registers) | field-for-field identical to `fd3_emit.c:458-500` after b333 |
+| `RB_*` group | `MODE_CONTROL` = bypass/render/0/MARB, `BIN_WIDTH` = `(64>>5)<<4` = fd3's pitch form |
+| SP group | `LENGTH` 5 = `instrlen`, footprints 1/1, `THREADSIZE` TWO_QUADS, `SUPERTHREADON` |
+| shader | decoded against the ISA: `mov.f32f32 r0.<c>, c0.<c>` ×4 + `end` |
+
+**The state is now indistinguishable from the reference in every field that can be compared, and the draw
+still hangs.** That is the boundary: the remaining difference is not a value, it is *sequencing or structure*.
+
+And that reframes a conclusion this document has been leaning on. Every "neutral" result from b319–b326 was
+measured in the `VFD_INDEX_MAX = ~0` regime, where b331 has since shown the draw **retires without doing
+anything**. A register that appears not to matter in a regime where nothing runs has not been tested. So the
+b325/b326 "falsified" list is not falsified — it is unmeasured, and those groups have to be re-read in the
+`MAX = 0` regime before any of them can be called settled.
+
+The structural candidates, now that values are exhausted:
+
+1. **`CP_WAIT_FOR_IDLE` (0x26).** The driver never emits it, and the recorded reason for leaving it out
+   ("we do not yet know that the engine ever reports idle") expired at b329, which showed `me=0` with the
+   barrier completing. fd3 emits `fd_wfi()` around state changes on the critical path.
+2. **State written while the pipe is mid-flight.** We write every group back-to-back with no drain point
+   between them; fd3 brackets its state with waits.
+3. **Something the PC needs that is not in the register file at all** — the draw's dispatch condition.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
