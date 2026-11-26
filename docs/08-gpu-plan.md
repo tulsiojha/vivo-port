@@ -741,17 +741,89 @@ Now the real work. The pipe has never executed a draw, and a draw is where a han
 localisation — so it goes in sub-steps, each closed by its own `CP_MEM_WRITE` fence. The last
 fence that lands names the step that failed:
 
-| sub-step | what it adds | fence proves |
-| --- | --- | --- |
-| 2a | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs |
-| 2b | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config |
-| 2c | `CP_DRAW_INDX` | the pipe consumed a draw |
-| 2d | read the render target back | the triangle is actually there, pixel-exact |
+| sub-step | what it adds | fence proves | state |
+| --- | --- | --- | --- |
+| 2a | block reachability sweep (CPU side, no fence) | — ten of ten control-window blocks answer | **closed, b296/b297** |
+| 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | next |
+| 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | |
+| 2d | `CP_DRAW_INDX` | the pipe consumed a draw | |
+| 2e | read the render target back | the triangle is actually there, pixel-exact | |
+
+2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
+aperture work at all" before any of the state encoding is written. A draw that hangs inside
+a block nobody has ever touched is indistinguishable from a wrong packet.
 
 The recipe source is `/tmp/mesa-src/src/gallium/drivers/freedreno/a3xx/` — `fd3_emit.c`
 (state), `fd3_draw.c` (the draw packet, 170 lines), `fd3_gmem.c` (binning and resolve),
 `fd3_program.c` (shader upload). That tree is from an older mesa, before fd3 was removed;
 it is the only complete a3xx draw implementation available anywhere.
+
+#### 2b: the upload has to follow the configuration (b298)
+
+The first attempt sent four `CP_LOAD_STATE` packets — vertex program, vertex constants,
+fragment program, fragment constants — each closed by its own fence. **All four fences failed
+while the CP consumed every dword** (`RPTR` 5 → 81), and `AHB_ERR` moved off its pre-existing
+`0x9c` to `0x36110004`. C2's fence in the same boot landed, so the ring was fine.
+
+The cause is an ordering dependency I had backwards. `CP_LOAD_STATE`'s destination is derived
+from `SP_VS_LENGTH_REG` and `SP_VS_OBJ_OFFSET_REG`, which are zero at reset — so HLSQ was told
+to store a program into a zero-length buffer. freedreno's order is the opposite of mine:
+`emit_shader()` sits at `fd3_program.c:420`, after `HLSQ_CONTROL_0..3`, `HLSQ_VS/FS_CONTROL`,
+`SP_SP_CTRL`, `SP_VS_LENGTH`, `SP_VS_CTRL_REG0..2`, `SP_*_OBJ_OFFSET` and `SP_FS_OUTPUT`.
+
+That also **collapses two milestones into one**. Those configuration registers live in the pipe
+window (dwords `0x2200`–`0x22ff`), the aperture that reset the SoC on CPU access, so the upload
+cannot be tested without CP type-0 writes reaching that window first. The step that was going
+to isolate "does HLSQ accept an upload" turns out to require both mechanisms at once.
+
+The IR3 encodings used are now **ground-truthed rather than derived**. Mesa's own test vectors
+(`src/freedreno/ir3/tests/disasm.c`) give:
+
+```
+"end"                   -> 03000000_00000000
+"mov.f32f32 r0.x, c8.x" -> 20244000_00000020
+```
+
+which is exactly the pair the probe emits (`mov r0.{xyzw} <- c0.{xyzw}` then `end`). Bit
+layouts come from `src/freedreno/isa/ir3-*.xml` — the same XML-not-prose method as the
+register files. An instruction is **8 bytes**, and one `CP_LOAD_STATE` `NUM_UNIT` is 2 dwords,
+so `NUM_UNIT` is simply the instruction count.
+
+#### 2b result: both mechanisms work (b305/b306)
+
+Six of eight fences land, and the six include every one that matters:
+
+```
+C3S: fences 6/8 alive=0xdeadbeef hlsqctl=0xdeadbeef
+     vsfs=0xc3b20003 spcfg=0xc3b20004
+     vssh=0xc3b20005 vsc=0xc3b20006 fssh=0xc3b20007 fsc=0xc3b20008
+C3S: RPTR=115 WPTR=115 RBBM=0xe0004001 HW_FAULT=0 INT0=0 AHB_ERR=0x9c
+```
+
+In-order execution means fence 2 landing proves the two groups before it ran, so:
+
+- **CP type-0 writes reach the pipe window.** `HLSQ_CONTROL_0..3`, `HLSQ_VS/FS_CONTROL`,
+  `SP_SP_CTRL`, `SP_VS_CTRL_REG0..2`, `SP_*_OBJ_OFFSET`, `SP_VS/FS_LENGTH`, `SP_FS_OUTPUT` —
+  all programmed from the CP, none from the CPU, and the SoC stayed up.
+- **HLSQ accepts `CP_LOAD_STATE` for both shader and constant blocks**, in both stages. Fences
+  4–7 are exactly the four uploads.
+
+Getting there took five boots and one structural discovery: **this CP runs only the submission
+that follows an arming.** Appending to an already-armed ring executes nothing (b301–b304) —
+`RPTR` reaches `WPTR`, `ME_CNTL` reads BUSY, and even a control fence at the address C2 writes
+successfully in the same boot does not land. Re-arming (halt, reset both pointers, fill from
+index 0, publish, unhalt) is what made the submission run at all. That is fine for a draw, which
+needs one command stream, but a real driver needs repeated submissions, so it stays open.
+
+Ruled out along the way, each by its own boot: fence addressing (`CP_MEM_WRITE` takes bytes, not
+dwords — my bug), cache coherency (`dc civac` already invalidates), the C4 sweep (dropped via
+`op2_gpu=767`, no change), and `0xaa` ring filler, which the CP decodes as a **type-2 packet with
+a 10,922-dword skip** — now a legal `CP_NOP` pair.
+
+**Open:** the first ~11 dwords of a re-armed stream do not execute (fences 0 and 1, both before
+the first group that does). A 16-dword `CP_NOP` pad made it worse (b307: 0/8, PFP stopped at dword
+48), so the pad is not the fix. The standing suspect is **`CP_ME_INIT`**, which we have never
+sent — op `0x48`, a 17-dword packet the reference sends during bootstrap.
 
 ## Why this matters beyond speed
 Our own driver says it:
