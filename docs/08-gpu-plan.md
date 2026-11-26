@@ -878,6 +878,56 @@ it, and it was never a `CP_ME_INIT` problem. And step 2c can be written as sever
 each closed by its own fence, instead of one 300-dword stream where the first failure hides the
 rest.
 
+#### 2c, prepared offline: draw with GMEM bypassed
+
+`fd3_gmem.c` is the largest piece of the a3xx draw path — binning pass, bin data, GMEM allocation,
+then a resolve pass to memory. None of that is needed for the first pixel, because a3xx can render
+straight into system memory: `RB_MRT[0].BUF_BASE` is documented as *"offset into GMEM (or system
+memory address in bypass mode)"*, and `RB_RENDER_CONTROL.ENABLE_GMEM` (bit 13) is the switch
+(fd3_gmem.c:104-114 writes the same `BUF_INFO`+`BUF_BASE` pair from either branch). Clearing it
+removes VSC, bin data and every `RB_RESOLVE_*` register from the first draw — and makes 2e's
+readback the same buffer the GPU wrote.
+
+Offsets below were resolved from `a3xx.xml` by name, not computed, and every one is in the **pipe
+window** (dw ≥ 0x2000), so each is a CP type-0 write, never a CPU access:
+
+| register | dw | for a point, no depth, one target |
+| --- | --- | --- |
+| `GRAS_CL_CLIP_CNTL` | 0x2040 | 0 — no user clip planes |
+| `GRAS_CL_VPORT_XOFFSET` | 0x2048 | 6 dwords: scale/offset mapping clip to the target |
+| `GRAS_SU_POINT_MINMAX` | 0x2068 | point size range (2 dwords) |
+| `GRAS_SU_MODE_CONTROL` | 0x2070 | 0 |
+| `GRAS_SC_CONTROL` | 0x2072 | 0 |
+| `GRAS_SC_WINDOW_SCISSOR_TL` | 0x2079 | 2 dwords: 0, (w-1,h-1) |
+| `RB_RENDER_CONTROL` | 0x20c1 | `ENABLE_GMEM` **clear**, `ALPHA_TEST_FUNC(NEVER)` |
+| `RB_MSAA_CONTROL` | 0x20c2 | 0 — one sample |
+| `RB_MRT[0].CONTROL` | 0x20c4 | `COMPONENT_ENABLE=0xf`, `ROP_CODE=0` (copy) |
+| `RB_MRT[0].BUF_INFO` | 0x20c5 | `COLOR_FORMAT`, `COLOR_TILE_MODE=LINEAR`, pitch |
+| `RB_MRT[0].BUF_BASE` | 0x20c6 | target address — **encoding still to check** |
+| `RB_MRT[0].BLEND_CONTROL` | 0x20c7 | 0 |
+| `RB_BLEND_RED` | 0x20e4 | 4 dwords, 0 |
+| `RB_DEPTH_CONTROL` / `RB_STENCIL_CONTROL` | 0x2100 / 0x2104 | 0 — both tests off |
+| `RB_WINDOW_OFFSET` | 0x210e | 0 |
+| `RB_Z_CLAMP_MIN` | 0x2114 | 0, 1.0f |
+| `PC_VERTEX_REUSE_BLOCK_CNTL` | 0x21ea | 0xb (fd3_draw.c) |
+| `PC_PRIM_VTX_CNTL` | 0x21ec | `PRIMTYPE=POINTLIST` |
+| `PC_RESTART_INDEX` | 0x21ed | 0xffffffff |
+| `HLSQ_CONST_VSPRESV_RANGE_REG` | 0x2206 | constant-space reservation |
+| `VFD_CONTROL_0` | 0x2240 | 0 — no fetches; the shader reads constants |
+| `VFD_VS_THREADING_THRESHOLD` | 0x227e | fd3's default |
+| `VPC_VARY_CYLWRAP_ENABLE_0` | 0x228a | 0 |
+| `SP_VS/FS_PVT_MEM_PARAM_REG` | 0x22d6 / 0x22e4 | 0 |
+
+`BUF_BASE` is the one field not settled: the XML gives `low=4 high=31 shr=5`, and fd3 writes it
+through `A3XX_RB_MRT_BUF_BASE_COLOR_BUF_BASE(base)`, so the shift must be taken from mesa's
+generated header rather than guessed. A wrong shift here writes a plausible address and renders
+into nothing, which is exactly the failure mode the pattern-filled target exists to catch — the
+target page is pre-filled with a pattern, so "wrote 0" and "wrote nothing" stay distinguishable.
+
+Then `CP_DRAW_INDX` (op `0x22`, 3 payload dwords): `VGT_DRAW_INITIATOR` with
+`DI_PT_POINTLIST`(9) and `DI_SRC_SEL_AUTO_INDEX`(2), the vertex count, and 0. One point, no
+buffers, colour from the constant block already uploaded in 2b.
+
 ## Why this matters beyond speed
 Our own driver says it:
 
