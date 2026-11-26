@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b326)**: the draw retires, no fragment reaches the RB. b325 fixed 2c's zeroed VFD block (accepted, no pixel); b326 falsified the draw packet (primtype and `PC_PRIM_VTX_CNTL`). Next is a pipe-side signal, not another register |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b329)**: the draw retires, no fragment reaches the RB. b325 fixed 2c's zeroed VFD block (accepted, no pixel); b326 falsified the draw packet; b327–b329 tried to make the pipe testify and failed on the event packet itself, not on the pipe. Every sourced state group and packet variant now retires with `fences 3/3 changed 0`. Closed on evidence: the 3D pipe's *state* is not the gap |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1519,6 +1519,145 @@ page when the vertex and fragment stages drain — with `CACHE_FLUSH_TS` in the 
 so a dword that does not change cannot be confused with a packet the hardware ignored. That splits the
 remaining space in one boot: VS ran ⇒ the gap is rasterisation/VPC/RB; VS never ran ⇒ the draw does not
 reach the SP, and the question moves to what the PC accepts as a draw at all.
+
+#### b327: the probe failed its own control, which is a fact about the packet
+
+```
+step 0 ts ctrl=0xdeadbeef vs=0xdeadbeef ps=0xdeadbeef        fences 3/3
+step 1 ts ... same stream, initiator PRIM_TYPE 1:            fences 2/3  rbbm=0xc0084003
+```
+
+`0xdeadbeef` is `A306_FILL`. Nothing was written to any of the three dwords — **while the barrier fence
+after them landed**. So on this part `CP_EVENT_WRITE, 3` is event / **addr_lo** / **addr_hi**, not
+event / addr / value: the third dword was a sentinel like `0xc3d5b001`, which makes the target address
+`0xc3d5b001_91b25000` — far outside RAM, where a write simply does not happen and no fault is raised.
+
+That retracts something C3 has been credited with for a long time. C3 logs *"CACHE_FLUSH_TS retired — the
+CP completed a flush handshake with UCHE"* and emitted this same three-dword packet with a sentinel in the
+third slot. What that line proves is that the **CP continued past the flush**; it never proved a timestamp
+was written anywhere. The packet was malformed then too, and nothing read the target dword to notice.
+
+Step 1 is the same lesson from the other side: it went **2/3** with the events in the stream, while b326's
+identical rung (initiator `PRIM_TYPE` 1, no events) went **3/3**. The only new thing is the malformed
+event packet, so the stall is the packet's, not `PRIM_TYPE 1`'s — and a probe that wedges the pipe it is
+measuring is not a probe.
+
+b328 is the same three events with `addr_hi = 0`, the sentinel left in the page as the comparison
+(`A306_FILL`), and all three rungs identical — three samples of one measurement per boot, because the two
+variables they used to differ in are falsified.
+
+#### b328 result: the address was not the fault, and the rungs disagree with themselves
+
+```
+step 0 ts ctrl=0xdeadbeef vs=0xdeadbeef ps=0xdeadbeef   fences 3/3
+step 1 ts ctrl=0xdeadbeef vs=0xdeadbeef ps=0xdeadbeef   fences 2/3  rbbm=0xc0084003
+```
+
+Two conclusions, and the second one costs b327 its explanation.
+
+**The address was never the problem.** With `addr_hi = 0` the control still wrote nothing, while F2 landed
+behind it. b327's account — a sentinel high half aiming the write outside RAM — was consistent with the
+observation but is not what happened.
+
+**Identical streams cannot differ, and these did.** b328's three rungs are the same control draw: `(void)step`
+is in the source and nothing branches on it. Step 0 went 3/3, step 1 went 2/3. So b327's step-1 stall was
+never caused by its malformed event packet, and "the packet wedged the pipe" was a story told about a
+coincidence. What actually differs between step 0 and step 1 is that step 1 is the **second submission in the
+boot**. The stall is positional. That is a property of the ring/CP arm-and-submit path, not of the draw, and
+it is worth its own investigation later — every ladder this project has run has had at most one trustworthy
+rung per boot.
+
+#### b329: the packet has never matched its own specification
+
+`adreno_pm4.xml` declares the `CP_EVENT_WRITE` domain as **four** dwords:
+
+| dword | field |
+|---|---|
+| 0 | `EVENT` 0:7, **`TIMESTAMP` bit 30**, `IRQ` bit 31 |
+| 1 | `ADDR_0_LO` |
+| 2 | `ADDR_0_HI` |
+| 3 | *(undocumented)* |
+
+with the annotation on bit 30: *"when set, write back timestamp instead of value from packet"*. b327 and b328
+both sent **three** dwords with bit 30 clear. Neither ever matched the description of the packet it was
+sending, so neither was a test of whether this part can write a timestamp — they were tests of a packet
+nobody had specified.
+
+freedreno offers no counter-example to check against. `fd_event_write()` (`freedreno_batch.h`) is *always*
+one dword with no address, and fd3 uses it that way for `CACHE_FLUSH`, `HLSQ_FLUSH` and `ZPASS_DONE` — the
+last of which is a query event that a naive reading would expect to carry an address. The address-carrying
+form has **no reference implementation on a3xx at all**, so the XML is the only authority, and we were not
+following it.
+
+b329 follows it: four dwords, `TIMESTAMP` set, and the control emitted on both sides of the draw.
+
+| dword | event | where |
+|---|---|---|
+| 80 | `CACHE_FLUSH_TS` (4) | control, **before** the draw |
+| 82 | `VS_DONE_TS` (2) | after the draw |
+| 84 | `PS_DONE_TS` (3) | after the draw |
+| 86 | `CACHE_FLUSH_TS` (4) | control, after the draw |
+
+The pre-draw control is the substantive change. In b327 and b328 the control sat after the draw, so a silent
+control could not be separated from a draw that wedged the CP before the events were reached — and b328
+proved the CP does sometimes stall there. Now the form is tested with nothing else in flight.
+
+Two sourced facts fell out of this while reading the reference, and both close questions this project had
+been carrying:
+
+- **`DI_PT_POINTLIST` is 9; `DI_PT_POINTLIST_PSIZE` is 1.** The numeric `pc_di_primtype` enum had been
+  recorded as unreadable. It is in `adreno_pm4.xml`, and it says the opposite of what b326 assumed: 2e's
+  shipped `9` was the correct plain point list all along, and b326's rung 1 sent 1, the PSIZE variant, which
+  takes the point size from `r0.x` — where our shader puts −0.96875, clamping to sub-pixel. That rung was
+  silent for a reason that has nothing to do with the pipe.
+- **`IGNORE_VISIBILITY` is correct for us.** `fd3_emit_sysmem_prep()` ends with
+  `patch_draws(batch, IGNORE_VISIBILITY)`: freedreno *forces* the vis bit to 0 in system-memory mode. Our
+  draw word has bit 9 clear, so it already matched the reference for the mode we actually render in, and the
+  "we are missing USE_VISIBILITY" hypothesis is dead without a boot.
+
+#### b329 result: the mechanism works, and that is the first real gain in ten boots
+
+```
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0x00000000 ctrl2=0xdeadbeef   fences 3/3
+step 1 ts ctrl=0x00000000 vs=0xdeadbeef ps=0x00000000 ctrl2=0xdeadbeef   fences 3/3
+step 2 ts ctrl=0x00000000 vs=0xdeadbeef ps=0x00000000 ctrl2=0xdeadbeef   fences 3/3
+```
+
+`ctrl=0x00000000` is not `A306_FILL`: **the pre-draw control wrote**. Three boots of trying to make this part
+write a timestamp from the pipe, and the answer is that it does — four dwords, `TIMESTAMP` bit set, nothing
+else. `0` is the timestamp value itself, which is what a counter reads at the start of a boot. That single
+line converts the pipe from "cannot be interrogated" to "can be", and it is worth more than the rest of the
+ladder.
+
+Two other things changed with it: the `2/3` stall from b328 did not recur (all three rungs `3/3`), which
+supports reading that as a property of the submit path rather than of the draw; and the timestamps are
+identical across rungs, so the rungs are still not independent samples of anything.
+
+**But the line does not hang together, and it would be dishonest to read it as a verdict.** Stream order is
+`ctrl → draw → VS → PS → ctrl2`. `PS` fired while `VS`, which the CP must reach first, did not — and `ctrl2`,
+which comes after both, did not fire either. A CP that walks the ring in order cannot produce that pattern.
+So something about *position* is confounded with *event number*, and "the draw does not reach the SP" is not
+yet supported.
+
+#### b330: separate position from event number
+
+Two identical controls before the draw, one after it:
+
+| dword | event | where |
+|---|---|---|
+| 80 | `CACHE_FLUSH_TS` (4) | control **A**, pre-draw |
+| 82 | `CACHE_FLUSH_TS` (4) | control **B**, pre-draw, immediately after A |
+| 84 | `VS_DONE_TS` (2) | post-draw |
+| 86 | `PS_DONE_TS` (3) | post-draw |
+| 88 | `CACHE_FLUSH_TS` (4) | control **C**, post-draw |
+
+- **A and B disagree** — the form is not repeatable and nothing in the step is readable.
+- **A and B fire, C silent** — the CP stops at `CP_DRAW_INDX`. Everything after the draw is unreachable,
+  b329's `dw 84` was noise, and *the draw's effect on the CP* becomes the finding rather than its effect on
+  the framebuffer.
+- **A, B and C all fire** — the form is position-independent, so `VS_DONE_TS` really does not fire and the
+  draw is accepted by the CP and never reaches the SP. The question then moves from "what state is missing"
+  to "what does the PC dispatch on".
 
 
 ## Why this matters beyond speed
