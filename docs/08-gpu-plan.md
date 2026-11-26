@@ -873,10 +873,27 @@ The third row is the one worth having: it separates "our write was ignored" from
 packets", which b305–b307 could not distinguish. It is also why `rptrBefore` is logged rather than
 just the result.
 
-Two consequences if the first row holds. Multi-submit becomes possible again — a real driver needs
-it, and it was never a `CP_ME_INIT` problem. And step 2c can be written as several submissions,
-each closed by its own fence, instead of one 300-dword stream where the first failure hides the
-rest.
+**b308 result: `11 -> 16`, 5/8 fences, and fence 2 is the proof.** The rewind took. If the pointer
+had stayed at 11, fence 2 — which sits at ring dwords 13–15 — would have landed, as it did in
+b305/b306. It did not; everything inside dwords 0–15 was lost and `CP_RB_RPTR` read 16. Sixteen
+dwords is one 64-byte ring line, so the sequence is: the pointer goes to 0, the **PFP prefetches
+line 0 while the ME is halted**, and the ME starts at the next line boundary. The prefetch consumes
+the line without executing it.
+
+**b309 result: a one-line `CP_NOP` pad does not absorb it — it wedges the CP.** 0/8 fences,
+`RPTR` stuck at 48, ME busy, and the boot never returned to fastboot. That is the *same* signature
+b307 produced with its 16-dword pad, which settles what b307 meant: the pad is the fault, not its
+position or its size. A multi-dword `CP_NOP` at the head of a stream stops this CP dead. It must not
+be reintroduced in any size.
+
+So the fix is not a pad but a start offset: **write the stream at the pointer the CP reports after
+the rewind.** `rptrAfterRewind` is measured in the same boot (16), dwords below it keep the ring's
+`CP_NOP` filler, and nothing is written before the start — so nothing can be skipped. b310 is that
+change, built and imaged, waiting on a device that b309 left needing a power cycle.
+
+Two consequences. Multi-submit becomes possible again — a real driver needs it, and it was never a
+`CP_ME_INIT` problem. And step 2c can be written as several submissions, each closed by its own
+fence, instead of one 300-dword stream where the first failure hides the rest.
 
 #### 2c, prepared offline: draw with GMEM bypassed
 
