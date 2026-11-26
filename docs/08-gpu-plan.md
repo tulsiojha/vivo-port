@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **prepared, awaiting b315** |
-| 2e | read the render target back | the triangle is actually there, pixel-exact | folded into 2d |
+| 2e | the same draw as a seven-step ladder, read back after each | which register group the pixel actually needed | **built, awaiting b316** (subsumes 2d: its step 0 is 2d's stream) |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1089,6 +1089,78 @@ Predicted outcomes, in the order they would be read:
   ambiguous between "the draw is wrong" and "the flush is wrong".
 - **pre-draw fence landed, post-draw fence not** — `CP_DRAW_INDX` itself stopped the pipe, and the
   state groups are proven innocent by the fence before it.
+
+#### 2e, prepared offline: the same question asked as a ladder (b316)
+
+2d can only answer *yes* or *something is missing*, and "something" is six registers wide. So 2e keeps
+the measurement and removes the ambiguity: **seven draws in one boot, one register group apart, each
+read back before the next is built.** The first draw that leaves a pixel names the group.
+
+Three things were settled by reading mesa instead of by guessing, and each of them changed the design.
+
+**mesa has this exact path.** `fd3_emit_sysmem_prep()` (fd3_gmem.c:750) is freedreno's *"for rendering
+directly to system memory"* setup — the same bypassed target 2d was reconstructing by hand. It writes
+four registers that 2c and 2d never did:
+
+| register | dw | why its absence is silent |
+| --- | --- | --- |
+| `RB_FRAME_BUFFER_DIMENSION` | 0x0ce0 | the RB derives its tile walk from the target size; zero is a zero-sized framebuffer |
+| `GRAS_SC_SCREEN_SCISSOR_TL/BR` | 0x2074 | a *different* scissor from the window one 2c wrote; reset is a 1x1 box at the origin |
+| `RB_RENDER_CONTROL.BIN_WIDTH` | bit 4 (shr 5) | the pitch, packed — `patch_rbrc()` sets it in the sysmem path only |
+| `SP_FS_IMAGE_OUTPUT` | 0x22f4 | the format the fragment shader's output is in |
+
+The screen scissor is the sharpest of the four. 2c wrote `GRAS_SC_WINDOW_SCISSOR` and left the
+*screen* scissor at reset; which of the two is applied where is not documented, so a point at (31,31)
+can be discarded by a register nobody wrote — and the failure looks exactly like "the draw retired
+and produced nothing".
+
+**2c wrote a primtype into a field that is not one.** `PC_PRIM_VTX_CNTL` (0x21ec) has no PRIMTYPE
+field in a3xx.xml at all: its low five bits are `STRIDE_IN_VPC`. 2c's G3 wrote 9 there, meaning
+POINTLIST, which the block reads as "the varyings are 9 dwords apart" when there are none. The
+primitive type belongs in `VGT_DRAW_INITIATOR`, inside the draw packet, where 2d already puts it.
+
+**The half-pixel trap, which would have been read as an address bug.** fd3 emits
+`XOFFSET(translate - 0.5)` (fd3_emit.c:707). That is not cosmetic: with translate 32 and a point at
+NDC 0 the vertex lands at exactly **32.0**, a pixel *corner*, so which of four pixels it covers
+depends on a rounding rule nobody has read. 2d's "red at dw 2080" was therefore a coin flip between
+2015, 2016, 2079 and 2080 — and a hit at 2079 would have been reported as a surprising offset and
+blamed on `BUF_BASE`'s encoding. At 31.5 the point is on the centre of pixel 31 and the prediction is
+exact. **The ladder fixes this before it adds any register.**
+
+**`BUF_BASE` is settled, and not by argument.** fd3_gmem.c:128-132 writes the register through
+`OUT_RELOC` — the raw address — whenever the target is a real surface, and uses the
+`(addr>>5)<<4` packing only for a GMEM offset or a dummy target. The sysmem path is the raw branch.
+So 2d's 64 KiB scan stops being a search for the encoding and becomes a check on a prediction:
+**row 31, column 31, dw 2015**.
+
+The ladder, cumulative, cheapest first — every step is one hypothesis:
+
+| step | adds | the hypothesis it tests |
+| --- | --- | --- |
+| 0 | b315 verbatim | the control; if this works, 2d was already right |
+| 1 | viewport at the pixel centre | the corner-rounding trap above |
+| 2 | `RB_FRAME_BUFFER_DIMENSION` 64×64 | the RB's tile walk |
+| 3 | `SCREEN_SCISSOR` + `BIN_WIDTH` | the other scissor, and the pitch |
+| 4 | `PC_PRIM_VTX_CNTL.STRIDE_IN_VPC = 0` | 2c's primtype in the wrong field |
+| 5 | `VPC_ATTR`/`VPC_PACK` + `FS IMAGE_OUTPUT` | VPC with zero threads per vertex |
+| 6 | `CP_EVENT_WRITE(HLSQ_FLUSH)` | state not visible to the SP — last, because it is the only step that can wedge |
+
+A step that lands a pixel stops the ladder, and then **one more draw repeats that step's state into a
+fresh target at a different address**, predicting dw 2015. A prediction that comes true is the
+difference between "we saw a number" and "the register means what we think it means" — and it closes
+2d and 2e in the same boot.
+
+Two properties are worth more than the pixel:
+
+- **The ladder is wedge-tolerant.** Each step is read back and logged before the next is built, so a
+  step that stops the CP costs only the steps above it. Given that b309/b310 each cost a 20-minute
+  power cycle, an experiment that survives its own failure is worth more than a shorter one.
+- **Every step is a real driver decision, not a probe.** The winner is the minimal state a sysmem
+  draw needs, which is what the KMD will have to emit anyway.
+
+b316 is built and imaged (`op2_gpu=6143`: everything through 2c plus this step, minus 2d, whose
+stream is step 0). The four outcomes and their readings are in `tools/b316-run.sh`.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
