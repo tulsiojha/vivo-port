@@ -754,8 +754,8 @@ fence that lands names the step that failed:
 | 2a | block reachability sweep (CPU side, no fence) | — ten of ten control-window blocks answer | **closed, b296/b297** |
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
-| 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **prepared, awaiting b315** |
-| 2e | the same draw as a seven-step ladder, read back after each | which register group the pixel actually needed | **built, awaiting b316** (subsumes 2d: its step 0 is 2d's stream) |
+| 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
+| 2e | the same draw as a seven-step ladder, read back after each | which register group the pixel actually needed | **submission mechanism fixed, awaiting b319** (b316/b317/b318 were all the ring, not the pipe) |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1137,7 +1137,7 @@ The ladder, cumulative, cheapest first — every step is one hypothesis:
 
 | step | adds | the hypothesis it tests |
 | --- | --- | --- |
-| 0 | b315 verbatim | the control; if this works, 2d was already right |
+| 0 | 2d's state as it was meant to run | the control; if this works, 2d was already right |
 | 1 | viewport at the pixel centre | the corner-rounding trap above |
 | 2 | `RB_FRAME_BUFFER_DIMENSION` 64×64 | the RB's tile walk |
 | 3 | `SCREEN_SCISSOR` + `BIN_WIDTH` | the other scissor, and the pitch |
@@ -1160,6 +1160,59 @@ Two properties are worth more than the pixel:
 
 b316 is built and imaged (`op2_gpu=6143`: everything through 2c plus this step, minus 2d, whose
 stream is step 0). The four outcomes and their readings are in `tools/b316-run.sh`.
+
+#### The rewind was a wrap — b316/b317/b318 (three boots, zero pixels, and the pipe was innocent)
+
+All three boots failed identically and none of them was about the 3D pipe. b318's capture is the
+whole proof in two lines:
+
+```
+C3D: RPTR=93 WPTR=93 ME_CNTL=0x00000000 ... HW_FAULT=0x00000000 INT0=0x00000000 AHB_ERR=0x0000009c
+C3Y: rewind A: 93 | WPTR=0 -> 112 | RPTR_WR=0 -> 112 | restore -> 112 (CNTL=0x0800000c)
+```
+
+**On a ring that has already been used, writing `CP_RB_WPTR = 0` is not a rewind.** The CP compares
+WPTR against RPTR, sees `0 < 93`, and reads the difference as a wrap of nearly the whole ring: it
+walks `ring[93..4095]` and then `ring[0..93]`. The `112` is that walk caught in progress — RPTR had
+advanced 19 dwords during the 200 µs before the read. So the ladder's stream, written at `112`, was
+*behind* a fetcher that had already passed it, and `fences 0/3` is exactly what that looks like.
+b316 (`RPTR=128`), b317 (`wptr=51`) and b318 (`start=112`) are the same event with the sampling
+moment in different places.
+
+Why 2b and 2c survived the identical write: they run on a ring whose tail beyond the stream is
+zero-filled, and a zero dword is a harmless one-dword no-op (type 0, count 0). The wrap was always
+happening. It only became visible once something had to *read back* the result.
+
+**`CNTL=0x0800000c` is the second finding, and it is a safety rule.** Bit 27 is `NO_UPDATE` — the bit
+that says the read pointer lives in the register, not in memory. b318's "rewind B" cleared it, which
+moves the hardware's read-pointer writeback to `CP_RB_RPTR_ADDR`. The driver has never programmed
+that register, so it is 0: the experiment asked the CP to **write its read pointer into physical
+address 0**. It must never be repeated, and the constant is gone from the source.
+
+The third: `0x0c` is `RB_BUFSZ = 12`, so the CP addresses `2^12 = 4096` dwords of the 32 KiB ring.
+The old bound check used 8192 and was twice too generous — appending past 4096 would wrap inside the
+CP while the CPU still believed it was writing forward.
+
+**b319's protocol, which is the whole fix:**
+
+1. **WPTR never goes backwards.** Append at `CP_RB_WPTR` — our own last write, read back, so it needs
+   no driver state and is correct across functions — advance by the stream length, write it back.
+2. **Append exactly, with no alignment rounding.** The previous stream ended on a packet boundary, so
+   WPTR *is* a packet boundary; padding to a 16-dword line would leave stale dwords in the gap for
+   the fetcher to execute, which is b307's "started mid-packet" again.
+3. **No rewind means no prefetched dead line**, so the head is the type-0 primer itself — which is
+   what b313 was actually asking for. A dead line here would be worse than useless: it would put a
+   type-3 fence first, the exact shape b309/b310/b311 wedged on.
+
+Two instruments were added because "0 fences" stayed ambiguous for three boots:
+
+| instrument | the question it answers that fences cannot |
+| --- | --- |
+| `rptr a->b` on the step line | `b == a + w` ⇒ the CP fetched the whole stream, so the *fence write* failed; `b` short ⇒ it never got there |
+| `fault`/`int0`/`ahb`/`rbbm`/`me` after every step | a wedge names itself instead of being inferred. `AHB_ERR=0x9c` is pre-existing — 2b and 2c print it too — and is not a result |
+
+`A306_RB_CP_DWORDS` (not `A306_RB_DWORDS`) is what the append bound-checks against, for the reason
+above.
 
 
 ## Why this matters beyond speed
