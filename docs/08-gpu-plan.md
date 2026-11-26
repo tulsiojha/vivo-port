@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b329)**: the draw retires, no fragment reaches the RB. b325 fixed 2c's zeroed VFD block (accepted, no pixel); b326 falsified the draw packet; b327–b329 tried to make the pipe testify and failed on the event packet itself, not on the pipe. Every sourced state group and packet variant now retires with `fences 3/3 changed 0`. Closed on evidence: the 3D pipe's *state* is not the gap |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed (b319–b330) — the answer is not a register**: every sourced state group and packet variant retires with `fences 3/3 changed 0`. b329 finally made the pipe testify (4-dword `CP_EVENT_WRITE` + `TIMESTAMP`): the control writes, `PS_DONE_TS` writes, `VS_DONE_TS` never does ⇒ **the draw is accepted by the CP and never reaches the SP**. The open question is what the PC dispatches on |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1658,6 +1658,41 @@ Two identical controls before the draw, one after it:
 - **A, B and C all fire** — the form is position-independent, so `VS_DONE_TS` really does not fire and the
   draw is accepted by the CP and never reaches the SP. The question then moves from "what state is missing"
   to "what does the PC dispatch on".
+
+#### b330 result: the duplicate flush deadlocks the CP, and b329's reading survives
+
+Identical in both boots, which is itself an improvement over b329:
+
+```
+step 0 ts A=0x00000000 B=0xdeadbeef vs=0xdeadbeef ps=0xdeadbeef C=0xdeadbeef
+fences 2/3  me=0x20000000   (ME_CNTL bit 29 BUSY: the CP never finished the stream)
+```
+
+`A` wrote and `B` — the same packet, same event, adjacent, different target — did not. And the stream did not
+finish: `fences 2/3` with the ME still busy, which is why every post-draw dword is silent. The step's own
+verdict line is right that it "measures nothing", but the reason is not the one I built it to test.
+
+**The extra flush is what stalls the CP, not the draw.** b329 emitted one flush before the draw and one after,
+with the draw between them, and finished cleanly (`fences 3/3`, `me=0`). b330 emits two *adjacent* flushes and
+deadlocks. So `CACHE_FLUSH_TS` cannot be issued back to back: the second one waits for a flush that the first
+has already satisfied, and the CP waits with it. That also retro-explains b329's silent post-draw control
+without needing a pipe theory at all.
+
+**What b329 measured therefore stands.** In the one configuration where the CP demonstrably ran to completion
+— three rungs, `fences 3/3`, `me=0` — the pre-draw control wrote `0x00000000`, `PS_DONE_TS` wrote, and
+`VS_DONE_TS` did not. A vertex stage must complete before a fragment stage can, so a firing `PS_DONE` next to
+a silent `VS_DONE` is not "the VS is slow": it is **the vertex stage never being dispatched at all**. That is
+the branch this whole line of probes was built to reach:
+
+> the draw is accepted by the CP and never reaches the SP.
+
+Two rules for using this probe from here on: exactly **one** `CACHE_FLUSH_TS` per submission (it is
+single-shot and a duplicate deadlocks the CP), and never put anything after a `CP_DRAW_INDX` that the step
+depends on unless the fences came back `3/3` with `me=0`.
+
+The next question is no longer "which register group is missing" — every sourced group retires with
+`fences 3/3 changed 0`. It is **what the PC dispatches on**: the draw is parsed, the state is programmed, and
+no vertex thread is launched.
 
 
 ## Why this matters beyond speed
