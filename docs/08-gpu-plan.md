@@ -2132,6 +2132,37 @@ The vertex is not the problem on paper. `kVsConst` is `(-0.96875, -0.96875, 0.0,
 and culling disabled. `SP_FS_MRT_REG(0)` is `REGID(color_regid[0])` = 0, which is what we send; it is a
 register id, not a write mask, so that is not a silent discard either.
 
+#### b341: `PSIZEREGID` was 0, and it is not that either
+
+`SP_VS_PARAM_REG` (0x22c6) is the register that tells the SP where the vertex shader put its outputs, and it
+had the b333 mistake in it — a `regid` field left at `0` where the reference puts the invalid sentinel:
+
+| field | bits | fd3 | ours |
+|---|---|---|---|
+| `POSREGID` | 0:7 | `regid(0,0)` = 0 | 0 — correct, the shader writes r0 |
+| `PSIZEREGID` | 8:15 | `regid(63,0)` = **`0xFC`** | **0** |
+
+fd3 sets it to `ir3_find_output_regid(vp, VARYING_SLOT_PSIZ)` (`fd3_program.c:149`), which returns the
+sentinel when the vertex shader does not write `gl_PointSize`. Ours does not. So the hardware was being told
+the point size lives in `r0.x` — and `r0.x` is the clip position's x, `-0.96875`. A negative point size
+covers nothing, the draw retires, no fault is raised, and the target is untouched: every symptom, from 2c
+onward.
+
+It is a good hypothesis and it is **wrong**:
+
+```
+page draw into 0x91b24400 (status page): idle=1 at=98 rptr 98->175 fences 4/4 changed 0
+```
+
+`0xFC` stays in the driver because it is what fd3 does, not because it fixed anything. But the negative is
+worth having: the point size is not what is discarding the primitive, from either end of it
+(`GRAS_SU_POINT_SIZE` in b338, `PSIZEREGID` here).
+
+So the fault is upstream of the rasterizer's size rule. The next thing to establish is whether the **vertex
+shader executes at all** — not whether its output is right, but whether the SP dispatches a thread. Everything
+in the register file now matches fd3 in every field that has been compared, and the draw retires, so the
+remaining possibilities are the SP's dispatch itself and the VS→VPC routing of the position.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
