@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **the pipe retires and writes nothing (b319–b322)** — every register group tested; next is `ZPASS_DONE`, not another register |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed as a negative (b319–b324)**: the draw retires, no fragment reaches the RB; next is the SP program binding |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1361,11 +1361,58 @@ distinguishable only by a measurement that does not depend on the target address
   the write outside the 64 KiB window, where no scan of ours can see it; or
 - **no fragments reach the RB** — the vertex is discarded before rasterisation.
 
-The next experiment is therefore not another register. `CP_EVENT_WRITE(ZPASS_DONE)` writes the
-number of fragments that reached the RB to an address carried in the packet, i.e. through the *same*
-mechanism as a fence — which is the one GPU write path on this part that is proven to work. A
-non-zero count means the geometry is fine and the address encoding is the bug; a zero count means the
-geometry is the bug and the target was never going to be written. One boot, and it separates them.
+#### 2e result, part four (b323/b324): the point size, the page, and the answer
+
+Reading fd3's restore block for state this driver never re-checked turned up a real bug, and it is a
+constant:
+
+| register | fd3 (`fd3_emit.c:928`) | this driver (since 2d) |
+| --- | --- | --- |
+| `GRAS_SU_POINT_MINMAX` | `0xffc00010` | `0x00100010` |
+| `GRAS_SU_POINT_SIZE` | `0x00000008` | `0x00000010` |
+
+`MINMAX` carries the **minimum** point size in the low half and the **maximum** in the high half.
+fd3's maximum is `0xffc0` — enormous. Ours was `0x0010`, the same tiny number as the minimum, so
+every point was clamped to a sub-pixel size. A point clamped below one pixel covers nothing and that
+is **not an error condition**: no fault, no hang, the draw retires, the pipe goes idle, the target is
+untouched. The `0x10` in the low half reads as "16" and looks harmless; the number that mattered was
+the high half.
+
+It was fixed to fd3's values. **It did not produce a pixel on its own** — the ladder still came back
+`3/3 changed 0` — so it was a real bug that was not *the* bug, and it is fixed regardless.
+
+**The page draw.** The remaining question is "where does the RB write", and the status page answers
+it where a 64 KiB scan cannot: it is 4 KiB, pattern-filled, and the one region this driver has
+*proved* the GPU writes — every fence lands there, exactly where asked. With the vertex moved to NDC
+−31/32 the point lands on pixel (0,0), i.e. dword 0 of the target, so a base at `statusPhys + 1024`
+puts it at page dword 256.
+
+b323's first attempt reported `changed 768 first 256=0xdeadbeef`, which is **the probe lying**: 768 is
+the entire scanned window and `0xdeadbeef` is `A306_FILL`. The page is filled with `A306_FILL` and
+the render targets with `A306_TGT_PATTERN`, and the page was scanned with the target's sentinel — so
+every untouched dword counted as a change. A sentinel that does not match what the region was filled
+with turns "nothing happened" into "everything happened", and both read as a result in a log line.
+b324 adds `op2_c3_page_scan()`, which compares against `A306_FILL`.
+
+With the sentinel right, the answer is unambiguous:
+
+```
+C3Y: page draw into 0x91b25400 (status page): ... fences 3/3 changed 0 first ~0=0x00000000 red -1, predicted dw 0
+C3Y: the page draw changed nothing either. Four 64 KiB targets and now the status page are all
+     untouched, so the RB is not writing anywhere we can see: the fragment never reaches it.
+```
+
+**So the geometry, not the backend, is the problem.** The CP accepts every packet, the pipe retires
+every draw, no fault is raised anywhere, and neither five 64 KiB targets nor the one 4 KiB region the
+GPU is known to reach receives a single byte. A draw that retires without producing a fragment is a
+draw whose vertex never became one.
+
+The next hypothesis is therefore about the vertex path, and the most likely candidate is the one thing
+2b never proved: **the shader is uploaded but not bound to the SP as a program**. `fd3_program.c:232`
+writes `SP_VS_CTRL_REG0/1` (THREADMODE, INSTRBUFFERMODE, **LENGTH**, CONSTLEN) and the FS equivalent;
+this driver has never written either. With `LENGTH = 0` the VS executes a zero-instruction program,
+writes no position, produces no primitive, raises no fault — and the draw retires. That is the same
+signature as everything above, and it is the first candidate that is upstream of the fragment.
 
 
 ## Why this matters beyond speed

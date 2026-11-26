@@ -72,7 +72,7 @@ flash_boot() {
         # e000404f (write) and e00002ed (read) both clear with a bootloader
         # restart; a plain retry does not.
         fastboot reboot-bootloader >/dev/null 2>&1
-        sleep 6
+        sleep 14
         wait_fastboot 90 || return 1
         sleep 2
     done
