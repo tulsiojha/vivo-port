@@ -590,6 +590,14 @@ Worth recording because the source is no longer obvious:
   wrong; the file is incomplete, not the hardware.
 - **mesa 22.3.6 still has the full file.** `archive.mesa3d.org` only keeps 23.x, but
   Debian's pool has `mesa_22.3.6.orig.tar.gz`. That is where the map below came from.
+  Cheaper than a tarball, and reproducible: the GitLab API serves single files at a tag, so
+  the 2d work needed no download at all —
+  `https://gitlab.freedesktop.org/api/v4/projects/176/repository/files/<urlencoded path>/raw?ref=mesa-22.3.6`,
+  with `src/freedreno/registers/adreno/a3xx.xml` (note the `adreno/` component in 22.3.6) and
+  `src/gallium/drivers/freedreno/a3xx/fd3_*.c`. `gen_header.py` in the same directory is what
+  turns `shr=` into a shift, so a packing rule can be read off the generator instead of guessed.
+  The generator itself (`gen_header.py`) and the driver are the two halves: the XML says what a
+  field means, the driver says what value it is given.
 - **Offsets are in DWORDS, not bytes.** Byte address = offset × 4. Three independent
   cross-checks: `CP_ME_CNTL` 0x1f6 → 0x7d8 matches `a3xx_hw_init()`'s protect window
   `0x610007d8 >> 2`; `RBBM_INT_0_STATUS` 0x64 → 0x190; `VBIF_CLKON` 0x3001 → 0xc004.
@@ -746,8 +754,8 @@ fence that lands names the step that failed:
 | 2a | block reachability sweep (CPU side, no fence) | — ten of ten control-window blocks answer | **closed, b296/b297** |
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
-| 2d | `CP_DRAW_INDX` | the pipe consumed a draw | |
-| 2e | read the render target back | the triangle is actually there, pixel-exact | |
+| 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **prepared, awaiting b315** |
+| 2e | read the render target back | the triangle is actually there, pixel-exact | folded into 2d |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -957,7 +965,7 @@ window** (dw ≥ 0x2000), so each is a CP type-0 write, never a CPU access:
 | `RB_MSAA_CONTROL` | 0x20c2 | 0 — one sample |
 | `RB_MRT[0].CONTROL` | 0x20c4 | `COMPONENT_ENABLE=0xf`, `ROP_CODE=0` (copy) |
 | `RB_MRT[0].BUF_INFO` | 0x20c5 | `COLOR_FORMAT`, `COLOR_TILE_MODE=LINEAR`, pitch |
-| `RB_MRT[0].BUF_BASE` | 0x20c6 | target address — **encoding still to check** |
+| `RB_MRT[0].BUF_BASE` | 0x20c6 | target address — settled in 2d below |
 | `RB_MRT[0].BLEND_CONTROL` | 0x20c7 | 0 |
 | `RB_BLEND_RED` | 0x20e4 | 4 dwords, 0 |
 | `RB_DEPTH_CONTROL` / `RB_STENCIL_CONTROL` | 0x2100 / 0x2104 | 0 — both tests off |
@@ -977,6 +985,9 @@ through `A3XX_RB_MRT_BUF_BASE_COLOR_BUF_BASE(base)`, so the shift must be taken 
 generated header rather than guessed. A wrong shift here writes a plausible address and renders
 into nothing, which is exactly the failure mode the pattern-filled target exists to catch — the
 target page is pre-filled with a pattern, so "wrote 0" and "wrote nothing" stay distinguishable.
+**2d answers this by measurement rather than by reading**: the generator's rule and freedreno's
+two write paths disagree (see "2d, prepared offline"), so the target is allocated four times
+larger than it needs to be and the pixel is searched for.
 
 Then `CP_DRAW_INDX` (op `0x22`, 3 payload dwords): `VGT_DRAW_INITIATOR` with
 `DI_PT_POINTLIST`(9) and `DI_SRC_SEL_AUTO_INDEX`(2), the vertex count, and 0. One point, no
@@ -1001,6 +1012,79 @@ than the 4/4 itself:
   sample, no fetches), because 2c asks whether the register file accepts a configuration, not
   whether the configuration is right. The encodings a pixel actually cares about — `BUF_INFO`'s
   format, `BUF_BASE`'s shift, `PRIMTYPE` — are settled in 2d/2e where they are observable.
+
+#### 2d, prepared offline: one point, into system memory
+
+A fence reports the CP, not the pipe: `CP_MEM_WRITE` landing says the packet was executed, and
+nothing about whether the 3D pipe did anything with it. So 2d stops asking the CP and looks in
+memory instead. Four decisions carry the whole step:
+
+**Bypass.** `RB_MODE_CONTROL` (0x20c0) has a field the 2c table never wrote — `GMEM_BYPASS` at
+bit 7 — and with it set, `BUF_BASE` is a system address, so binning, bin data, VSC and the whole
+resolve pass drop out of the first draw. `RB_RENDER_CONTROL.ENABLE_GMEM` stays clear. What the
+pipe writes is then the buffer we read: no resolve to get wrong.
+
+**A target bigger than the target.** `BUF_BASE` is the one encoding still unsettled, and it is
+unsettled *in the sources*, not just in our reading. The XML bitfield is `low=4 high=31 shr=5`,
+and `gen_header.py:230` turns `shr` into `assert(!(val & 0x1f)); return ((val >> 5) << 4)` — i.e.
+the register holds **addr/2**. But the same register is written by freedreno's linear path with a
+plain relocation, `OUT_RELOC(ring, rsc->bo, offset, 0, -1)` (fd3_gmem.c:131), which is the raw
+address; only the binning branch uses the packing helper, on a GMEM offset. Both write a plausible
+address, and the failure mode of the wrong one is silence.
+
+So: allocate 64 KiB, pre-fill all of it with `0xa5a5a5a5`, and scan all of it afterwards. Wherever
+the pixel lands *is* the answer — at offset 0 the address was raw, at offset N the register was
+halved — and the pattern keeps "wrote 0" and "wrote nothing" distinguishable, which is the same
+rule the DMA probes follow.
+
+**A colour that cannot be a coincidence.** The fragment shader writes `(1,0,0,1)`; with
+`R8G8B8A8_UNORM` and `COLOR_SWAP = WZYX` (what `fd3_pipe2swap` returns for that format) the dword
+is `0xff0000ff`. Against `0xa5a5a5a5` that is unmistakable.
+
+**Two fences around the draw.** The one before it proves the state writes retired; the one after
+separates "the draw wedged the pipe" from "the draw ran and produced nothing" — different bugs,
+different fixes.
+
+The registers, resolved by name from `a3xx.xml` (offsets are dwords, all in the pipe window, so
+all CP type-0):
+
+| register | dw | value | why |
+| --- | --- | --- | --- |
+| `RB_MODE_CONTROL` | 0x20c0 | `GMEM_BYPASS`(7) \| `RENDERING_PASS`(8..10)=0 \| `MRT`(12..13)=0 \| `MARB_CACHE_SPLIT_MODE`(15) | bypass, one target |
+| `RB_RENDER_CONTROL` | 0x20c1 | 0 | `ENABLE_GMEM` clear, alpha test `NEVER` |
+| `RB_MSAA_CONTROL` | 0x20c2 | 0 | one sample |
+| `RB_ALPHA_REF` | 0x20c3 | 0 | unused with the test off |
+| `RB_MRT[0].CONTROL` | 0x20c4 | `ROP_CODE`=0, `COMPONENT_ENABLE`=0xf | copy, write RGBA |
+| `RB_MRT[0].BUF_INFO` | 0x20c5 | `COLOR_FORMAT`=8, `TILE_MODE`=LINEAR, `SWAP`=WZYX, `PITCH`=256>>5 at bit 17 | RGBA8 linear |
+| `RB_MRT[0].BUF_BASE` | 0x20c6 | the target's physical address | see above |
+| `RB_MRT[0].BLEND_CONTROL` | 0x20c7 | 0 | no blend |
+| `SP_FS_OUTPUT_REG` | 0x22ec | `DEPTH_REGID`=63, `MRT`=0 | one target, no depth |
+| `SP_FS_MRT[0..3]` | 0x22f0 | 0,0,0,0 | **COLOR0 is r0** — 2b never set this |
+| `GRAS_SU_POINT_MINMAX` | 0x2068 | 1.0..1.0 (0x00100010) | a point of zero size is no pixels |
+| `GRAS_SU_POINT_SIZE` | 0x2069 | 1.0 (0x10, fixed 4) | ditto |
+
+`0x20c0..0x20c7` are eight consecutive registers, so the whole target is one type-0 packet.
+
+The draw is the packet freedreno emits for a3xx: `CP_DRAW_INDX` (op `0x22`) with **three** payload
+dwords — viz-query info, `VGT_DRAW_INITIATOR`, vertex count (`freedreno_draw.h:92`; the 5-dword
+form in `adreno_pm4.xml` is the longer variant a3xx does not use). The initiator word comes from
+`DRAW()` in `freedreno_util.h:239`, and that function is worth reading rather than deriving from
+the bitset, because it sets **bit 14 (`PRE_DRAW_INITIATOR_ENABLE`) unconditionally** — a bit the
+XML bitset does not mention. One point is therefore `9 | 2<<6 | 1<<14` = **0x4089**, not the
+0x0089 the register description implies. Instances are 0, index size is none, visibility is
+ignored.
+
+Predicted outcomes, in the order they would be read:
+
+- **4/4 fences and red at dw 2080** (row 32, col 32) — the pipe rendered, the address was raw.
+  2d closes, and 2e's "pixel-exact readback" is already done.
+- **4/4 and red at some other dw** — the pipe rendered and `BUF_BASE` is not a raw address; the
+  offset names the encoding and the fix is one shift.
+- **4/4 and nothing changed** — the draw retired and produced nothing. The CP is exonerated; the
+  suspects in order are the target (`BUF_INFO`/`ENABLE_GMEM`), the fragment stage (which had no
+  `SP_FS_MRT[0]` until this boot) and the shader upload.
+- **pre-draw fence landed, post-draw fence not** — `CP_DRAW_INDX` itself stopped the pipe, and the
+  state groups are proven innocent by the fence before it.
 
 ## Why this matters beyond speed
 Our own driver says it:
