@@ -745,7 +745,7 @@ fence that lands names the step that failed:
 | --- | --- | --- | --- |
 | 2a | block reachability sweep (CPU side, no fence) | — ten of ten control-window blocks answer | **closed, b296/b297** |
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
-| 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | next |
+| 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` | the pipe consumed a draw | |
 | 2e | read the render target back | the triangle is actually there, pixel-exact | |
 
@@ -981,6 +981,26 @@ target page is pre-filled with a pattern, so "wrote 0" and "wrote nothing" stay 
 Then `CP_DRAW_INDX` (op `0x22`, 3 payload dwords): `VGT_DRAW_INITIATOR` with
 `DI_PT_POINTLIST`(9) and `DI_SRC_SEL_AUTO_INDEX`(2), the vertex count, and 0. One point, no
 buffers, colour from the constant block already uploaded in 2b.
+
+#### 2c result — closed on silicon (b314)
+
+```
+C3D: submitting 93 dwords (2c state, 4 groups)
+C3D: groups 4/4 gras=0xc3d20001 rb=0xc3d20002 pc=0xc3d20003 vpc=0xc3d20004
+C3D: RPTR=93 WPTR=93 ME_CNTL=0x00000000 HW_FAULT=0 AHB_ERR=0x9c
+C3D: the 3D register file accepts a draw configuration
+```
+
+Every group's fence landed and the CP went idle, with `HW_FAULT` clear. Two things are worth more
+than the 4/4 itself:
+
+- **This is the second submission of the boot** — 2b's chain ran first, then 2c rewound the ring and
+  ran 93 dwords. Multi-submit works now, and it never needed `CP_ME_INIT`; it needed the writable
+  read pointer and the type-0 primer.
+- **The values are deliberately conservative** (`ENABLE_GMEM` clear, tests off, blend off, one
+  sample, no fetches), because 2c asks whether the register file accepts a configuration, not
+  whether the configuration is right. The encodings a pixel actually cares about — `BUF_INFO`'s
+  format, `BUF_BASE`'s shift, `PRIMTYPE` — are settled in 2d/2e where they are observable.
 
 ## Why this matters beyond speed
 Our own driver says it:
