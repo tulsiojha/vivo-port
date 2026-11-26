@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed (b319–b330) — the answer is not a register**: every sourced state group and packet variant retires with `fences 3/3 changed 0`. b329 finally made the pipe testify (4-dword `CP_EVENT_WRITE` + `TIMESTAMP`): the control writes, `PS_DONE_TS` writes, `VS_DONE_TS` never does ⇒ **the draw is accepted by the CP and never reaches the SP**. The open question is what the PC dispatches on |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **closed (b319–b337) — the answer is not a register, and the hang was never the pipe.** Every sourced state group retires with `changed 0`, and from b329 to b336 the draw appeared to wedge the CP. b337 showed why: the wedge was a `CP_EVENT_WRITE` timestamp in the same submission as a real draw. Remove it and a one-vertex draw **retires, `fences 4/4`, `me=0`**, on the identical state — the state has been right since b333. What is left is the original 2c question, now measurable: **the draw retires and no fragment reaches the RB** |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1953,6 +1953,184 @@ b334 is a reading of that rather than of the pipe.
 | 2 | `NumIndices = 0` — b335's repeat |
 
 Fence dwords: steps 48–59 (four each), confirmation 60–63, canary 72, page draw 73–76, timestamps 80/82/84.
+
+#### b336 result: the probe measured its own packet order
+
+Step 0 emits **no `CP_DRAW_INDX` at all**. It still failed, and it failed at the one fence that had just
+been moved:
+
+```
+step 0/3 b336: NO DRAW, structural control: idle=1 at=98 rptr 98->186 wptr=186 w=88 fences 2/4 changed 0
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0xdeadbeef (fences 2/4)
+step 0: F2 did not land
+```
+
+Both boots, byte-identical. Read it carefully, because the stream is the argument: F0 and F1 landed, the
+control fired, **F2 did not**, and there was no draw between the control and F2 to blame.
+
+So the CP stopped between the `CACHE_FLUSH_TS` control and a `CP_MEM_WRITE` placed directly behind it. That
+is b330's hazard in a new dress — b330 found that two *adjacent* event packets deadlock the CP; this says a
+fence placed immediately behind an event packet does the same. Either way the conclusion is the same and it
+is about the probe:
+
+> **b336 measured its own packet order.** It says nothing about the pipe, and the step-0 verdict line
+> ("the CP is stuck *at* the draw") is simply false — there was no draw.
+
+Note also `rbbm=0x80004001` on the no-draw step against `0xc0084001` with the draw. Bit 30 tracks whether a
+draw was ever issued, which is a useful free signal: it confirms the no-draw step really emitted no draw
+rather than failing to reach one.
+
+#### b337: fences only, one event packet per submission
+
+The fix is to stop mixing the two mechanisms. Every timestamp goes — the stage-done events were never
+authoritative, and the control's only job was to prove the event mechanism works, which F0/F1 already prove
+for what remains:
+
+```
+primer, F0, state, F1, [CP_DRAW_INDX], F2, CACHE_FLUSH, F3
+```
+
+One event packet per submission, four `CP_MEM_WRITE` fences, and the fences are the entire argument:
+
+| landed | meaning |
+|---|---|
+| 4/4 | the draw retired |
+| 3/4 | F2 landed, F3 did not — the CP walked past the draw and died at the barrier |
+| 2/4 | F2 did not land — the CP never got past `CP_DRAW_INDX` |
+
+Step 0 stays, because it is now the cheapest possible structural control: the same stream with the draw
+removed, differing from step 1 by exactly one packet. If step 0 does not reach 4/4, the structure is still
+wrong and step 1 measures nothing.
+
+#### b337 result: the draw retires. The timestamps were the hang.
+
+```
+step 0/3 b337: NO DRAW, structural control: idle=1 at=98 rptr 98->171 fences 4/4
+step 0: 4/4 -- the submission structure is sound with no draw in it
+step 1/3 b337: NumIndices 1, the real draw: idle=1 at=171 rptr 171->248 w=77 fences 4/4 changed 0 red -1
+step 1: fault=0x00000000 int0=0x00000000 ahb=0x0000009c rbbm=0xc0084001 me=0x00000000
+step 1: 4/4 -- the draw retired
+```
+
+**Both boots.** `me=0x00000000`. Four fences, the whole stream consumed, and the barrier behind the draw
+completed.
+
+This is the first time a real one-vertex draw has retired since b330, and it did it with the *identical
+state* that had been wedging the CP since b331 — `VFD_INDEX_MAX = 0`, `PC_PRIM_VTX_CNTL = 0x240`, the
+corrected `regid`s. The only change was removing the `CP_EVENT_WRITE` timestamp packets.
+
+> **The hang was never the draw and never the pipe.** It was a timestamp event in the same submission as a
+> real draw. `CACHE_FLUSH_TS` waits for the pipe to drain; with `VFD_INDEX_MAX = ~0` there was nothing to
+> drain and it completed (b329, 3/3); with a real draw in flight it never did.
+
+Which means the entire search since b329 was reading a wedge produced by the instrument:
+
+| boot | what it concluded | what it actually measured |
+|---|---|---|
+| b329 | "the draw is accepted and never reaches the SP" | a `CACHE_FLUSH_TS` behind a real draw |
+| b334 | "the CP walks past the draw and dies at the barrier" | the same, with `PS_DONE_TS` as corroboration |
+| b335 | "vertex production is not the owner" | a desynchronised stream (below) |
+| b336 | "the CP is stuck at the draw" | its own fence placement |
+
+The state itself was never the problem, and the twelve boots of register work from b319 to b333 were spent
+on a pipe that was never stuck.
+
+b335 needs a separate retraction. Its zero-vertex draw gives `2/4` with **`me=0` and `rptr == wptr`** — the
+CP consumed all 77 dwords and skipped two fences. A `CP_DRAW_INDX` with `NumIndices = 0` desynchronises the
+stream. So "vertex production is not the owner" was read off a desynchronised stream and is not established
+either way; it is simply not measurable this way.
+
+#### What is left: the draw retires and writes nothing
+
+`changed 0` in a 64 KiB pattern-filled window. That is the original 2c signature, and it is now a clean
+question instead of a symptom of a hang.
+
+The first concrete difference found, by reading the *per-draw* rasterizer state rather than the restore
+block:
+
+```
+GRAS_SU_POINT_SIZE is `fixed radix=4` (a3xx.xml:2069)
+  fd3 per-draw:  A3XX_GRAS_SU_POINT_SIZE(cso->point_size)   -> 1.0 px = 0x10   (fd3_rasterizer.c:51)
+  fd3 restore:   0x00000008                                                  (fd3_emit.c:928)
+  ours:          0x00000008  -- the restore value, i.e. 0.5 px
+```
+
+The 0.5 px came from fd3's *init* sequence, which runs before any rasterizer state exists. It is not the
+value fd3 draws with. b338 makes it a rung: step 1 gets `0x10`, step 2 keeps `0x08`, and both draws retire
+now, so one boot separates "the point was too small to cover a pixel" from everything else.
+
+#### b338 result: the point size is dead, and the ladder has a third-submission wall
+
+```
+step 0/3 b338: NO DRAW, structural control:        fences 4/4 changed 0
+step 1/3 b338: 1 vertex, POINT_SIZE 0x10 (1.0 px): fences 4/4 changed 0
+step 2/3 b338: 1 vertex, POINT_SIZE 0x08 (0.5 px): fences 2/4 changed 0
+```
+
+Both boots, identical. So **the point size is not the answer**: 1.0 px retires 4/4 and still writes nothing.
+`0x10` stays in the driver because it is the correct per-draw value, not because it fixed anything.
+
+The useful part is step 2, and it is not about the point size at all. Compare it with b337's step 2:
+
+| boot | step 2 was | result |
+|---|---|---|
+| b337 | `NumIndices 0` | `2/4`, `me=0`, `rptr == wptr` |
+| b338 | `NumIndices 1`, point size `0x08` | `2/4`, `me=0`, `rptr == wptr` |
+
+Two different packets, the same failure, and the only thing they share is being the **third submission in
+the boot**. So the rule is not "`NumIndices 0` desynchronises the stream" — that was b337's reading and it is
+withdrawn — the rule is a count, and it is the constraint b328 recorded ("one trustworthy rung per boot")
+pinned to a number:
+
+> **The third submission in a boot never completes**, whatever it contains. The CP consumes the whole
+> stream (`rptr == wptr`) and the fences behind the draw never land.
+
+That has a consequence far beyond the ladder. **The page draw has never been a real measurement.** It is
+always the fourth submission, and by then the CP takes nothing — `fences 0/4` with `rptr` unchanged, which
+the log has been reporting since b323. Every "the page draw changed nothing either" was reading a submission
+the CP never fetched. The one experiment designed to answer *where does the RB write* has been silently
+measuring nothing for sixteen boots.
+
+b339 therefore drops the ladder to a single rung and lets the page draw be submission two.
+
+#### b339/b340: the page draw was never running, and now it has
+
+b339 made the page draw submission two. It came back `2/4` with `rptr 175->252` — the CP consumed the whole
+stream and the fences behind the draw never landed. That is the same shape as the third-submission failures,
+so the "third submission" rule was wrong too; the failures do not line up by position at all:
+
+| boot | sub 1 | sub 2 | sub 3 |
+|---|---|---|---|
+| b337 | no draw `4/4` | draw `4/4` | `NumIndices 0` → `2/4` |
+| b338 | no draw `4/4` | draw `4/4` | `NumIndices 1` → `2/4` |
+| b339 | draw `4/4` | page draw → `2/4` | — |
+
+Rather than model that, b340 removes the ordering question: `A306_D4_RUN_LADDER 0` compiles the ladder out
+entirely (`kOP2D4What` does not even survive into the image, which is a convenient way to confirm the gate
+works) and the page draw becomes the first and only submission.
+
+```
+page draw into 0x91b25400 (status page): idle=1 at=98 rptr 98->175 fences 4/4 changed 0 red -1
+```
+
+**`fences 4/4` and `changed 0`.** The draw retires and writes nothing — into the status page, the one region
+this driver has proved the GPU writes, because every fence is a write there and lands exactly where asked.
+
+So the earlier conclusion needs one more correction. "The page draw changed nothing either" has been in the
+log since b323 and was read as evidence about the RB. Every one of those was a submission the CP never
+fetched (`fences 0/4`, `rptr` unchanged). **The one experiment designed to answer "where does the RB write"
+had never actually run.**
+
+Now it has, and the answer is unambiguous: the RB does not write, not even in memory it demonstrably can
+reach. Combined with b337 — the draw retires, `me=0`, state field-for-field identical to fd3 — the
+conclusion is that **no fragment reaches the RB**, and the gap is upstream: the vertex shader, the fragment
+shader, or the PC's dispatch of them.
+
+The vertex is not the problem on paper. `kVsConst` is `(-0.96875, -0.96875, 0.0, 1.0)`, the shader is four
+`mov.f32f32 r0.<c>, c0.<c>` plus `end`, and with the viewport at XOFFSET 31.5 / XSCALE 32 that is NDC
+`(-0.969, -0.969, 0)`, i.e. pixel `(0, 62)` — inside a 64×64 target with the screen scissor at `0,0..63,63`
+and culling disabled. `SP_FS_MRT_REG(0)` is `REGID(color_regid[0])` = 0, which is what we send; it is a
+register id, not a write mask, so that is not a silent discard either.
 
 
 ## Why this matters beyond speed
