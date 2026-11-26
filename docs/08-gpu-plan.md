@@ -1694,6 +1694,83 @@ The next question is no longer "which register group is missing" — every sourc
 `fences 3/3 changed 0`. It is **what the PC dispatches on**: the draw is parsed, the state is programmed, and
 no vertex thread is launched.
 
+#### b331: `VFD_INDEX_MAX` is the first register that changes the pipe's behaviour
+
+fd3 sets `VFD_INDEX_MAX` from `info->max_index` when the bounds are valid and only falls back to `~0` when
+they are unknown (`fd3_draw.c:88`). Our draw is one auto-indexed vertex, so its true bounds are `(0, 0)`.
+b331 changed that one value:
+
+| `VFD_INDEX_MAX` | pipe's terminal state |
+|---|---|
+| `~0` (fd3's unknown-bounds fallback) | draw retires, nothing drawn — b329, `fences 3/3`, `me=0` |
+| `0` (true bounds) | pipe takes the work and **never finishes** — b331, `fences 2/3`, `me=0x20000000` BUSY |
+
+In b331 the hang is total: the page draw that follows could not even be submitted (`idle=0`, `fences 0/3`).
+Both boots identical.
+
+**This is the first causal link in this whole line of work.** Ten boots of changing registers produced
+"retires, nothing drawn" every time; this one produces a different terminal state. The PC does consume
+`VFD_INDEX_MAX` and does act on the draw — **the draw is not being ignored, it is getting stuck.** That
+relocates the question from the draw packet to the vertex path.
+
+One correction to the record while it is in front of us: 2c's G3 group already wrote `VFD_INDEX_MAX = 0`
+(`VFD_INDEX_MIN` block, `bounds[4] = {0,0,0,0}`), and **b325's VFD group overwrote it with `~0`**. So `~0` is
+a b325-onward property, not a 2d one, and b316–b324 effectively ran with the true bounds.
+
+#### b332: the other half of what we tell the VPC about this shader
+
+If the vertex path is where it sticks, the most specific lie we tell it is
+`PC_PRIM_VTX_CNTL.STRIDE_IN_VPC` (0x21ec bits 0:4). 2c sends **9**, with a comment claiming that field is
+`PRIMTYPE`. There is no `PRIMTYPE` field in that register — so 9 means *"this vertex shader hands the VPC nine
+vec4s of varyings"* for a shader whose only output is `r0`.
+
+`fd3_emit.c:653` derives the field from the **fragment** shader's inputs — `align(fp->total_in, 4) / 4`,
+which is 0 for a shader pair with no varyings — and `fd3_rasterizer.c:78` adds
+`POLYMODE_FRONT_PTYPE`/`POLYMODE_BACK_PTYPE(PC_DRAW_TRIANGLES)`. `PC_DRAW_TRIANGLES` is **2** in
+`adreno_common.xml`, at bits 5:7 and 8:10. So the reference value is
+
+```
+(2 << 5) | (2 << 8)  =  0x240
+```
+
+b332 sends `0x21ec = 0x240`, keeps `VFD_INDEX_MAX = 0` so the pipe stays engaged, and keeps one flush event.
+The three outcomes it separates: the VPC was waiting for nine varyings that never arrive (state bug, 2e
+closes); the pipe finishes but the VS is still silent (stride was not the hang, next suspect the VFD
+fetch/decode pair); or the pipe is still wedged (the hang is upstream of the VPC).
+
+#### b332 result: negative, and that is informative
+
+```
+step 0 VFD_INDEX_MAX=0x00000000 PC_PRIM_VTX_CNTL=0x00000240
+step 0 ts ctrl=0x00000000 vs=0xdeadbeef ps=0xdeadbeef   fences 2/3  me=0x20000000
+page draw: idle=0, fences 0/3
+```
+
+Both boots identical. The pipe is still wedged, so the `STRIDE_IN_VPC` lie — nine vec4s of varyings from a
+shader that writes none — is **not** what the vertex stage is waiting for. The hang is upstream of the VPC,
+in the vertex fetch or in the SP's own dispatch.
+
+The register is still wrong and still worth correcting (2c's comment describes a field that does not exist),
+but it is not the blocker, and that is the useful part: it removes the whole VPC/varyings direction from the
+search and narrows what is left to three things, in the order they now deserve attention:
+
+1. **The SP never reaches `end`.** A vertex shader that loops forever produces exactly this signature: the
+   pipe takes the draw, never retires, and the CP blocks behind the barrier. The encoding matches the
+   documented IR3 values (`end` = `0x00000000_03000000`, `mov.f32f32 r0.x,c0.x` = `0x20244000_00000000`),
+   but the *length* the SP is told (`SP_VS_LENGTH.SHADERLENGTH = 5`) and where the upload actually landed
+   have never been verified against a disassembly — only against fences, which prove delivery and not
+   consumption.
+2. **The VFD fetch/decode pair.** We send fd3's const-fill descriptor (`fetch 0x01000000`, `decode
+   0x21000b11`) pointed at the status page. If the fetch is engaged for a real vertex and the descriptor
+   disagrees with the decode, the fetch can wait forever.
+3. **The draw's vertex count reaching the PC.** `NumIndices = 1` with auto-index and bounds `(0,0)` is
+   consistent, but the `VFD_VS_THREADING_THRESHOLD` (`0xf`) and `VFD_CONTROL_0`'s instruction counts are the
+   only other places the vertex count is expressed.
+
+The cheapest next measurement is (1), and it does not need a boot: disassemble the uploaded IR3 with the
+reference disassembler and check that the five instructions decode as five, that the fifth is `end`, and that
+nothing in the stream can be read as a jump.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
