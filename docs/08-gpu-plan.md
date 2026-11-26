@@ -2163,6 +2163,132 @@ shader executes at all** — not whether its output is right, but whether the SP
 in the register file now matches fd3 in every field that has been compared, and the draw retires, so the
 remaining possibilities are the SP's dispatch itself and the VS→VPC routing of the position.
 
+#### b342: `SAMPLE_MASK` — the field that was never written, and is not it either
+
+Dumping every register in the RB group that no state group had ever touched found one real omission:
+
+| field | bits | fd3 | ours (since 2c) |
+|---|---|---|---|
+| `RB_MSAA_CONTROL.DISABLE` | 10 | 1 | **0** |
+| `.SAMPLES` | 12:15 | 0 (one) | 0 |
+| `.SAMPLE_MASK` | **16:31** | `0xffff` | **0** |
+
+A zero sample mask covers no sample, so the RB discards every fragment with no fault: the draw retires, the
+pipe is idle, and the target is untouched. fd3 never writes 0 — `fd3_emit.c:871` (restore, once per batch) and
+`fd3_gmem.c:220` both send `DISABLE | SAMPLES(MSAA_ONE) | SAMPLE_MASK(0xffff)` = `0xffff0400`.
+
+Sent `0xffff0400`, with the ladder back on so the measurement is the 64 KiB window rather than the page:
+
+```
+step 0/1 b342: 1 vertex, SAMPLE_MASK 0xffff, YSCALE +32 -> pixel (0,0):
+  idle=1 at=98 rptr 98->175 fences 4/4 changed 0 red -1
+```
+
+**4/4 and changed 0.** The mask is correct to have fixed and is not the fault. It stays.
+
+b342 also fixed a measurement error worth recording, because it invalidated a verdict rather than a
+hypothesis. The point sits at NDC `(-31/32, -31/32)` and the viewport is translate 31.5, scale ±32:
+
+```
+YSCALE -32   y_win = 62.5  -> row 62 -> byte 15872
+YSCALE +32   y_win =  0.5  -> row  0 -> byte 0
+```
+
+The page draw's window is **1024 bytes** — four rows at a 256-byte pitch — so its predicted pixel was 15 KiB
+outside anything it scans. "`changed 0`" there was arithmetically guaranteed, and b340/b341's reading of it
+as "no fragment reaches the RB" rests only on the ladder's 64 KiB windows (which do cover row 62 and also
+said 0). With `YSCALE +32` both land on dword 0 and the prediction is finally true.
+
+#### b343: the SP was told to execute a program at physical address 0
+
+The comment on `SP_VS_CTRL_REG0` said `INSTRBUFFERMODE = BUFFER`; the code wrote `(0U << 1)`, which is
+**CACHE**. `adreno_common.xml:345` is explicit:
+
+| mode | value | meaning |
+|---|---|---|
+| `BUFFER` | 1 | execute out of state memory |
+| `CACHE` | 0 | use available state memory as local cache (**and set `CACHEINVALID`**) |
+
+fd3 executes out of state memory: `vpbuffer = BUFFER` (`fd3_program.c:98`) and
+`OUT_RELOC(ring, vp->bo, 0, 0, 0)` into `SP_VS_OBJ_START_REG` (`fd3_program.c:274`), likewise the FS at
+`:313`. This file had fd3's BUFFER-mode *offsets* — `SHADEROBJOFFSET` 0 for the VS and `128 - 5` for the FS,
+which is exactly fd3's `fsoff` — but the CACHE mode bit, and **both `OBJ_START` registers were left at 0**.
+
+So the SP was pointed at physical address 0 for a 40-byte program. Nothing faults, the draw retires, no
+vertex is produced, no fragment reaches the RB. b343 copies the five instructions into a page the GPU can
+reach (at both offsets the SP can be told to use, 0 and 984 — free, because both stages run the same
+program), sets `BUFFER` in both ctrl registers, and writes both `OBJ_START` registers.
+
+Result, both boots: `fences 4/4`, `me=0x00000000`, `changed 0`, `red -1`. The SP now has a program, an
+object address and the right buffer mode, and still produces nothing.
+
+#### b344: the program, in the same submission as the draw
+
+Every draw this project has issued ran in a submission that did **not** contain the shader: 2b uploads the
+program and constants in one submission, 2c and 2e/D4 draw in others. That was never a decision — 2b exists
+to answer "does HLSQ accept `CP_LOAD_STATE`", and the draw path inherited its leftovers. fd3 never works
+that way: `fd3_program_emit(ring, …)` and the draw go into one ring, one batch. So every draw so far has
+relied on HLSQ and SP state *persisting* across a submission boundary, which is an assumption this project
+has never measured.
+
+b344 removes the assumption: `op2_c3_shader_bind()` emits, inside the drawing submission and immediately
+before the HLSQ flush, the VS ctrl/param/length registers, the FS ctrl/obj-offset/length registers,
+`HLSQ_VS_CONTROL`/`HLSQ_FS_CONTROL`, four `CP_LOAD_STATE` uploads (VS and FS shader + constants) and both
+`OBJ_START` registers.
+
+The bind is now known to be **the same shape fd3 emits**, which was worth confirming rather than assuming:
+
+| packet | fd3 | ours |
+|---|---|---|
+| shader upload | `CP_LOAD_STATE`, `ST_SHADER`, `DST_OFF(0)`, `NUM_UNIT(instrlen)`, DIRECT dwords (`fd3_program.c:59-70`) | identical |
+| constants | `CP_LOAD_STATE`, `ST_CONSTANTS`, `DST_OFF(regid/2)`, `NUM_UNIT(dwords/2)` (`fd3_emit.c:48-58`) | identical (regid 0 → `DST_OFF` 0) |
+| `SP_*_CTRL_REG0` | `THREADMODE(MULTI)`\|`BUFFER`\|footprints\|`THREADSIZE`\|`SUPERTHREADMODE`\|`LENGTH` | identical, and `THREADSIZE` is `TWO_QUADS`=0 for the VS and `FOUR_QUADS`=1 for the FS, as fd3 |
+| `SP_FS_CTRL_REG1` | `CONSTLENGTH`\|`CONSTFOOTPRINT`\|`INITIALOUTSTANDING`\|`HALFPRECVAROFFSET(63)` | identical |
+| `SP_VS_PARAM_REG` | `POSREGID`\|`PSIZEREGID`\|`TOTALVSOUTVAR` | identical |
+
+Result, boot 1: **`fences 2/4`** — F0 and F1 landed, F2 (the fence immediately behind `CP_DRAW_INDX`) did
+not, with `rptr 98 → 259 == wptr`, `me=0x00000000`, `rbbm=0xe0004003`, `changed 0`.
+
+That is a *change* from b343 with one variable moved, but the reading is ambiguous and the log line that
+called it "the CP is stuck at the draw" overstates it: between F1 and F2 there are four things — the bind,
+`CP_EVENT_WRITE(HLSQ_FLUSH)`, `CP_WAIT_FOR_IDLE`, and `CP_DRAW_INDX` — and a stall at any of them loses F2
+identically. b345 moves the bind to *before* F1, the one fence that has landed on every boot since b337, so
+one boot separates "the bind blocks the CP" from "the bind is harmless and the draw stalls with a program
+that is genuinely in place".
+
+#### The registers fd3 writes that this driver has never written
+
+Chasing the above meant reading `fd3_emit_restore()` end to end for the first time, and the conclusion this
+project has been repeating — *state is field-for-field identical to fd3* — turns out to be true only of the
+register groups it had thought to compare. `fd3_emit_restore()` (`fd3_emit.c:900-1010`) writes nine things
+that appear nowhere in `OP2GPU8916.cpp`. Four of them are zero or equivalent to the reset value and are
+excluded immediately; **five carry non-zero values this driver has never written**:
+
+| register | offset | fd3 value | ours |
+|---|---|---|---|
+| `GRAS_TSE_DEBUG_ECO` | 0x0c81 | **1** | never written |
+| `UNKNOWN_0EE0` | 0x0ee0 | **3** | never written |
+| `UNKNOWN_0E43` | 0x0e43 | **1** | never written |
+| `UNKNOWN_0F03` | 0x0f03 | **1** | never written |
+| `UNKNOWN_0C3D` | 0x0c3d | **1** | never written |
+| `SP_VS_PVT_MEM` dword 0 | 0x22d6 | **0x08000001** | 0 |
+| `SP_FS_PVT_MEM` dword 0 | 0x22e4 | **0x08000001** | 0 |
+| `CP_INVALIDATE_STATE` | pkt 0x33 | **0x7fff**, after a WFI | never emitted |
+
+Excluded because fd3's value *is* the reset value: `GRAS_SC_CONTROL` (0x2072) = `RENDER_MODE(RB_RENDERING_PASS=0)`
+| `MSAA_SAMPLES(MSAA_ONE=0)` | `RASTER_MODE(0)` = **0**; `GRAS_CL_GB_CLIP_ADJ` (0x2044) = `HORZ(0)`|`VERT(0)` = **0**;
+`HLSQ_CONST_VS/FS PRESV_RANGE` (0x2206/0x2207) = `STARTENTRY(0)`|`ENDENTRY(0)` = **0**.
+
+`GRAS_TSE_DEBUG_ECO` is the interesting one by name: TSE is the triangle setup engine, the value is a
+workaround (`0x00000001`), and nothing in the a3xx XML documents it. `UNKNOWN_0EE0 = 3` sits in the same
+0x0c00–0x0f00 block as the RB/GRAS/PC registers and is the kind of undocumented enable that decides whether
+a pipe does anything at all. None of these have ever been written on this board, and every "the draw retires
+and nothing happens" result since 2c was taken without them.
+
+That is a cleaner next experiment than any further field-hunting inside the groups already compared: it is
+one packet group, sourced line by line from the reference, and it tests a class of fault this project has
+not yet touched.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
