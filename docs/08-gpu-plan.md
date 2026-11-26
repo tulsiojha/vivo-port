@@ -755,7 +755,7 @@ fence that lands names the step that failed:
 | 2b | VS+FS uploaded to HLSQ (`CP_LOAD_STATE`) | the state path accepts programs | **closed, b305/b306** (head skip fixed in b308) |
 | 2c | VSC/GRAS/PC/RB/VFD minimal state | the 3D registers accept a draw config | **closed, b314** |
 | 2d | `CP_DRAW_INDX` into a bypassed target | the pipe rendered a pixel into memory | **folded into 2e as its step 0** (never run on its own) |
-| 2e | the same draw as a seven-step ladder, read back after each | which register group the pixel actually needed | **submission mechanism fixed, awaiting b319** (b316/b317/b318 were all the ring, not the pipe) |
+| 2e | the same draw as a ladder, read back after each | which register group the pixel actually needed | **the pipe retires and writes nothing (b319–b322)** — every register group tested; next is `ZPASS_DONE`, not another register |
 
 2a moved ahead of the state upload on purpose: it costs one boot and answers "does this
 aperture work at all" before any of the state encoding is written. A draw that hangs inside
@@ -1217,8 +1217,155 @@ appends, nothing else. Five dwords, and it is the difference between "the ladder
 appends in a row work, which is the repeatability b318 could not test. On `MISSING` the ladder does
 not run at all, because it would be measuring the ring rather than the 3D pipe.
 
-`A306_RB_CP_DWORDS` (not `A306_RB_DWORDS`) is what the append bound-checks against, for the reason
+`A306_RB_CP_DWORDS` (not `A306_RB_DWORDS`) is what the append bounds-check against, for the reason
 above.
+
+#### 2e result, part one (b319): the ring is closed, and the draw is queued, not rendered
+
+The canary landed on the first try, in both boots, byte for byte:
+
+```
+C3Y: canary (primer + 1 fence at 93): idle=1 rptr 93->98 wptr=98 fence=LANDED (0xc3d40064 vs 0xc3d40064)
+```
+
+So appending at `CP_RB_WPTR` works, and two appends in a row work. **The ring question is closed**;
+b316/b317/b318 were the ring and never the pipe.
+
+The ladder then ran five rungs and produced two findings.
+
+**1. A fence after `CP_DRAW_INDX` proves acceptance, not completion.** Steps 0–3 each retired their
+three fences with `rptr` reaching `wptr` exactly — the CP consumed every dword — and each left
+`changed 0` in its target. That reads as "the draw produced nothing" until you look at `RBBM_STATUS`:
+every one of them left the RB busy (`0xc0084001`, then `0xc0184001` from step 2 on). Four draws were
+*queued* into a pipe that never drained, and the target was read while they were still pending. The
+ladder was measuring a stuck pipe four times and calling it four results.
+
+**2. `PC_PRIM_VTX_CNTL` (0x21ec) is load-bearing, and 2c's 9 was right.** Steps 0–3 leave 2c's 9 in
+place and the draw retires; step 4 wrote 0 to it and the pipe hung outright —
+
+```
+C3Y: step 4/7 + PC_PRIM_VTX_CNTL.STRIDE_IN_VPC=0: ... w=48 fences 2/3 changed 0
+C3Y: step 4: fault=0x00000000 int0=0x00000000 ahb=0x0000009c rbbm=0xc0184001 me=0x20000000
+```
+
+`me=0x20000000` is `CP_ME_CNTL` bit 29 BUSY: the CP is waiting for a draw the pipe will not finish.
+The step differs from step 3 by exactly one two-dword type-0 packet. So the field is not inert, and
+the "2c wrote a primtype into `STRIDE_IN_VPC`" correction above is at best incomplete — whatever the
+field is called, 9 retires a draw and 0 does not. **The write is removed from the driver.**
+
+`fault=0`, `int0=0` and `ahb=0x9c` (pre-existing, 2b/2c print it too) throughout: nothing faulted.
+The pipe simply does not finish.
+
+Both boots agree exactly, which is worth having: the ladder is deterministic, so one boot is a
+measurement rather than a sample.
+
+**b320 follows from those two.** `HLSQ_FLUSH` moves to step 0 — fd3 emits it before every draw, and
+without it the SP never sees the shader 2b loaded, which is exactly a pipe that waits forever — the
+0x21ec write is gone, and every step now waits for the **pipe** (`RBBM_STATUS` bit 18) instead of the
+CP before reading its target. b319's steps 0–3 are the control for the flush: already measured, four
+queued draws.
+
+#### 2e result, part two (b320): the flush changed nothing, and the probe was wrong
+
+`HLSQ_FLUSH` at step 0 made no observable difference — steps 0–3 came back `fences 3/3 changed 0`
+exactly as b319's no-flush control did. Step 4, the new `VPC_ATTR`/`VPC_PACK` + `FS_IMAGE_OUTPUT`
+group, hung the draw the way 0x21ec=0 had (`fences 2/3`, `me=0x20000000`). Two groups now hang the
+pipe and none of the five produces a pixel.
+
+**But b320's real result is that its own new instrument was broken, and so was the fence.** Decoding
+the `RBBM_STATUS` values both boots actually printed:
+
+| value | bits set | where it came from |
+| --- | --- | --- |
+| `0x00000001` | 0 | idle, after the C4 CPU-side sweep |
+| `0xe0004001` | 0, 14, 29, 30, 31 | **2b, healthy, fences 8/8** |
+| `0x80004001` | 0, 14, 31 | 2c, healthy, groups 4/4 |
+| `0xc0084001` | 0, 14, 19, 30, 31 | b319/b320 after a draw |
+| `0xc0184001` | 0, 14, 19, 20, 30, 31 | b319/b320 from step 2 on |
+
+Bit 18 — the "RB" bit the probe waited on — is **never set**. `drained=1` was a constant, so it
+measured nothing and must be discarded, not quoted. And the bits that do appear cannot separate
+healthy from stuck either: 2b is healthy and already carries 14/30/31. **`RBBM_STATUS` cannot answer
+"did the draw retire" on this part.**
+
+Neither could the fence, and that is the deeper problem. A fence is `CP_MEM_WRITE` — a *CP-side*
+write the CP may execute as soon as it has **accepted** `CP_DRAW_INDX`. So b319/b320's "fences 3/3"
+meant *queued*, and `changed 0` was read off targets whose draws might still have been in flight.
+The b319 write-up above says the draws were "queued into a pipe that never drained" — that is a
+plausible reading, not a measured one, and it should be treated as such.
+
+**b321 fixes the instrument rather than adding a rung.** `CP_EVENT_WRITE(CACHE_FLUSH)` — event 6,
+one dword, the same packet shape as the `HLSQ_FLUSH` that already works — goes immediately before
+F2. It is a pipeline barrier: the CP stalls until prior rendering drains, so F2 finally reports the
+pipe, and a hung draw makes F2 never land. The timestamped variants were rejected for a concrete
+reason: `CP_EVENT_WRITE`'s domain in adreno_pm4.xml declares four dwords (`EVENT`, `ADDR_0_LO`,
+`ADDR_0_HI`, and one undocumented), so `CACHE_FLUSH_TS`=4 and `RB_DONE_TS`=22 carry a packet-length
+risk that `CACHE_FLUSH` does not.
+
+The lesson is worth more than the rung: **a probe whose control value never changes is not a
+measurement.** The bit was chosen from a names table rather than from a value seen set, and two
+boots were spent reading a constant.
+
+#### 2e result, part three (b321): the draw retires, and nothing is written
+
+With the barrier in place, the question finally has an answer:
+
+```
+C3Y: canary (primer + 1 fence at 93): ... fence=LANDED
+C3Y: step 0/5 HLSQ_FLUSH before the draw: ... fences 3/3 changed 0 red -1
+C3Y: step 1/5 + viewport at the pixel centre: ... fences 3/3 changed 0 red -1
+C3Y: step 2/5 + RB_FRAME_BUFFER_DIMENSION: ... fences 3/3 changed 0 red -1
+C3Y: step 3/5 + SCREEN_SCISSOR + BIN_WIDTH: ... fences 3/3 changed 0 red -1
+C3Y: step 4/5 + VPC_ATTR/VPC_PACK + FS IMAGE_OUTPUT: ... fences 2/3 changed 0 red -1
+```
+
+Three things are now settled rather than inferred:
+
+1. **The draw retires.** `fences 3/3` with F2 behind a `CACHE_FLUSH` barrier means the CP waited for
+   the pipe and the pipe finished. The whole pipeline runs.
+2. **It writes nothing** to a 64 KiB pattern-filled target, four times, with four different state
+   sets.
+3. **`HLSQ_FLUSH` is not the missing piece** — steps 0–3 match b319's no-flush control exactly.
+4. `VPC_ATTR` + `FS_IMAGE_OUTPUT` together hang the draw (2/3). Alone, neither does — see b322.
+
+The shaders are exonerated at source level: the VS is `mov r0.N, c0.N; end` with c0 = (0,0,0,1), a
+valid point at clip origin, and the FS is the same program with c0 = (1,0,0,1).
+
+#### b322: `SP_FS_OUTPUT_REG`, falsified — and the hang split
+
+Reading `fd3_program.c` for what it writes that we do not turned up a real bug: fd3 emits
+`SP_FS_OUTPUT_REG` as `MRT(MAX2(1, nr) - 1)`, which is **0** for one render target, while this driver
+has written `63 << 8` since 2c. 63 is not a render target count, and a fragment output mapped to
+nowhere is exactly a draw that retires with no colour. It survived because a fence cannot see it, and
+2c closed on fences.
+
+It is a good hypothesis, and it is **wrong**. (One boot, not two: the images were rebuilt while the
+previous run's boot 2 was still pending, so this ladder executed on that boot. The three lines below
+are one measurement, and b322 should be re-run cleanly when the device is next available.)
+
+```
+C3Y: step 0/3 full 2d state, SP_FS_OUTPUT_REG=0: ... fences 3/3 changed 0 red -1
+C3Y: step 1/3 + SP_FS_IMAGE_OUTPUT (FS colour format): ... fences 3/3 changed 0 red -1
+C3Y: step 2/3 + VPC_ATTR/VPC_PACK: ... fences 3/3 changed 0 red -1
+```
+
+So: `SP_FS_OUTPUT_REG = 0` does not produce a pixel, and — the useful part — **neither
+`SP_FS_IMAGE_OUTPUT` nor `VPC_ATTR`/`VPC_PACK` hangs the draw on its own.** The b321 hang needs both
+together, which is a strange result and is now a standing question of its own.
+
+**Where that leaves 2e.** Every register group that can be tested from the CP side has been: the pipe
+accepts the state, retires the draw, and writes nothing. Two candidates remain, and they are
+distinguishable only by a measurement that does not depend on the target address:
+
+- **the RB writes somewhere else** — `BUF_BASE`'s encoding (`raw` vs the XML's `(addr>>5)<<4`) puts
+  the write outside the 64 KiB window, where no scan of ours can see it; or
+- **no fragments reach the RB** — the vertex is discarded before rasterisation.
+
+The next experiment is therefore not another register. `CP_EVENT_WRITE(ZPASS_DONE)` writes the
+number of fragments that reached the RB to an address carried in the packet, i.e. through the *same*
+mechanism as a fence — which is the one GPU write path on this part that is proven to work. A
+non-zero count means the geometry is fine and the address encoding is the bug; a zero count means the
+geometry is the bug and the target was never going to be written. One boot, and it separates them.
 
 
 ## Why this matters beyond speed
