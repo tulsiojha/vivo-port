@@ -3856,6 +3856,30 @@ One read per millisecond for 300 ms instead of 400 reads back to back. Coverage 
 
 Two boots must agree.
 
+#### b370 / b371: built, never run
+
+Both were packaged and saved (`out/b371-b1.img`, `out/b371-b2.img`) and neither was flashed. b370 was the witness-off control for b369's control problem; b371 was the b366 base with the ladder on at 1,024 points, to test whether the wedge scales with vertex count. They are superseded by b372, which is b371's question plus the guard that makes the answer safe to obtain.
+
+#### b372: the threshold, and the guard that stops a wedge taking the boot
+
+Two changes, and only one of them is an experiment.
+
+**The guard (the fix).** A ladder step that cannot reach `4/4` has left the pipe holding work that will never complete: `F2` landed, so the CP accepted `CP_DRAW_INDX`, and `F3` behind the `CACHE_FLUSH` barrier did not, so the pipe never went idle. The CP is parked. Before this build the page draw was submitted anyway — a second submission onto a CP that will never fetch it. That is not a measurement, it is load, and it is the difference between "the experiment failed" and "the image loops". `drawSysmem()` now sets a `wedged` flag at the point it breaks out of the ladder, and returns before the page draw and the confirmation. Its return value is discarded at the call site, so the early return changes nothing except how many submissions are made.
+
+The rule it encodes is the one b328/b337/b339/b367 kept charging for: **there is one trustworthy submission per boot, and appending to a parked CP is not free.**
+
+**The experiment (the count).** `A306_D4_MANY_POINTS` 65,536 → 1,024. b368 fixed both ends of the range with the same code on the same boot: one point retires `4/4`, 65,536 never drains. The vertex count is therefore the cheapest remaining measurement, and it is the only thing separating "the pipe runs" from "the pipe never finishes".
+
+| outcome at 1,024 | reading |
+|---|---|
+| `fences 4/4`, `changed 0` | the pipe drains small batches and not large ones. The fault is a **limit** — depth, a counter, or the point-size expansion overflowing something — not an ordering deadlock. Next experiment is the count that first fails, bisected. |
+| `fences 3/4`, guard fires | the pipe cannot complete *any* multi-primitive batch. That is a **drain/ordering** fault and the vertex count is irrelevant; the next experiment is the barrier itself. |
+| `fences 2/4` | the CP stops *at* the draw rather than past it, which contradicts b368 and makes the count a red herring. |
+| `changed != 0` | first pixel. Nothing else matters. |
+
+The guard fires on rows two and three, so in the worst case this boot is an experiment that reports its own failure and returns — not a loop. Two boots must agree.
+
+
 
 ## Why this matters beyond speed
 Our own driver says it:
