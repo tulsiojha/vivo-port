@@ -2647,6 +2647,427 @@ One correction to the record while it is fresh: the previous draft of this secti
 already ran that configuration and got `fences 2/4`, with `F2` missing on the *first* draw**. A bind inside the
 drawing submission blocks before the draw, so it cannot answer a question about whether a draw drains.
 
+#### b350 result: negative on both boots, and the witness closed a second question
+
+```
+b350 run 0 (draw):  1 vertices fences 4/4 rptr 98->195  w=97 me=0x00000000
+b350 run 1 (probe): 1 vertices fences 2/4 rptr 195->292 w=97 me=0x00000000
+b350 run 1: witness 2000 samples, pipe_busy_or=0x00000 cp_busy_or=0x04003
+```
+
+The two boots agree line for line. `INITIALOUTSTANDING` was a real defect — the two registers that describe the
+input handshake genuinely disagreed — and fixing it changed nothing about the drain. It stays fixed, and the
+record now says plainly that it was not the hang.
+
+The witness is the second result, and it is the one that retires b346. b346 sampled `RBBM_STATUS` 120,000 times
+while a draw was in flight, got `pipe_busy_or = 0x00000`, and concluded the pipe never ran. b350 sampled it 2,000
+times in a state where the pipe **provably** holds work — a blocked submission, the state b349 identified — and
+got the same zero, while the CP's own bits read `0x04003`. So the four pipe-busy bits (15 VBIF, 16 TSE, 17 RAS,
+18 RB) are inert on a306; they are not a window into the pipe and never were. **b346's conclusion is withdrawn**,
+not because its numbers were misread but because its instrument cannot report the thing it was asked about.
+
+That leaves static comparison against fd3 exhausted: 3D state, shader bytes, `OBJ_START`/`OBJ_OFFSET`,
+`CP_LOAD_STATE` encoding, RB mode, the VFD/VPC/SP/HLSQ fields, `SP_SP_CTRL_REG` (`SLEEPMODE` 1),
+`HLSQ_CONTROL_0` (`CONSTMODE` 0) all match field for field. The next experiment therefore stops comparing 3D
+state and reads the whole of the init sequence instead.
+
+#### b352: the packet every a3xx gets and this port never sent
+
+`a3xx_hw_init()` ends with two statements, and only the first of them was ever copied into this driver:
+
+```c
+gpu_write(gpu, REG_AXXX_CP_ME_CNTL, 0);      /* clear ME_HALT */
+return a3xx_me_init(gpu) ? 0 : -EINVAL;
+```
+
+`a3xx_me_init()` (`a3xx_gpu.c:87`) appends one `CP_ME_INIT` packet — opcode `0x48`
+(`adreno_pm4.xml`, *"initialize CP's micro-engine"*), 17 payload dwords — flushes `CP_RB_WPTR`, and waits for
+`a3xx_idle()`. **Every a3xx the Linux kernel drives gets this packet on every hardware init.** This port has
+`CP_ME_INIT` in its own header comment as *"stage C's problem"* (line 6, and again at line 49) and never came
+back for it: the ME is loaded, verified, unhalted and submitted to, and the init packet is simply absent. It is
+the only packet in mainline's init sequence that this driver omits.
+
+Why this is the right question to ask now. b349 established the shape of the failure: the first draw is
+*accepted* (`F2` lands, `4/4`) and never leaves the pipe; a second draw cannot even be accepted (`2/4`, blocked
+at `CP_DRAW_INDX`); the vertex count is not the variable, because exchanging the counts between the two boots
+changed nothing. Accepted-and-never-dispatched, followed by cannot-be-accepted, is what a **ring-out queue that
+never drains** looks like from the ring. The ME owns that queue, and `CP_ME_INIT` is the packet that initialises
+the ME. A ME that was never initialised would still run `CP_MEM_WRITE` and `CP_EVENT_WRITE` — ME-local memory
+traffic, which is all this driver has ever proven works — and could stall the first packet that has to be
+forwarded to the 3D front end. That is the observed asymmetry exactly: the CP is demonstrably alive and only the
+draw stalls.
+
+The payload is mainline's, verbatim (`a3xx_gpu.c:87-112`), because the experiment is *"does the packet a working
+driver sends change the outcome"*, not *"can this port guess the payload"*. The values are copied without
+interpretation; the field comments in `op2_cp_me_init()` are prefixed `a2xx:` and name the field a2xx documents at
+that position, and nothing else is claimed.
+
+Placement follows mainline: the packet goes in at `ring[0]`, after the ring is armed and the ME unhalted, and it
+is published **on its own** before the C2 probe, so the boot yields one unambiguous fact first. The C2 packets
+shift up 18 dwords; the b350 drain probe runs afterwards **unchanged**, so any change in the draw is
+attributable to this packet and nothing else.
+
+| `b352 me_init:` | reading |
+|---|---|
+| `RETIRED` | the ME consumed its own init. The boot then answers the real question — b350 run 1 lands `4/4` (the pipe drained) or stops at `F2` as before (the init was not it). |
+| `DID NOT RETIRE` | the ME will not take its own initialisation. That *is* the answer: the draw question is downstream of a ME that cannot be initialised at all, and `ME_STATUS`/`CP_ME_CNTL` on the same line say why. |
+| line absent | `hwInit`/`ringStart` never reached it. Read the preceding C2 lines before anything else. |
+
+One ambiguity is designed in and must be read around: `RPTR` is this boot's `a3xx_idle()` criterion, not a
+property of the packet. If `CP_ME_INIT` re-initialises the ME's read pointer, `RPTR` returns to 0 and the line says
+`DID NOT RETIRE` while the packet actually ran. The C2 magic on the next lines settles it — **magic lands +
+`DID NOT RETIRE` means the packet retired and `RPTR` was reset**, and the packet is to be read as retired.
+
+#### b352 result: the packet retires — and the boot is confounded, so it answers nothing else
+
+```
+C2: b352 me_init: 18 dwords at ring[0], rptr=18 (want 18) after 0 ms, wptr=18
+    me=0x00000001 me_status=0x84aeb4b0 -> RETIRED
+C2: ME unhalt 0x00000001 -> 0x00000000 (halted=0) ME_STATUS 0xb0193250 -> 0x84aeb4b0
+C2: scratch=0xc0ffee01 exec=1 | mem cached=0xbeef5678 ... | RPTR=23 WPTR=23
+C3: IB 0x91b18000 15 dw ... submit at ring[23] -> WPTR 29
+C3: CACHE_FLUSH_TS retired - the CP completed a flush handshake with UCHE
+C3S: rewind: RPTR 29 -> 32 (RB_CNTL=0x0800000c), primer at 19
+C3S: fences 0/8 alive=0xdeadbeef ... RPTR=136 WPTR=136
+C3S: stopped after 0 fences - the first missing one names the group
+C3D: 2b landed 0/8 fences - not programming draw state
+C3Y: 2c landed 0/4 groups - not drawing
+```
+
+Both boots identical. Three facts, one of which is the answer to a different question:
+
+1. **`CP_ME_INIT` retires.** `RPTR` reached 18 within the first millisecond, `ME_STATUS` moved
+   (`0xb0193250` → `0x84aeb4b0`), and C2 and C3 both still ran afterwards — the CP follows an indirect buffer,
+   `CACHE_FLUSH_TS` retires. So the packet is legal on this silicon, the ME accepts it, and it does not wedge
+   anything. It is a fair instrument, which is all b352 had to establish.
+2. **The experiment was confounded and the draw was never asked.** Putting 18 dwords at `ring[0]` moved
+   everything after it: C2's tail went 5 → 23 and the C3 indirect buffer's end 11 → 29.
+3. **The 2b stage's sacrificial head is sized to the rewind, not fixed by nature.** The rewind does not go to 0;
+   it rounds `RPTR` **up to the next 16-dword boundary** — b350: `11 → 16`, b352: `29 → 32`. 2b's stream carries
+   a fixed 16-dword head, correct for a resume at 16 and 16 dwords short for a resume at 32, so the CP began
+   mid-packet and not one fence landed.
+
+That third fact is worth keeping independent of the ME question: **any change to the ring's end pointer changes
+what 2b must pad.** It is the reason b353 does not just re-run b352 with the packet inline.
+
+#### b353: the same packet, priced at three dwords instead of eighteen
+
+`CP_ME_INIT` moves into an indirect buffer of its own; the ring gets a three-dword `CP_INDIRECT_BUFFER` pointing
+at it. The three is chosen, not incidental:
+
+| | C2 packets | WPTR after C2 | C3 IB | WPTR after C3 |
+|---|---|---|---|---|
+| b350 | `ring[0..4]` | 5 | `ring[5..7]` | **11** |
+| b353 | `ring[3..7]` | 8 | `ring[8..10]` | **11** |
+
+`WPTR` is 11 either way, so 2b's rewind still rounds `11 → 16` and its fixed 16-dword head is still exactly
+right. Every stage downstream of C2 is byte-for-byte the b350 configuration, which is what makes the ladder
+readable again.
+
+The indirect buffer also replaces the weaker witness. `RPTR >= 3` would only prove the CP fetched the
+`CP_INDIRECT_BUFFER` header — which the ME does not have to execute. So the buffer ends with a `CP_MEM_WRITE` of
+`0x1e17c0de` to status dword 120, **after** `CP_ME_INIT`: the word landing is proof the ME executed the init and
+kept going, and it is a fact about the packet rather than about the ring pointer.
+
+| `b353 me_init:` | reading |
+|---|---|
+| `EXECUTED` | the packet ran. The ladder then answers the real question: b350 run 1 lands `4/4` (the pipe drained) or stops at `F2` as before (the init was not it). |
+| `DID NOT EXECUTE`, C2 magic lands | the ring ran and the buffer was skipped — an IB-at-arm problem. The next experiment is where the IB sits, not the ME. |
+| `DID NOT EXECUTE`, C2 magic missing | the ring did not run at all. |
+
+#### b353 result: the packet executes, and the 2b stage wedges where b350's did not
+
+```
+C2: b353 me_init: 21 dwords in IB 0x91b26000, ring[0..2] = IB, witness 120
+    (want 0x1e17c0de got 0x1e17c0de) after 0 ms, rptr=3 wptr=3
+    me=0x00000001 me_status=0x86a634a9 -> EXECUTED
+C2: ME unhalt 0x00000001 -> 0x00000000 (halted=0) ME_STATUS 0xb2193250 -> 0x86a634a9
+C2: scratch=0xc0ffee01 exec=1 | mem cached=0xbeef5678 ... | RPTR=8 WPTR=8
+C3: IB 0x91b27000 15 dw ... submit at ring[8] -> WPTR 14
+C3S: rewind: RPTR 14 -> 16 (RB_CNTL=0x0800000c), primer at 19
+C3S: ME_CNTL 0x18000000 -> 0x20000000 ME_STATUS 0x86a634a9
+     RPTR=136 WPTR=136 RBBM=0x80004001 AHB_ERR=0x10100084
+C3S: rewind 14 -> 16, fence0=lost
+C3S: stopped after 0 fences - the first missing one names the group
+C3D: 2b landed 0/8 fences - not programming draw state
+C3Y: 2c landed 0/4 groups - not drawing
+```
+
+Both boots agree. **The indirect buffer executes**: the witness word at status dword 120 landed within the first
+millisecond, `RPTR` reached 3, and C2 and C3 both ran afterwards. So `CP_ME_INIT` can be delivered this way, and
+an indirect buffer at arm time is safe — neither was known before this boot.
+
+**The 2b stage then fails, and it is the same stage, the same stream and the same code as b350's 8/8.** The
+differences, side by side:
+
+| | b350 (8/8) | b353 (0/8) |
+|---|---|---|
+| `RPTR` before the 2b rewind | 11 | 14 |
+| rewind reports | `11 -> 16` | `14 -> 16` |
+| `ME_CNTL` after 2b's unhalt | `0x00000000` | `0x20000000` (BUSY) |
+| `RBBM_STATUS` | `0xe0004001` | `0x80004001` |
+| `AHB_ERR` | `0x0000009c` | `0x10100084` |
+| fences | 8/8 | 0/8 |
+
+`AHB_ERR` moving off its long-standing `0x9c` is the sharpest of these: something in 2b performed a memory
+access that the bus rejected, and the ME stayed busy afterwards. Two candidate causes, and b353 cannot separate
+them:
+
+- **(a) `CP_ME_INIT` ran**, so the ME's state is different. The packet executed; something then goes wrong
+  inside 2b that never goes wrong without it.
+- **(b) the ring's end pointer is 14, not 11**, because the indirect buffer costs three dwords. Both round up to
+  16 — which is what the rewind reports and what 2b's 16-dword head is sized for — but 11 is the only value
+  known to work, and "both round to 16" is an inference about the hardware, not a measurement.
+
+#### b354: the control — same layout, same buffer, packet removed
+
+`A306_ME_INIT_PACKET = 0`. The indirect buffer still sits at `ring[0..2]`, still holds its witness write, C2
+still ends at `WPTR 8`, the C3 indirect buffer still ends at `WPTR 14`, and the 2b rewind still reports
+`14 -> 16`. The only thing removed is the 18-dword packet.
+
+| outcome | reading |
+|---|---|
+| witness lands, 2b `8/8` | `CP_ME_INIT` is what breaks 2b. A finding in its own right: the packet mainline sends on every init wedges this port's state upload, and the next question is which of its 17 dwords does it. |
+| witness lands, 2b `0/8` | `CP_ME_INIT` is not the cause; the 3-dword shift is, and the ring's end pointer has to be back at 11 exactly before the ME question can be asked again. |
+| witness missing | the indirect buffer does not execute at arm time — then b353's `EXECUTED` came from the packet, not the buffer, and the IB-at-arm question comes first. |
+
+#### b354 result: `CP_ME_INIT` is exonerated, and the 2b head is on a lucky alignment
+
+```
+C2: b354 me_init: packet=0, 3 dwords in IB 0x91b18000, ring[0..2] = IB,
+    witness 120 (want 0x1e17c0de got 0x1e17c0de) after 0 ms, rptr=3 wptr=3
+    me=0x00000001 me_status=0x86e6b4b9 -> EXECUTED
+C3S: rewind: RPTR 14 -> 16 (RB_CNTL=0x0800000c), primer at 19
+C3S: rewind 14 -> 16, fence0=lost
+C3D: 2b landed 0/8 fences - not programming draw state
+C3Y: 2c landed 0/4 groups - not drawing
+```
+
+Both boots agree, and the answer is **(b)**: with the 18-dword packet removed and every pointer value unchanged, the
+2b stage still lands `0/8`. So `CP_ME_INIT` does not break 2b, and the candidate list from b353 collapses to one
+item — **the ring's end pointer, 14 instead of 11**.
+
+That is a harder result than it looks, because the rewind reports `14 -> 16` in this boot and `11 -> 16` in b350.
+If the read-back were the resume point, the two boots would resume at the same dword and behave identically. They
+do not. Therefore:
+
+> **`CP_RB_RPTR` read back after a rewind is not the CP's resume pointer.** It is a prefetch-rounded report —
+> `11 -> 16`, `14 -> 16`, `29 -> 32` are all "round up to the next 16-dword line". The 2b stage's fixed 16-dword
+> head was sized for the *report*, not for the *resume point*, and it has been correct only because b350 is the
+> one configuration where the two coincide (11 is the header of the first real packet in the stream).
+
+This also re-reads a piece of old evidence. b308-b312 concluded "the first 64-byte line is a dead zone after a
+rewind" and built the head around it. That conclusion is not withdrawn — 5/8 in b308 is still 5/8 — but the
+mechanism it implies is now in question, and the head is not the robust construction it was believed to be.
+
+**The consequence for the plan is structural, not incremental.** The 2b stage is the platform the ladder stands
+on, and its correctness depends on a ring pointer that any new packet changes. So the me_init experiment cannot
+be run by *adding* a packet anywhere in the ring: adding three dwords anywhere before 2b breaks the stage, and
+adding eighteen breaks it worse. The packet has to cost the ring **zero dwords**.
+
+#### b355: `CP_ME_INIT` inside the C3 indirect buffer — zero ring cost
+
+Stage C3 already submits an indirect buffer, and its dword count is a field in a three-dword ring packet. Growing
+that buffer costs the ring nothing:
+
+| | C2 | WPTR | C3 ring packet | WPTR |
+|---|---|---|---|---|
+| b350 | `ring[0..4]` | 5 | `ring[5..7]` → IB of 15 dw | **11** |
+| b355 | `ring[0..4]` | 5 | `ring[5..7]` → IB of 36 dw | **11** |
+
+The ring is byte-for-byte b350's — same C2 position, same C3 position, same end pointer 11 — and `CP_ME_INIT`
+executes as the first packet *inside* the indirect buffer, before the 3D reachability sweep and before 2b's state
+upload. The 2b rewind therefore sees 11 exactly as it did in the boot that worked.
+
+The buffer gains a dedicated witness between the packet and C3's existing words: `CP_ME_INIT`, then a
+`CP_MEM_WRITE` of `0x1e17c0de` to status dword 120, then C3's own scratch write. So the boot distinguishes
+"`CP_ME_INIT` executed and the ME continued" (witness and `pre` both land) from "`CP_ME_INIT` wedged the ME"
+(neither lands) — and C3's `pre`/`flush`/`post`/`alive`/`ringtail` words carry the rest as they always have.
+
+If 2b lands `8/8` and the ladder runs, the drain probe finally answers the question b349 posed with the ME
+initialised. If 2b lands `0/8` again, the 2b head has to be rebuilt against the real resume point before any
+further draw experiment is worth a boot.
+
+#### b355 result: `CP_ME_INIT` unblocks the pipe — the second draw no longer stalls
+
+```
+C3: IB 0x91b15000 36 dw, status 0x91b16000; submit at ring[5] -> WPTR 11
+C3: b355 me_init witness 120 = 0x1e17c0de (want 0x1e17c0de) -> CP_ME_INIT EXECUTED
+C3S: rewind: RPTR 11 -> 16 (RB_CNTL=0x0800000c), primer at 19
+C3S: fences 8/8 alive=0xc3b20001 ... ME_CNTL 0x18000000 -> 0x00000000 AHB_ERR=0x0000009c
+C3S: rewind 11 -> 16, fence0=landed
+C3S: the whole chain retired - CP type-0 reaches the pipe window AND HLSQ accepts CP_LOAD_STATE
+C3D: groups 4/4 gras=0xc3d20001 rb=0xc3d20002 pc=0xc3d20003 vpc=0xc3d20004
+C3Y: canary (primer + 1 fence at 93): idle=1 rptr 93->98 fence=LANDED
+C3Y: b350 run 0 (draw):  1 vertices fences 4/4 rptr  98->195 w=97 me=0x00000000
+C3Y: b350 run 0: t(F0)=60 t(F1)=450 t(F2)=629 t(F3)=660 (f2-f1=179 f3-f2=31) idle=1
+C3Y: b350 run 1 (probe): 1 vertices fences 4/4 rptr 195->292 w=97 me=0x00000000
+C3Y: b350 run 1: t(F0)=59 t(F1)=433 t(F2)=617 t(F3)=647 (f2-f1=184 f3-f2=30) idle=1
+C3Y: b350 target after two draws: changed 0
+C3Y: page draw into 0x91b25400: idle=1 at=292 rptr 292->389 fences 4/4 changed 0
+```
+
+Both boots agree line for line. **Run 1 — the drain probe — lands `4/4` for the first time in this project.**
+Every boot from b319 to b354 reported `2/4` here. Read through b349's instrument, whose whole purpose was to be
+agnostic about *why*:
+
+> **the pipe no longer holds the first draw.** The submission that follows a draw is accepted, executed and
+> retired, so whatever `CP_DRAW_INDX` does now, it does not leave the ring-out queue permanently full.
+
+Four things follow, and the order matters:
+
+1. **`CP_ME_INIT` was the missing initialisation.** Not a state field, not a packet encoding, not a clock — the
+   command processor was never initialised. b352-b354 spent three boots proving the packet itself is legal and
+   that it is not what breaks 2b; b355 shows what it *fixes*. The mechanism is consistent with the shape b349
+   found: the ME owns the ring-out queue that forwards draws to the 3D front end, and an uninitialised ME
+   accepts `CP_MEM_WRITE`/`CP_EVENT_WRITE` (ME-local) while the first forwarded draw never drains.
+2. **The whole ladder now runs, every stage green**: 2b `8/8`, 2c `4/4` groups, the canary `LANDED`, both draws
+   `4/4`, the page draw `4/4`. That is the first boot in which every gate the project built is open at once.
+3. **And the draw still writes nothing.** `changed 0` on the two 64 KiB targets *and* on the status page used as
+   a target. So the fragment never reaches the RB — but this time that is a *statement about the fragment path*,
+   not an artefact of a wedged CP. **Every `changed 0` before this boot was downstream of a hung pipe and is
+   unmeasured, not falsified.** That includes all the RB/target-format/address work from b319 to b354.
+4. **b346's witness is now readable, and it still says the pipe bits are inert** (`pipe_busy_or=0x00000`,
+   `cp_busy_or=0x04001`, 400 samples, taken while the fence was out). With the drain no longer blocking, this
+   boot is the cleanest sample that instrument will ever get, and it still reports nothing. b346's withdrawal
+   stands on better evidence than before.
+
+The next question is therefore the one b350's branch table wrote down for this exact outcome, and it is a much
+smaller question than "why does the pipe hang": **does `CP_DRAW_INDX` reach the pipe at all, or is it discarded
+between the CP and the front end?** The RBBM busy bits cannot answer it (point 4), so the instrument has to be
+cost.
+
+#### b356: draw cost as a work probe
+
+b349 established that the CP-side cost of an accepted draw is ~30 ticks (`f3-f2`) and that this number is
+stable across boots. A draw that is *rasterised* cannot cost the same as a draw that is *dropped*: 65,536
+vertices is 65,536 primitive-assembly and rasterisation steps, even when they all fetch the same vertex
+(`FETCHSIZE 0`, `BUFSTRIDE 0`, the memory-safety argument from b349). So the same submission, run at three
+vertex counts, separates the two:
+
+| `f3-f2` at 1 / 1,024 / 65,536 vertices | reading |
+|---|---|
+| flat, ~30 ticks at all three | the draw is discarded before the pipe. The front end never sees it, and the question is `PC`/`VFD`/`VSC` dispatch — not the RB. |
+| grows with the vertex count | the pipe rasterises. The vertex path is alive and the fault is downstream: `RB_MRT`/`RB_RENDER_CONTROL`/target format, i.e. exactly the `changed 0` work, which becomes readable again for the first time. |
+
+Three submissions, all draws, identical state, only `NumIndices` differing — the same structure b349 used, with
+the probe question replaced by a cost question because the probe is no longer blocked.
+
+#### b356 result: null — the instrument does not wait for the pipe, again
+
+```
+C3Y: b356 run 0 (1 vertices):     fences 4/4 ... f2-f1=185 f3-f2=27 idle=1
+C3Y: b356 run 1 (1024 vertices):  fences 4/4 ... f2-f1=179 f3-f2=30 idle=1
+C3Y: b356 run 2 (65536 vertices): fences 4/4 ... f2-f1=175 f3-f2=29 idle=1
+C3Y: b356 target after three draws: changed 0
+```
+
+Both boots agree, and the numbers are flat: 27 / 30 / 29 ticks for 1 / 1,024 / 65,536 vertices. **The result is a
+null, not a measurement of the pipe**, and the reason is one line of fd3 that this project has now failed to read
+twice:
+
+```c
+/* fd3_emit.h:94 */
+static inline void fd3_emit_cache_flush(...)
+{
+   fd_wfi(batch, ring);          /* <- the pipe barrier */
+   OUT_PKT0(ring, REG_A3XX_UCHE_CACHE_INVALIDATE0_REG, 2);
+   ...
+}
+```
+
+`fd_wfi` is the drain. `CACHE_FLUSH` is the cache barrier and does not wait for the pipe. b349 recorded exactly
+this from the other side ("`CP_EVENT_CACHE_FLUSH` does not wait for the pipe") and then b356 built a timing whose
+only barrier was the flush. **Any measurement in this driver whose only barrier is `CACHE_FLUSH` measures the CP.**
+
+What b356 does establish, and it is not nothing: three draws at wildly different vertex counts all retire `4/4`
+with an identical CP-side cost, the `me` field stays 0, and the target stays untouched. The submission is healthy
+and the CP cost is genuinely flat. It says nothing about the pipe.
+
+#### b357: `CP_WAIT_FOR_IDLE` between the draw and the flush
+
+The same three submissions, with the one packet that makes the number mean something. `CP_WAIT_FOR_IDLE`
+(opcode `0x26`, one payload dword, measured in b315) goes between `CP_DRAW_INDX` and the flush, so `t(F3)-t(F2)`
+cannot land until the pipe reports idle.
+
+| `f3-f2` at 1 / 1,024 / 65,536 | reading |
+|---|---|
+| grows with the count | the pipe executes the vertices. The vertex path is alive, the fault is downstream in the RB, and every `changed 0` since b319 becomes readable again. |
+| flat at ~30 ticks | the pipe does no work that scales with the count. The front end never executes the vertices; the question is `PC`/`VFD`/`VSC` dispatch. |
+| run 0 lands `2/4` or `3/4` | `CP_WAIT_FOR_IDLE` itself did not retire — the pipe never goes idle after a draw. Louder than any tick count, and it names the pipe rather than the CP. |
+
+#### b357 result: the pipe executes every vertex — the fragment is lost in the RB
+
+```
+b357 run 0 (1 vertices):     fences 4/4 ... f2-f1=183 f3-f2=229    idle=1
+b357 run 1 (1024 vertices):  fences 4/4 ... f2-f1=179 f3-f2=2204   idle=1
+b357 run 2 (65536 vertices): fences 4/4 ... f2-f1=178 f3-f2=131229 idle=1
+b357 target after three draws: changed 0
+```
+
+Boot 1: `229 / 2204 / 131229`. Boot 2: `235 / 2206 / 131231`. The two agree to within 6 ticks on a
+131,000-tick measurement, and the shape is unmistakable:
+
+| vertices | `f3-f2` | ticks/vertex |
+|---|---|---|
+| 1 | 229 | — (fixed overhead ≈ 200) |
+| 1,024 | 2,204 | 2.15 |
+| 65,536 | 131,229 | 2.00 |
+
+**65,536 vertices cost 570× what one costs.** The pipe executes the vertex stream. This is the first measurement
+in the project that says so, and it is the one b346's inert busy bits could never make.
+
+Three consequences, in order of how much they change:
+
+1. **The vertex path — VFD, SP, VPC, and the whole state block — is correct.** Every value compared against fd3
+   field by field, every shader byte, `OBJ_START`, `CP_LOAD_STATE`, the input handshake: they work. The
+   suspicion that the draw was being discarded before rasterisation is dead, and it died with a number rather
+   than an argument.
+2. **The fragment is lost downstream of the vertex stage**, i.e. in point rasterisation or in the RB write. That
+   is the only place left, and it is a much smaller place than "the pipe never runs".
+3. **Every `changed 0` since b319 becomes readable again** — with the important qualification that it is readable
+   *now*, against a pipe that executes, and was not readable then. The RB configuration is no longer a guess
+   among guesses; it is the remaining subject.
+
+The instrument itself is worth keeping in the record, because it is the third attempt at this question and the
+first that works:
+
+> **`CACHE_FLUSH` does not wait for the pipe. `CP_WAIT_FOR_IDLE` does.** fd3 emits `fd_wfi` *before*
+> `fd3_emit_cache_flush`'s cache packet (fd3_emit.h:94). Any timing in this driver whose only barrier is the
+> flush measures the CP — b349's timing half and b356 in full are both nulls for that reason and no other.
+
+#### b358: `RB_MRT[0].CONTROL.ROP_CODE` — 0 is CLEAR, not COPY
+
+With the vertex path proven, the RB is the only remaining subject, so it gets read field by field against
+`adreno_common.xml` rather than compared as a block. The first field that is wrong is the write path itself:
+
+```
+<value name="ROP_CLEAR"         value="0"/>
+<value name="ROP_COPY_INVERTED" value="3"/>
+<value name="ROP_COPY"          value="12"/>
+<value name="ROP_SET"           value="15"/>
+```
+
+`RB_MRT[0].CONTROL.ROP_CODE` is bits 8..11 and this driver has written **0** since 2c, under a comment that read
+*"ROP_CODE 0 = copy"*. It is `ROP_CLEAR`: the RB is told to ignore the fragment's colour and write zero. fd3 uses
+`ROP_COPY` for a rendering pass (`fd3_gmem.c:579`, `fd3_emit.c:761`) and `ROP_CLEAR` only for its clear pass
+(`fd3_gmem.c:864`).
+
+ROP_CLEAR still writes, so this cannot by itself explain `changed 0` — a target receiving fragments would have
+shown zeros, and `changed` counts dwords that differ from the fill pattern. But it must be right before any
+target result can be read, and it is the first wrong field in the block that is now the only suspect.
+
+| outcome | reading |
+|---|---|
+| the target changes | fragments reach the RB. The write path is open, and the question becomes what colour arrives — the scan reports the first changed dword and its value. |
+| the target stays 0 | the fragment dies before the RB even with a correct ROP. Next suspects, in order: `GRAS_CL_VPORT`/scissor/point size, then the FS output mapping. |
+
+
+The b351 recon dump is switched off in the same commit (`A306_RUN_RECON 0`). Its first range begins at `0x0c00`
+and the read at **`0x0c07` resets the SoC** — so it can never reach the `0x2000` range it was written for, and a
+boot that dies in `hwInit` cannot report whether the ME retires `CP_ME_INIT`. The range resumes above `0x0c07`,
+or at `0x2000` alone, in a boot of its own.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
