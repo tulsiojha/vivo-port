@@ -2290,6 +2290,130 @@ one packet group, sourced line by line from the reference, and it tests a class 
 not yet touched.
 
 
+#### b345 result: the restore set is excluded, and two facts came out of it
+
+Both boots, identical: `fences 4/4 changed 0 red -1`. The five undocumented enables, the two PVT words and
+`CP_INVALIDATE_STATE` are **not** the fault. That is the outcome the experiment was built to detect, and it
+retires a class rather than a field.
+
+Two things were settled while the boot ran, both worth more than the result.
+
+**1. The draw packet is now bit-identical to fd3, and one earlier claim was wrong.**
+
+`DRAW()` in `freedreno_util.h:239` is a function, not a macro, and it reads:
+
+```c
+return (prim_type << 0) | (source_select << 6) | ((index_size & 1) << 11) |
+       ((index_size >> 1) << 13) | (vis_cull_mode << 9) | (1 << 14) |
+       (instances << 24);
+```
+
+So `DRAW(9, 2, INDEX_SIZE_IGN, 0, 0)` = **0x4089**, and `A306_DI_ONE_POINT` is 0x4089. Identical, bit for bit.
+The draw packet is closed as a suspect.
+
+The earlier note said bit 14 was "a bit the XML bitset does not mention". That is false: `adreno_pm4.xml:851`
+declares `PRE_DRAW_INITIATOR_ENABLE` at pos 14. The bit is documented; what was wrong was the claim that it
+wasn't. It is set on every fd3 draw and fd3 renders, so it is an *enable*, not an identity — a hypothesis
+that read it as "this packet is a pre-draw and produces nothing" was tested against `DRAW()` and dropped
+before it cost a boot.
+
+**2. `RB_RENDER_CONTROL.BIN_WIDTH` is the one field in the target block we leave wrong.**
+
+fd3's sysmem path ends with
+
+```c
+patch_rbrc(batch, A3XX_RB_RENDER_CONTROL_BIN_WIDTH(pitch));   /* fd3_gmem.c:771 */
+```
+
+and `pitch` there is `fd_resource_pitch(rsc, level) / rsc->layout.cpp` (`fd3_gmem.c:739`) — **bytes divided by
+bytes-per-pixel, i.e. pixels**. The bitfield is `low=4 high=11 shr=5` (`a3xx.xml:862`), so a 64-pixel-wide
+target wants `(64 >> 5) << 4` = **0x20**.
+
+The point path wrote **0**; the page path already wrote **0x20** (`A306_D4_BIN_WIDTH`). So this cannot be the
+whole fault — the page draw sent the right value and still wrote nothing — but the two paths disagreeing is a
+defect either way, and 0 means the RB has no row stride for a linear target.
+
+The units are worth recording because the two adjacent fields differ: `RB_MRT[0].BUF_INFO.COLOR_BUF_PITCH`
+takes the **byte** pitch (256), `RB_RENDER_CONTROL.BIN_WIDTH` takes the **pixel** width (64). Both pack `>>5`.
+
+#### b346: stop asking the CP whether the pipe ran
+
+Every conclusion since b331 has rested on a CP-level fact: the ring was fetched, the fences landed, the ME is
+idle, `rptr == wptr`. **None of them says the pipe executed.** The instrument that would have answered it —
+`CP_EVENT_WRITE` timestamps — is banned because it wedges the CP when a draw is in flight (b329–b336), which
+is how six boots were spent measuring the instrument.
+
+b346 adds no packet. It samples `RBBM_STATUS` from the **CPU** in a tight loop while the fence is outstanding:
+
+| bit | field |
+|---|---|
+| 15 | `VBIF_BUSY` |
+| 16 | `TSE_BUSY` |
+| 17 | `RAS_BUSY` |
+| 18 | `RB_BUSY` |
+| 0 / 1 / 2 / 14 | `HI_BUSY` / `CP_ME_BUSY` / `CP_PFP_BUSY` / `CP_NRT_BUSY` |
+
+400 samples per millisecond, OR-ed. It cannot change the stream, so it cannot cause the failure it measures.
+
+The point count goes to **65,536** for the same reason: one point retires in microseconds and the OR would be
+0 whether the pipe ran or not — a probe whose failure mode matches its success mode, which this project has
+already paid for twice (b327, b336). All 65,536 vertices are the same point, so the predicted pixel does not
+move.
+
+Read it as:
+
+| `pipe_busy_or` | `cp_busy_or` | meaning |
+|---|---|---|
+| non-zero | — | the front end and rasteriser ran; the fault is downstream, in the RB's write configuration |
+| 0 | non-zero | the CP executed the stream and the pipe never asserted; the draw is discarded before rasterisation, and the question is PC/VFD/VSC |
+| 0 | 0 | the instrument is blind; raise the count before concluding anything |
+
+
+#### b346 result: the CP ran, the pipe never asserted once in 120,000 samples
+
+```
+step 0 (65,536 points):  400 samples     pipe_busy_or=0x00000  cp_busy_or=0x04001
+page draw:           120,000 samples     pipe_busy_or=0x00000  cp_busy_or=0x04003
+```
+
+Neither `VBIF_BUSY` (15), `TSE_BUSY` (16), `RAS_BUSY` (17) nor `RB_BUSY` (18) asserted at any point during
+either submission. The CP did: `cp_busy_or` carries bit 0 (`HI_BUSY`) and bit 14 (`CP_NRT_BUSY`).
+
+**That last fact is the instrument's control, and it is only a partial one.** The sampler demonstrably reads
+`RBBM_STATUS` fast enough to catch *transient* busy states — it caught the CP's — so the read path and the
+timing are sound. It does **not** prove the four pipe bits would assert if the pipe ran. `RBBM_STATUS` bit 18
+has never been observed to set on this board, and there is no positive control available: the one time this
+GPU's 3D pipe provably ran was aboot's boot splash, before this kernel resets it. So the honest statement is
+that the pipe **very probably never executes**, not that it is proved.
+
+`changed 0` and `fences 4/4` are unchanged, so the `BIN_WIDTH` fix (0 → 0x20) was sent and was not sufficient.
+That is consistent with the page draw having already sent 0x20.
+
+Two more candidates were closed in the same pass, both from `freedreno_draw.h:169-171`:
+
+```c
+fd_draw(batch, ring, primtype, vismode, src_sel, draw->count,
+        info->instance_count - 1, idx_type, idx_size, idx_offset, idx_buffer);
+```
+
+`fd_draw_emit` passes **`instance_count - 1`**, which is **0** for a non-instanced draw — so `DRAW(...)`'s
+`instances` field is 0 in fd3 too, and `0x4089` is fd3's exact word for a 1-vertex, auto-index, visibility-
+ignored point draw. And `CP_ME_INIT` appears **nowhere** in fd3 (`grep -rn 'ME_INIT' a3xx/` is empty), so the
+"stage B deliberately did not emit CP_ME_INIT" decision is not a difference from the reference.
+
+#### What the next boot has to be: an instrument that can fail
+
+`pipe_busy_or == 0` has two explanations — the pipe never ran, or the bits are inert — and b346 cannot
+separate them. Adding another state group on top of an uncalibrated instrument is how b327 and b336 were
+lost. So the next submission is a **calibration**, not a draw: a CP-only stream of many `CP_MEM_WRITE`s, with
+the same sampler attached.
+
+| `VBIF_BUSY` during CP-only writes | meaning |
+|---|---|
+| asserts | the bit works; its silence during a draw is evidence, and "no primitive is produced" becomes the working conclusion |
+| stays 0 | the four pipe bits are inert on a306; the instrument is withdrawn and the question has to be asked another way |
+
+
 ## Why this matters beyond speed
 Our own driver says it:
 
