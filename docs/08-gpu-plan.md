@@ -3199,6 +3199,375 @@ the perspective divide turning a clip coordinate into a window coordinate. With 
 | run 1 red | the control is not a control: `(0.5, 0.5)` through 31.5/32 reaches the target, which would mean the *old* geometry worked and every earlier silent boot was silent for a different reason. |
 
 
+#### b360 result: the clear pass is silent too — the RB is not discarding, it is not being handed anything
+
+```
+run 0  clear pass: 1:1 vp, clip off, 4092 px   fences 4/4  f3-f2=242  changed 0
+run 1  control: 31.5/32 vp, clip on, 1.0 px    fences 4/4  f3-f2=136  changed 0
+page   status page, clear pass                 fences 4/4             changed 0
+```
+
+A fragment at window `(0.5, 0.5)`, with `CLIP_DISABLE` and `PERSP_DIVISION_DISABLE` so `w` cannot kill it, a
+4092 px point covering all 4,096 pixels of the target, `RB_DEPTH_CONTROL`/`RB_STENCIL_CONTROL`/`RB_STENCILREFMASK`
+explicitly zero, `RB_Z_CLAMP` written, and a target the GPU demonstrably writes — and nothing.
+
+That splits b359's last ambiguity. The RB is not dropping fragments it is handed; **it is not being handed any**.
+So the subject moves one block upstream, to GRAS and PA/SU, and the register that decides where GRAS sends a
+fragment had never been written.
+
+#### b361: `GRAS_SC_CONTROL` — the register that decides where GRAS sends the fragment
+
+```xml
+<reg32 offset="0x2072" name="GRAS_SC_CONTROL">
+    <bitfield name="RENDER_MODE"  low="4" high="7"  type="a3xx_render_mode"/>
+    <bitfield name="MSAA_SAMPLES" low="8" high="11" type="a3xx_msaa_samples"/>
+    <bitfield name="RASTER_MODE"  low="12" high="15"/>
+</reg32>
+```
+
+with `RB_RENDERING_PASS = 0`, `RB_TILING_PASS = 1`, `RB_RESOLVE_PASS = 2` (`adreno_common.xml:327-329`).
+
+fd3 writes it on every batch — `RENDER_MODE(RB_RENDERING_PASS) | MSAA_SAMPLES(MSAA_ONE) | RASTER_MODE(0)` in
+`fd3_emit_restore` (`fd3_emit.c:850`) and again on either side of its binning pass (`fd3_gmem.c:645`, `:893`).
+**The C3 stream has never written it**, so every draw this project has submitted ran on the hardware's reset value
+of `RENDER_MODE`. If that value is `RB_TILING_PASS`, GRAS hands fragments to a binning path that was never set up:
+no bin data exists, no resolve ever runs, and the render target is never written — while the draw retires, the
+pipe executes every vertex, and every fence lands. That is a complete explanation of b319–b360 at a cost of three
+dwords.
+
+`RASTER_MODE` is *not* the suspect: fd3's value is 0 in both its render and its binning path, so 0 is right and
+the reset value is right. `RENDER_MODE` is the only field in the register that can move a fragment.
+
+| run | adds |
+|---|---|
+| 0 | `GRAS_SC_CONTROL = 0` — one register, three dwords |
+| 1 | the rest of `fd3_emit_restore`'s set this stream has never written: `GRAS_CL_GB_CLIP_ADJ`, `GRAS_SU_MODE_CONTROL`, `GRAS_SU_POLY_OFFSET_SCALE/OFFSET`, `PC_VERTEX_REUSE_BLOCK_CNTL` (`0x0b`), `PC_RESTART_INDEX` (`~0`), `PC_VSTREAM_CONTROL`, `RB_BLEND_RED..ALPHA`, `HLSQ_CONST_VS/FS_PRESV_RANGE`, `VPC_VARY_CYLWRAP_0/1` |
+
+Both runs keep the clear-pass geometry from b360, which is now the most permissive configuration this driver has:
+if a fragment can be produced at all, it is produced there. Run 1 is a *bound*, not an attribution — none of its
+nine registers is individually likely (`GRAS_SU_MODE_CONTROL`'s cull bits do not apply to a point,
+`RB_BLEND_RED` is only read when blending is on, the rest are 0), and it only matters if run 0 is silent.
+
+| outcome | reading |
+|---|---|
+| run 0 red | `GRAS_SC_CONTROL.RENDER_MODE` was it, and every `changed 0` since b319 is explained. Next boot is cleanup: fold the geometry back to the b325 viewport and re-verify. |
+| run 1 red | one of the nine. Small enough to split in one more boot. |
+| both silent | the fragment dies before GRAS — PA/SU primitive setup, the one block this file has never re-read. |
+
+
+#### b361 result: both runs silent on boot 1 — and boot 2 never produced a line
+
+Boot 1, complete and self-consistent:
+
+```
+OP2 GPU8916 C3Y: b361: clear-pass geometry in both runs (1:1 vp, clip_cntl=0x003b0000, 4092 px). run 0 adds GRAS_SC_CONTROL=0 (RENDER_MODE RB_RENDERING_PASS), run 1 adds the rest of fd3_emit_restore's unwritten set. tgtPhys=0x91b78000 me_init=1
+OP2 GPU8916 C3Y: b361 run 0 (GRAS_SC_CONTROL=0): fences 4/4 rptr 98->216 w=118 me=0x00000000
+OP2 GPU8916 C3Y: b361 run 0: t(F0)=52 t(F1)=559 t(F2)=738 t(F3)=981 ticks (f2-f1=179 f3-f2=243) idle=1
+OP2 GPU8916 C3Y: b361 run 0 target: changed 0 red -10=0x00000000
+OP2 GPU8916 C3Y: b361 run 1 (GRAS_SC_CONTROL + the rest): fences 4/4 rptr 216->358 w=142 me=0x00000000
+OP2 GPU8916 C3Y: b361 run 1: t(F0)=60 t(F1)=686 t(F2)=865 t(F3)=1014 ticks (f2-f1=179 f3-f2=149) idle=1
+OP2 GPU8916 C3Y: b361 run 1 target: changed 0 red -10=0x00000000
+OP2 GPU8916 C3Y: page draw into 0x91b25400 (status page): idle=1 at=358 rptr 358->476 fences 4/4 changed 0 first 4294967295=0x00000000 red -1, predicted dw 0
+```
+
+Everything that makes a run trustworthy is present: `fences 4/4` twice, `me=0x00000000`, `rptr` advancing by
+exactly `w` each time (`98→216` = 118, `216→358` = 142), `idle=1`, and the page draw retiring after both. Both
+runs then report `changed 0` on their own window. So `GRAS_SC_CONTROL.RENDER_MODE` is **not** the cause, and the
+nine-register group in run 1 is **not** the cause.
+
+Boot 2, captured after the device recovered on its own:
+
+```
+OP2 GPU8916 C3Y: b361 run 0 (GRAS_SC_CONTROL=0): fences 4/4 rptr 98->216 w=118 me=0x00000000
+OP2 GPU8916 C3Y: b361 run 0: t(F0)=57 t(F1)=566 t(F2)=746 t(F3)=989 ticks (f2-f1=180 f3-f2=243) idle=1
+OP2 GPU8916 C3Y: b361 run 0 target: changed 0 red -10=0x00000000
+OP2 GPU8916 C3Y: b361 run 1 (GRAS_SC_CONTROL + the rest): fences 4/4 rptr 216->358 w=142 me=0x00000000
+OP2 GPU8916 C3Y: b361 run 1: t(F0)=55 t(F1)=701 t(F2)=878 t(F3)=1022 ticks (f2-f1=177 f3-f2=144) idle=1
+OP2 GPU8916 C3Y: b361 run 1 target: changed 0 red -10=0x00000000
+OP2 GPU8916 C3Y: page draw into 0x91b28400 (status page): idle=1 at=358 rptr 358->476 fences 4/4 changed 0 first 4294967295=0x00000000 red -1, predicted dw 0
+```
+
+`f2-f1` 180/177 and `f3-f2` 243/144 against boot 1's 179/179 and 243/149 — the same to a few ticks, with
+`rptr` advancing by exactly `w` and `me=0` in both. **b361 is a confirmed negative on two agreeing boots.**
+
+The first attempt at boot 2 is worth keeping as a recorded failure mode, because it is the second time this
+image has done it and the log is short enough to recognise. `/tmp/b361-ring.log` is 280 bytes:
+
+```
+##### SESSION 1 /dev/cu.usbmodemV001M1 @ 13:35:07 #####
+[USB] core-only console initialized
+[USB] bus reset
+[USB] bus reset
+##### SESSION 2 /dev/cu.usbmodemV001M1 @ 13:35:08 #####
+[USB] bus reset  (×6)
+```
+
+The flash succeeded and `fastboot reboot` was issued, but the kernel never reached the ring replay — no `b361`
+line at all. The device then dropped off both `fastboot devices` and `/dev/cu.usbmodem*` entirely (bounded probe:
+nothing in 60 s, then nothing in 400 s). This is the same failure mode as b358's fourth boot, now with a clean
+recording of what it looks like: **`[USB] core-only console initialized` followed by bus resets and no further
+console output is an early-boot stall, not a silent negative.** It is not a measurement and must not be counted
+as one.
+
+So the **"both silent"** branch of the pre-registration is the one that fired: *the fragment dies before GRAS.*
+`RENDER_MODE` was the last field in `GRAS_SC_CONTROL` that could route a fragment away, and the nine-register
+group is a bound that is now closed.
+
+#### What that does and does not mean, stated as an inference rather than a hope
+
+The reading is stronger than "another register was not it", because the timing numbers already say where the
+work stops. b357 measured `1/1,024/65,536` vertices at `229/2,204/131,229` ticks — **~2.0 ticks per vertex**.
+At 52.1 ns/tick that is 104 ns per vertex. Now count what those vertices were: each one is a point whose
+`GRAS_SU_POINT_SIZE` is 4092 px, so each covers all 4,096 pixels of the 64×64 target. 65,536 of them is
+268 million fragments. At any plausible a306 fill rate (4 px/clock, ~200 MHz) that is 6.7 M ticks — **51×
+the entire measured cost of the submission.** The rasterizer is not producing fragments and then losing them
+at the RB; it is producing none at all.
+
+So the pipe runs the vertex shader once per vertex and nothing downstream of it ever fires. That is exactly
+the "PA/SU primitive setup" branch, and it also explains why the *fragment*-side registers (RB depth, stencil,
+Z clamp, MSAA, ROP code, BUF_BASE, RENDER_MODE) all measured neutral: none of them is ever consulted.
+
+A mechanical check backs the same conclusion from the other side. Every register `REG_A3XX_*` written anywhere
+in `a3xx/*.c` was mapped to an offset through `a3xx-22.xml` and diffed against every offset `op2_c3_type0`
+writes in the driver (93 expanded writes). The only registers fd3 writes and this driver never does are
+`RB_COPY_CONTROL` / `RB_DEPTH_INFO` / `RB_STENCIL_INFO` / `RB_LRZ_VSC_CONTROL` (all `update_vsc_pipe`, the
+binning pass), `RB_SAMPLE_COUNT_CONTROL`/`_ADDR` (`fd3_query.c`, occlusion queries only) and the four TPL1
+texture offsets plus `SP_FS_FLAT_SHAD_MODE_REG_0` (textures and flat shading). **Not one of them applies to a
+sysmem point draw with no depth, no stencil, no texture and no varying.** The register *set* is complete; what
+is left is a value or a mechanism.
+
+The VFD group was re-read field by field for the same reason, since that is the block nearest the vertex:
+`VFD_CONTROL_0 = 0x08480001` is `TOTALATTRTOVS(1) | PACKETSIZE(2) | STRMDECINSTRCNT(1) | STRMFETCHINSTRCNT(1)`,
+which is what `fd3_emit_vertex_bufs`'s zero-VBO branch emits (`fd3_emit.c:465-468`); `VFD_CONTROL_1 =
+0xfc000001` is `MAXSTORAGE(1) | REGID4VTX(0xfc) | REGID4INST(0xfc)` against fd3's `MAXSTORAGE(1)` + the two
+INVALID_REG ids; `VFD_VS_THREADING_THRESHOLD = 0x0000fc0f` is `REGID_THRESHOLD(15) | REGID_VTXCNT(0xfc)`,
+fd3's exact value. Those are right.
+
+#### b362: fd3's immediate-mode rectlist — take the vertex shader out of the experiment
+
+Everything so far has used the vertex shader to place the vertex, so "the position the VS produces is never
+handed on" and "this pipe cannot produce a fragment at all" predict the *same* `changed 0` and no boot could
+separate them. fd3 has a draw that needs **no vertex shader, no constant file, no VFD fetch and no index
+buffer**: the clear it uses to write memory (`fd3_gmem.c:283-291`).
+
+```c
+OUT_PKT3(ring, CP_DRAW_INDX_2, 5);
+OUT_RING(ring, 0x00000000);                        /* viz query info */
+OUT_RING(ring, DRAW(DI_PT_RECTLIST, DI_SRC_SEL_IMMEDIATE, INDEX_SIZE_32_BIT,
+                    IGNORE_VISIBILITY, 0));
+OUT_RING(ring, 2);                                 /* NumIndices */
+OUT_RING(ring, 2);
+OUT_RING(ring, 1);
+```
+
+`CP_DRAW_INDX_2` is opcode **`0x36`**, and `adreno_pm4.xml:769` defines its payload as
+`[VIZ_QUERY, vgt_draw_initiator, NUM_INDICES]` *"followed by NUM_INDICES indices"* — so the two trailing dwords
+are the vertices themselves, which is why the draw carries its geometry in the ring. The initiator, from
+`adreno_pm4.xml:718`: `PRIM_TYPE` 8 = `DI_PT_RECTLIST`, `SOURCE_SELECT` 1 = `DI_SRC_SEL_IMMEDIATE` at 6..7,
+`INDEX_SIZE` 1 = `INDEX_SIZE_32_BIT` at 11, `VIS_CULL` 0 = `IGNORE_VISIBILITY`, and bit 14
+`PRE_DRAW_INITIATOR_ENABLE` which `DRAW()` sets on every draw it builds (b345 measured that on the point:
+`9|2<<6|1<<14 = 0x4089`). So the constant is `8|1<<6|1<<11|1<<14` = **`0x4848`**.
+
+One thing the rectlist genuinely needs that a point does not: **`VFD_INDEX_MAX` must admit its indices.** fd3
+writes `VFD_INDEX_MIN 0 / VFD_INDEX_MAX 2` for exactly this draw (`fd3_gmem.c:238-241`), and the two indices it
+sends are `2` and `1`. A one-vertex auto-indexed point uses index 0, which is why 0 has been right so far.
+
+Both runs carry **identical state** — the full b361 set including `GRAS_SC_CONTROL` and the nine — and differ
+only in the rectangle. The draw is selected by a new `numIdx` sentinel (`A306_D4_RECT_FD3` / `_FULL`) rather
+than by `step`, because the page draw picks its own `step` from `gOP2C3Y.firstPixel` and overloading it would
+silently turn the page draw into a rectlist.
+
+| run | rectangle | index bound | window scissor | predicts |
+|---|---|---|---|---|
+| 0 | fd3's exact clear: indices `(2,1)` | 2 | TL(0,1) BR(0,1) | dword **64** (row 1, col 0, pitch 64 dwords) |
+| 1 | scaled to the target: indices `(64,64)` | 64 | full | dwords 0..4095 |
+
+Run 0 first because it is a verbatim copy of the reference, so it is the one that cannot fail for a reason of
+my own invention; run 1 is there so a silent run 0 cannot be blamed on my reading of the immediate rectangle's
+units.
+
+| outcome | reading |
+|---|---|
+| run 0 red | the fragment path from GRAS to memory is sound and the fault is the **VS/VPC position handoff** — a far smaller question than the one this file has been asking since b319. |
+| run 1 red only | the same conclusion, reached without depending on the units of the immediate rectangle. |
+| **both silent** | nothing this driver can submit produces a fragment, and the target/state is wrong in a way no register comparison found. The next instrument is then the RB's own copy engine (`RB_COPY_CONTROL`, `0x20ec`), which writes memory with no GRAS involvement at all. |
+
+Two boots must agree before any of those is written down.
+
+#### b362 result: the vertex shader is not needed to reproduce the failure — two agreeing boots
+
+```
+OP2 GPU8916 C3Y: b362 run 0 (fd3 clear rect (2,1)): fences 4/4 rptr 98->242 w=144 me=0x00000000
+OP2 GPU8916 C3Y: b362 run 0: t(F0)=54 t(F1)=680 t(F2)=867 t(F3)=1119 ticks (f2-f1=187 f3-f2=252) idle=1
+OP2 GPU8916 C3Y: b362 run 0 target: changed 0 red -10=0x00000000 predicted dw 64
+OP2 GPU8916 C3Y: b362 run 1 (full-target rect (64,64)): fences 4/4 rptr 242->386 w=144 me=0x00000000
+OP2 GPU8916 C3Y: b362 run 1: t(F0)=59 t(F1)=681 t(F2)=864 t(F3)=1015 ticks (f2-f1=183 f3-f2=151) idle=1
+OP2 GPU8916 C3Y: b362 run 1 target: changed 0 red -10=0x00000000 predicted dw 0
+```
+Boot 2, `f2-f1`/`f3-f2` = `194/249` and `184/154`, `changed 0` both runs, `4/4`, `me=0`. **Confirmed negative.**
+
+The rectlist carries its geometry in the ring and needs no vertex shader, no constant file, no VFD fetch and no
+index buffer — so the failure is reproducible **with the entire vertex pipeline removed**. That closes the
+VS/VPC hypothesis space outright: the fragment dies at primitive setup or after it.
+
+Two things were then eliminated without a boot, both mechanically:
+
+- **The register set is complete.** With parameterised macros (`REG_A3XX_MRT(0)`, `VFD_FETCH(0)`, …) and
+  multi-register packet counts (`OUT_PKT0(ring, REG_A3XX_GRAS_CL_VPORT_XOFFSET, 6)`) resolved, fd3 writes 108
+  registers in `0x2000..0x2400` and this driver writes 93. The only fd3-only ones are `RB_COPY_*`,
+  `RB_DEPTH_INFO/PITCH`, `RB_STENCIL_INFO/PITCH`, `RB_LRZ_VSC_CONTROL` (binning and copy),
+  `RB_SAMPLE_COUNT_*` (occlusion queries), `SP_FS_FLAT_SHAD_MODE_*` and the four TPL1 texture offsets. The
+  only driver-only ones are second halves of `RB_MRT(0)`, `VFD_FETCH(0)`, `VFD_DECODE(0)` and `SP_FS_MRT(0)`
+  — i.e. registers fd3 writes too. **There is no register this driver writes that fd3 does not**, which matters
+  because a register fd3 never writes is at its reset value for fd3 as well and therefore cannot be the fault.
+- **The values checked out too**: `adreno_reg_xy` is X in 0..14 / Y in 16..30, so `0x003f003f` really is
+  (63,63) and fd3's `(0,1)` really is `0x00010000`; `RB_MRT[0].BUF_INFO.COLOR_FORMAT` 8 =
+  `RB_R8G8B8A8_UNORM` and `ROP_CODE` 12 = `ROP_COPY`; `emit_mrt` confirms the sysmem `BUF_BASE` is written
+  **raw** (`OUT_RELOC`, `fd3_gmem.c:118`), as b340/b359 left it.
+
+#### The GDSCR item, closed
+
+`GDSCR=0x00222001 (pwr_on=0 sw_collapse=1)` is the **pre-power** read — the domain had not been requested yet.
+The boot's own summary line settles it:
+
+```
+OP2 GPU8916 alive: powered=1 gdscr=0xa0222000 clk=0/1 hwv=0x00060000 rel=0x79f00000 cfg=0x000e1181 status=0x80004001 idle=1 ahb_err=0x0000009c
+```
+
+`0xa0222000`: bit 31 `PWR_ON` set, bit 0 `SW_COLLAPSE` clear, `powered=1`. The oxili domain is up. That item
+is no longer open and power is not the fault.
+
+#### b363: is the target buffer reachable by the GPU at all?
+
+Every fence this project has ever used writes into the **status page**. Not one has ever written into the
+render target. So "the GPU can write memory" is proved for exactly one 4 KiB buffer, and `changed 0` on the
+target has always been read as "the rasteriser produced nothing" — which *assumes* the target's physical
+address is reachable and that the scan reads what the GPU wrote. Neither has ever been measured, and after
+b362 that assumption carries the entire conclusion.
+
+| run | does |
+|---|---|
+| 0 | three `CP_MEM_WRITE`s **inside the target** — dwords 0, 64 and 4095, values `0xdeadbe01/02/03` — then four fences on the status page as the completion signal |
+| 1 | fd3's rectlist into the same target, same boot, to confirm this boot reproduces b362 |
+
+`CP_MEM_WRITE` is the one mechanism already proved on every boot, so this asks the question in the only
+vocabulary known to work. Distinct values at three offsets mean a write that lands in the wrong place shows up
+as a value in the wrong place, not as a hit.
+
+| outcome | reading |
+|---|---|
+| **run 0 misses** | **the target is not reachable.** Every `changed 0` since b319 is downstream of the *buffer*, not the pipe, and the next move is to re-allocate the target — not to touch another register. |
+| run 0 hits | the buffer and the scan are honest, and the RB specifically writes nothing. The fault is inside the RB's write path; the next instrument is `RB_COPY` (`0x20ec`). |
+
+Two boots must agree.
+
+#### b363 result: invalid — the probe wedged the CP, and it is a failure this file already documented
+
+```
+OP2 GPU8916 C3Y: b363 run 0 (CP_MEM_WRITE into the target): fences 0/4 rptr 98->119 w=21 me=0x20000000
+OP2 GPU8916 C3Y: b363 run 0 target: changed 0 ... dw0=0xa5a5a5a5 dw64=0xa5a5a5a5 dw16383=0xa5a5a5a5
+OP2 GPU8916 C3Y: b363 run 1 (fd3 rectlist into the target): fences 0/4 rptr 119->144 w=144 me=0x20000000
+OP2 GPU8916 C3Y: b363 run 1 target: changed 0 ...
+OP2 GPU8916 C3Y: page draw ... idle=0 at=263 rptr 144->144 fences 0/4
+```
+
+`rptr 98→119` is exactly `w=21`, so the CP consumed the whole stream and then wedged: `me=0x20000000`
+(BUSY), `fences 0/4` — **not even the status-page fences landed**, and the page draw behind it could not be
+submitted (`rptr 144->144`, `idle=0`). Both boots identical.
+
+That is not a result about the target. It is `b347/b348`'s recorded failure reproduced: *a long run of nothing
+but `CP_MEM_WRITE` wedges the ME after about eleven packets.* b363's run 0 was **seven consecutive
+`CP_MEM_WRITE` packets** — three into the target, four fences — built by ignoring this file's own rule
+("keep probes short and mixed", §*Never make a probe louder*). Run 1 and the page draw are downstream of a dead
+CP, so this boot measured nothing at all and must not be read as "the target is unreachable". The tell is
+unmistakable and worth remembering: **`fences 0/4` with `rptr` advanced by exactly `w`** means the CP walked
+the stream and then stopped, and every line after it in that boot is worthless.
+
+#### b364: the same question, asked in the one shape that is known to run
+
+The probe becomes **one** `CP_MEM_WRITE`, emitted by `op2_c3_sysmem_stream` itself between F1 and the flush —
+inside the same 144-dword mixed submission that b362 ran `4/4` twice on two boots. It costs three dwords and
+cannot become a burst. The target dword is a parameter (`gOP2C3TargetProbeDw`), `~0` meaning "no probe", so no
+existing call site changes.
+
+| run | probe | also draws |
+|---|---|---|
+| 0 | dword 0 of the target | fd3's rectlist |
+| 1 | dword 16383, the last dword of the 64 KiB window | fd3's rectlist |
+
+Both runs are therefore a complete b362 run plus one dword, so if the probe lands and the draw still does not,
+both facts come from the *same* submission. Two offsets rather than one, so a write that lands at the wrong
+*end* of the buffer is distinguishable from one that lands nowhere.
+
+| outcome | reading |
+|---|---|
+| probe misses on both runs | **the target is not reachable.** Every `changed 0` since b319 is downstream of the buffer, not the pipe; re-allocate the target rather than touch another register. |
+| probe lands, draw still silent | the buffer and the scan are honest and the RB specifically writes nothing. The fault is in the RB's write path; next instrument is `RB_COPY` (`0x20ec`). |
+
+Two boots must agree.
+
+#### b364 result: the target IS reachable — and that is the first time anything has ever written it
+
+```
+OP2 GPU8916 C3Y: b364 run 0 (probe dw 0): fences 4/4 rptr 98->245 w=147 me=0x00000000
+OP2 GPU8916 C3Y: b364 run 0 target: changed 1 first 0=0xdeadbe01 | probe[0]=0xdeadbe01 (want 0xdeadbe01)
+OP2 GPU8916 C3Y: b364 run 1 (probe dw 16383): fences 4/4 rptr 245->392 w=147 me=0x00000000
+OP2 GPU8916 C3Y: b364 run 1 target: changed 1 first 16383=0xdeadbe01 | probe[16383]=0xdeadbe01 (want 0xdeadbe01)
+OP2 GPU8916 C3Y: page draw into 0x91b25400 (status page): idle=1 at=392 rptr 392->510 fences 4/4 changed 0 ... red -1, predicted dw 0
+```
+
+Boot 2 is identical (`tgtPhys` differs only by allocation: `0x91b78000` vs `0x91b68000`). **Two boots agree.**
+
+`changed 1` — exactly one dword, at exactly the probed offset, holding exactly the value written, at **both ends**
+of the 64 KiB window. So, for the first time in this project:
+
+- the target's physical address is reachable by the GPU;
+- the pre-fill / dcache-flush / scan loop is honest, in both directions;
+- `changed 0` really does mean "nothing was written", not "we were looking somewhere else".
+
+And the same submissions still draw fd3's rectlist with `changed 0` beyond the probe — so "the probe landed" and
+"the draw wrote nothing" are facts about the **same submission**, `rptr` advancing by exactly `w=147` in both.
+
+This retires the entire "the buffer or the scan is lying" family, which had been silently carrying every
+conclusion since b319. The RB specifically writes nothing; the CP writes the same buffer perfectly.
+
+#### Correction: fd3's "clear pass" writes GMEM, not system memory
+
+`fd3_emit_tile_mem2gmem` — the function b362 copied — is named for the **memory→GMEM** direction, and the draw
+inside it runs under `RB_COPY_CONTROL` with a *source* in system memory. So that clear targets GMEM. With
+`RB_MODE_CONTROL.GMEM_BYPASS` set, its destination is ambiguous, which is a better explanation of b362's silence
+than "the rectlist mechanism does not work". **b362's conclusion is unaffected** — the point draw with a vertex
+shader was equally silent, so "the VS is not required to reproduce the failure" stands — but the rectlist run
+should not be read as "we replicated fd3's sysmem clear and it failed". The sysmem clear is `emit_gmem2mem_surf`
+(`MODE(RB_COPY_RESOLVE)`), and note it too **ends with a draw** (`fd_draw(... DI_PT_RECTLIST ...)`), so `RB_COPY`
+is triggered by a primitive and cannot isolate the RB from GRAS either.
+
+#### b365: do our writes to the 3D registers stick at all?
+
+Everything above assumes the GRAS/RB block is *taking* the configuration. That has never been checked: this
+project has read back `CP_SCRATCH_REG*`, `CP_RB_RPTR`, `CP_ME_CNTL`, `RBBM_STATUS`, `GDSCR` and the VBIF trio,
+but not one GRAS or RB register. If a block is not accepting writes, every register comparison in this file is
+comparing *our intent* with *fd3's intent* and neither with what the hardware holds.
+
+The probe follows this file's own rule for register probes — width-agnostic, three small values, more than one
+read back required, and a control:
+
+| register | probe A | probe B | why |
+|---|---|---|---|
+| `RB_MRT[0].BUF_BASE` 0x20c6 | `0x12340000` | `0x00001234` | the field under suspicion; two values with disjoint bits |
+| `GRAS_SC_CONTROL` 0x2072 | `0x00000005` | `0x0000000a` | a block that must be live for anything to rasterise |
+| `RB_MODE_CONTROL` 0x20c0 | `0x00008080` | `0x00000000` | `GMEM_BYPASS`; if this does not stick, sysmem was never selected |
+| `PC_PRIM_VTX_CNTL` 0x21ec | `0x00000240` | `0x00000000` | primitive control |
+| `CP_SCRATCH_REG0` control | `0xa5a50001` | `0xa5a50002` | the one register already proved to hold a value |
+
+| outcome | reading |
+|---|---|
+| every 3D register reads back both values | the block is live and taking configuration; the fault is that no primitive is produced, and the search moves to what feeds GRAS. |
+| the control sticks and a 3D register does not | **that block is not accepting writes**, every register comparison in this file is void, and the finding is the answer. |
+| nothing sticks, control included | the probe itself is wrong (address, or a write that needs a WFI first) — not a hardware result. |
+
+Two boots must agree.
+
 The b351 recon dump is switched off in the same commit (`A306_RUN_RECON 0`). Its first range begins at `0x0c00`
 and the read at **`0x0c07` resets the SoC** — so it can never reach the `0x2000` range it was written for, and a
 boot that dies in `hwInit` cannot report whether the ME retires `CP_ME_INIT`. The range resumes above `0x0c07`,
