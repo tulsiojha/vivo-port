@@ -4116,3 +4116,62 @@ The FS program **and** its constants are uploaded in the same submission as the 
 `CP_STATE_TYPE_CONSTANTS` = `kFsConst`), so this is not a "program not loaded" fault. The suspect is
 now the SP→MRT output path — `SP_FS_IMAGE_OUTPUT`, the FS output register index, or the VPC/SP
 output handoff — not the RB and not addressing.
+
+### Correction — b388/b389/b390: the period, the control, and a premise that was wrong
+
+**b388** dumped a full 64-dword row. The content is an exact 32-byte period — four dwords of
+`0x00ff0000`, four of `0x00000000` — repeated eight times per 256-byte row and identical in every
+row. Two values out of a constant shader input is impossible through any per-pixel operation, so the
+author is address-derived, not the shader.
+
+**b389** removed `CP_DRAW_INDX` and changed nothing else: `window changed 1` (the CP control dword at
+`+49152`), sample counter 0. The draw authors the write; nothing else in the stream does.
+
+**b390** ran the same stream with **one index** instead of 1,024. Result:
+
+```
+SAMPLE counters: written 8/16 first +0=0x00000000 sum=0
+WIDE draw into 0x91b88000 (128 KiB scan, base at +65536): fences 4/4
+    window changed 1 first +49152=0xdeadbe01 outside 0
+b391 row0: all 64 dwords 0xa5a5a5a5 (untouched fill)
+```
+
+None of its three pre-registered branches fired. `changed 1` is the CP control, not a data dword, so
+**zero data dwords changed and zero fragments reached the RB**: a 1-index draw is degenerate.
+
+**And b390's premise was wrong — in b390's own comment.** It read "`GRAS_SU_POINT_SIZE` is 1.0 px
+(`0x10`, b373)". The driver writes `0xffc0` = **4092 px** (`ptSize`, `OP2GPU8916.cpp:5205`,
+unconditional; `GRAS_SU_POINT_MINMAX = 0xffc00010` agrees). 1.0 px was a b373 rung that b374
+deliberately reverted, and the revert is recorded in the comment block immediately above the value —
+the pre-registration summary line did not carry it.
+
+Two things follow, and both have to be taken back:
+
+1. A single 4092-px point covers the whole 64×64 target, so 4,096 changed dwords is **exactly what
+   one point should write**. It needs no per-point explanation.
+2. "1,024 × 4 dwords = 16 bytes per point" is a **numerical coincidence**: 64×64 = 4,096 and
+   1,024 × 16 B = 16,384 B = the target size. Both the per-point and the per-pixel model predict
+   4,096 at 1,024 points, so b386 could never have discriminated them, and the coincidence was read
+   as evidence.
+
+| established (b386–b389) | withdrawn |
+|---|---|
+| the RB writes all 4,096 dwords, in place, `outside 0` | "the write is 16 bytes per point" |
+| the draw authors it, the FS does not | "the RB is not storing fragments" |
+| the value is position-dependent, 32-byte period | "a 1-px point covers 1 pixel" |
+| the resolve pass is not in the stream (`numIdx` gate) | — |
+
+### b391 — 512 points, the only cheap discriminator
+
+Halving the count makes the two models diverge for the first time:
+
+| prediction | reading |
+|---|---|
+| 2,048 dwords, rows 0..31 changed, 32..63 still fill | 16 bytes **per point**; the RB is not storing fragments |
+| 4,096 dwords, whole target, same period | **per pixel**; coverage is right and only the value is wrong |
+| counter 0 / `changed 1` | 512 is below the threshold too, and the threshold becomes the measurement |
+| fences < 4/4 | discard; compare against b386 first |
+
+One variable: `A306_D4_POINTS_HALF` = 512. The row dump reads row 0 **and** row 40, so a
+half-covered target appears as a boundary in the log rather than being inferred from a total.
+Built and packaged (`out/b391-b1.img`, kernel contains the `b391` strings); not flashed.
