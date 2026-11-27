@@ -3952,6 +3952,45 @@ The 4,092-pixel point was chosen by b361 to rule out coverage, and it did. But b
 
 One variable, and all three branches are actionable. The sample count is printed before `changed` is scanned, so the timing branch is read first. Two boots must agree.
 
+#### b373 result: fragments ARE produced — and VBIF says the RB is writing somewhere
+
+Six boots (one live, five from the ring replay), zero panics, byte-identical every time:
+
+```
+b367 witness: dw48 2 samples, firstPipe=0 lastChange=1 all_or=0xe5ef4003 pipe15_18=0xe front19_29=0x42d cp=0x4003 gpu_busy31=1
+step 0/1 b348: ... fences 4/4 changed 0 red -1
+page draw into 0x91ce9400 (status page): ... fences 4/4 changed 0
+```
+
+**`iter` went 52 → 2** for a 4,092× reduction in pixels, and 2 is the measurement floor (one sample per millisecond, so a sub-millisecond draw reads as 2). So the draw's cost scales with **pixel area, not with point count**: 4.19 M fragments cost ~50 ms, 1,024 fragments cost nothing. **The pipe rasterises fragments.** Row two of the table fired. Every remaining question is about what happens to a fragment after the rasteriser.
+
+The witness also moved a bit that the `changed` scan cannot see: `pipe15_18` went from `0xf` to **`0xe`**, i.e. `VBIF_BUSY` (bit 15) is now **clear**. VBIF is the memory interface. At 4,092 px it was busy for the whole 52 ms; at 1.0 px it never asserts.
+
+That is hard to read any other way than **the RB was pushing 4.19 M fragment writes at the memory system** — 16.8 MB, against 4 KB for the 1 px draw. And not one dword of it landed in the target. So the RB is writing, and it is writing somewhere we are not looking. The address question is open again, and b359 did not close it: it tested two encodings against **one 64 KiB window**, and any other transform puts the write outside that window where silence is indistinguishable from nothing.
+
+The arithmetic that makes this concrete: `BUF_BASE` is `low=4 high=31 shr=5`, so the register field holds `addr >> 5` at bit 4 and the hardware reconstructs `field << 5`. Writing the address **raw** — which is what this driver does, and what the readback in b366 showed the register holding — is decoded as `addr << 5`, i.e. **32× the address**. At 32× a 64 KiB scan sees nothing, and the write still lands in RAM with no fault and no bus error. b366's readback proves what the *register holds*, not what the *RB does with it* — and those are different questions.
+
+#### b374: a 4 MiB scan, so the write cannot hide
+
+One variable, and it is designed so that **every** plausible encoding lands inside the scanned region. Allocate 4 MiB, fill it with the target pattern, put `BUF_BASE` at **offset 64 KiB**, and scan all 4 MiB.
+
+| encoding | write lands at | inside the scan? |
+|---|---|---|
+| raw (`reg & ~0xf`) | +64 KiB | yes |
+| packed (`(addr>>5)<<4` decoded back) | +32 KiB | yes |
+| `addr << 5` (32×) | +2 MiB | yes |
+
+The draw goes back to 4,092 px, because maximum fragment count is what produced the VBIF traffic in b372 and this boot wants the write pressure that went with it. 1,024 points, one submission, and the first changed dword's offset *names* the encoding.
+
+| outcome | reading |
+|---|---|
+| change near +64 KiB | raw is right and the RB does write — the earlier targets were being missed, not unwritten |
+| change near +32 KiB | the field is packed after all, and b359's step 0 failed for a different reason |
+| change near +2 MiB | `addr << 5` — the driver has been writing an address the RB multiplies by 32 |
+| `changed 0` over 4 MiB | the RB writes nowhere in 4 MiB, and VBIF's activity is read traffic, not writes |
+
+Two boots must agree. The guard stays, so a wedged rung still cannot cascade.
+
 
 
 ## Why this matters beyond speed
