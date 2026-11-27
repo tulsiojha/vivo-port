@@ -3816,6 +3816,47 @@ back at submission three, where b342 put it. Two boots must agree, and the step'
 the same boot so "the pipe ran" and "the target changed" stay separable.
 
 
+#### b368 result: the pipe runs — every block, at once, and never drains
+
+Four boots, identical. The ladder's step, 65,536 points:
+
+```
+step 0/1: idle=1 at=98 rptr 98->216 wptr=216 w=118 fences 3/4 changed 0 red -1
+step 0: fault=0x00000000 int0=0x00000000 ahb=0x0000009c rbbm=0xe5ef4003 me=0x00000000
+step 0: F2 landed and F3 did not - the CP walked past the draw and died at the barrier,
+        so the pipe is holding work that never completes
+b367 witness dw48 120000 samples, all_or=0xfdefc003 pipe15_18=0xf front19_29=0x42d cp=0x4003 gpu_busy31=1
+b367 witness dw48 blocks: VBIF=1 TSE=1 RAS=1 RB=1 PCdc=1 PCvsd=0 VFD=1 VPC=1 UCHE=1 SP=1 TPL1=0 MARB=1 VSC=1 ARB=1 HLSQ=1
+```
+
+**This is the answer to the question that has been open since b346.** Decoded, `0xfdefc003` has every block asserted — `VBIF`, `TSE`, `RAS`, `RB`, `PC_DCALL`, `VFD`, `VPC`, `UCHE`, `SP`, `MARB`, `VSC`, `ARB`, `HLSQ`, `GPU_BUSY`, `GPU_BUSY_NOHC`, plus `CP_ME_BUSY` and `CP_NRT_BUSY` — over the whole window. Only `PC_VSD`(20) and `TPL1`(25) stayed clear, and neither is surprising: the program fetches no texture, and the vertex shader is not dispatched through `PC_VSD`.
+
+So the pre-registered "everything asserts, RB included" branch fired, and it says something the project has never been able to say: **the draw reaches the pipe, the vertex path runs, the rasteriser runs, and the RB runs.** `changed 0` is not "no primitive is produced". It is the RB's write path.
+
+**The second half is new and it reframes the fault.** `F2` landed — the CP accepted `CP_DRAW_INDX` and wrote the fence behind it — and `F3`, behind `CP_EVENT_WRITE(CACHE_FLUSH)`, never did, over a window of 300 ms. `rptr` reached `216`, i.e. the CP fetched all 118 dwords. So the CP is blocked *at the barrier*, waiting for the pipe to drain, and **the pipe never drains**. This is the same wall that b329/b334/b335/b336 hit with `CACHE_FLUSH_TS`: the timestamp instrument did not create that hang, it was the first thing to stand in front of it. That is why every timestamp experiment hung and why removing the timestamps "fixed" it — a one-vertex draw drains, so there was nothing to wait for.
+
+And it explains the page draw in the same boot: `fences 0/4`, `rptr 216->304`. The pipe is still full of the step's work when the page draw is submitted, so the CP stops executing. **The page draw's failure in b367 was not caused by b367's two extra submissions** — b367's ladder was off, so that boot is still unexplained, but this boot's page-draw failure is a consequence of the hang and nothing else.
+
+**And now the control problem, which is mine.** b366's page draw took the witness over **400** samples and retired `4/4`. b367's and b368's took it over **120,000** and the submission hung. Two independent cases, exact correlation, and the causal arrow is ambiguous: the loop runs long *because* the fence did not land, but 120,000 register reads in 300 ms is one AHB read every 2.5 µs, and `ahb_error=0x9c` is already non-zero. **A witness that reads a register 120,000 times while a pipe is trying to make progress is an instrument that can cause the stall it measures** — this file's own rule, written for `CACHE_FLUSH_TS`, and I walked into it with a different instrument.
+
+So b368's *blocks* reading is trustworthy — while the witness ran, those bits were set, and that is a fact about the silicon — but "the pipe never drains" is not yet safe to state, because the drain may have been prevented by the sampling.
+
+#### b369: the same witness, sparse enough that it cannot starve the pipe
+
+One read per millisecond for 300 ms instead of 400 reads back to back. Coverage goes *up* (the whole window, not the first 400 µs) and traffic goes *down* 400×. The loop also records two things the OR cannot show: the iteration when any pipe bit first asserted, and the iteration when the register last changed at all.
+
+| outcome | reading |
+|---|---|
+| `F3` lands, blocks still all set | the pipe runs and drains, and **b368's hang was the instrument**. "The pipe executes" stands; "never drains" is withdrawn. |
+| `F3` missing, blocks all set, `lastChange` early | the pipe genuinely deadlocks with every block engaged, confirmed by a witness that cannot starve it. The fault is a dependency the pipe waits on and never gets. |
+| `F3` missing, `lastChange` late / blocks arriving in sequence | the pipe is making progress, just far slower than b357's 131,229 ticks. Then the question is throughput, not deadlock. |
+| `F3` missing, blocks all clear | contradicts b368; the sampling is the suspect, not the pipe. |
+
+`lastChange` is the discriminator between *stuck* and *crawling*, and it costs one comparison per sample.
+
+Two boots must agree.
+
+
 ## Why this matters beyond speed
 Our own driver says it:
 
