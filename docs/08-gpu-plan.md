@@ -2491,6 +2491,162 @@ against a 65,536-vertex draw. If the pipe processes vertices, the second is meas
 two are identical. That needs no packet, no counter and no bit that might be inert — the difference is its own
 control.
 
+#### b349: the instrument, and the branch table it has to fail through
+
+The four fences in the stream already say where the CP got to. They have never been *timed*, and the timing is
+free — no packet, no register write, no calibration that can wedge the ME. `op2_c3_timed_run()` publishes the
+same stream through the same handshake and records, per fence, the tick at which the CPU first saw it land
+(`mach_absolute_time()`, 19,200 ticks/ms on this SoC — 52.1 ns per tick):
+
+| fence | what its landing time means |
+|---|---|
+| F0 | the ME executed the primer — the stream started |
+| F1 | the state group retired |
+| F2 | the CP **accepted** `CP_DRAW_INDX` |
+| F3 | `CP_EVENT_CACHE_FLUSH` behind the draw **completed** |
+
+`CP_EVENT_CACHE_FLUSH` waits for the pipe to drain. So `t(F3) − t(F2)` is the time the barrier spent waiting for
+the pipe, and it is the only quantity in this driver that can grow with the vertex count without the CP doing
+more work — the draw packet is three dwords at 1 vertex and at 65,536.
+
+Three submissions, same stream, same state, same target, one argument different: `NumIndices` = 1, then 65,536,
+then 1. The third is the control for drift; the pair that decides the question is the first two, so the drift
+control is the one that can be lost. Fence bands 64..67, 68..71, 84..87.
+
+65,536 vertices is memory-safe, and that is not an assumption: the VFD descriptor in the state group is fd3's
+no-VBO const-fill form — `FETCHSIZE 0` (one dword), `BUFSTRIDE 0` (`fd3_emit.c:449-454`) — so every vertex
+fetches the *same* dword at the status-page base. No address advances, nothing is read out of bounds, and the big
+draw cannot fail for a reason that is not the pipe.
+
+The b348 calibration comes out of the boot path for this (`A306_D4_RUN_CALIB 0`). It is not merely useless here:
+it sits in front of the canary, so on the b348 boots it wedged the CP and the canary then reported
+
+```
+canary: idle=0 rptr 128->128 wptr=3182 fence=MISSING me=0x20000000
+```
+
+which looks like a broken ring and is not one. Any measurement of the pipe has to start on a CP that still works.
+
+Branch table, written before the boot:
+
+- **`t(F3)−t(F2)` is large for 65,536 and ~0 for 1.** The pipe drains the vertices, so it is executing them.
+  b346's zero across 120,000 samples is a blind instrument, not a dead pipe; the fault is downstream, in the
+  RB's write configuration, and the vertex path is exonerated.
+- **`t(F3)−t(F2)` is the same for both.** The barrier does not wait for the pipe: the draw is either never seen
+  or discarded in zero time. b346 is confirmed by a second method that shares none of its failure modes, and the
+  search narrows to PC/VFD/VSC — the vertex path, not the RB.
+- **run 1 is not `4/4`.** The big draw is a *different* failure rather than a slower one. Its fence count is read
+  before its timing, and no conclusion about latency is drawn from it.
+- **run 2 differs from run 0.** That is drift across submissions, not vertices, and it is exactly what the third
+  run exists to expose.
+
+The instrument's weakness, stated up front: both branches are *silent* if the barrier never lands at all, and a
+`-1` in the timing line is the only trace. That is why the fence count is logged beside every timing — `4/4` is
+the precondition for reading the number, and `-1` in `f3-f2` cannot be mistaken for a fast pipe.
+
+#### b349 result: the vertex count was never the variable — the *second draw* is
+
+Both boots, identical to the tick:
+
+```
+b349 run 0: 1 vertices      fences 4/4  rptr 98->195  w=97  me=0x00000000
+b349 run 0: t(F0)=54 t(F1)=445 t(F2)=621 t(F3)=652 ticks (f2-f1=176 f3-f2=31)
+b349 run 1: 65536 vertices  fences 2/4  rptr 195->292 w=97  me=0x00000000
+b349 run 1: t(F0)=60 t(F1)=434 t(F2)=-1 t(F3)=-1 ticks (f2-f1=-1 f3-f2=-1)
+b349 run 1: not 4/4 - fault=0x00000000 int0=0x00000000 ahb=0x0000009c rbbm=0xc0084003
+b349 run 2: 1 vertices      fences 0/4  rptr 292->292 w=97  me=0x00000000
+```
+
+(boot 2 differs only in the last digits: `t(F1)=450 t(F3)=655`, `f2-f1=171 f3-f2=34`, and run 1's `t(F1)=436`.)
+
+The timing half of the instrument is a **null result** and it is worth saying so plainly. `f3-f2` is 31 and 34
+ticks — 1.6 and 1.8 µs — for a draw the CP definitely accepted. That is the cost of a `CP_MEM_WRITE`, not the
+cost of draining a pipe, and fd3 emits `CACHE_FLUSH` **followed by** `fd_wfi` (`fd3_emit.c:938`) rather than
+relying on the flush alone. So `CP_EVENT_CACHE_FLUSH` does **not** wait for the pipe, and the "does the barrier
+wait for vertices" question is closed as unanswerable by that route — not as "the pipe is idle". The branch table
+above was written on the assumption that it did wait; that assumption is now falsified by the boot's own numbers
+plus the reference source, and the timing columns stay in the log only as a CP-cost baseline (`f2-f1` = 9 µs for
+the state-to-draw handshake, stable across both boots).
+
+The fence-count half is not null at all, and it is the most important result in this document.
+
+**The first draw retires `4/4`. The second draw stops at the draw packet: `F2` never lands, while `F0` and `F1`
+land at exactly the times they land on a healthy submission (445/434 ticks, against 445/450 for run 0's).**
+So the state group executes identically and it is the *draw* that blocks. `rptr 195 -> 292` is the whole 97-dword
+stream, so the CP fetched everything and executed nothing past `CP_DRAW_INDX`. `RBBM_STATUS` reads
+`0xc0084003` — bits 0 and 1, `HI_BUSY` and `CP_ME_BUSY` — where a healthy post-draw read is `0xc0084001`
+(bit 14, `CP_NRT`). The ME is busy *at* the draw. The third draw never even gets fetched (`rptr 292 -> 292`,
+`0/4`): once this happens the CP is gone for the rest of the boot.
+
+The vertex count is not the variable, and two boots prove it by swapping it:
+
+| boot | draw 1 | result | draw 2 | result |
+|---|---|---|---|---|
+| b346 (ladder on) | 65,536 | `4/4` | 1 | `2/4` |
+| b349 (ladder off) | 1 | `4/4` | 65,536 | `2/4` |
+
+Same outcome with the counts exchanged. **The second draw blocks regardless of how many vertices either draw
+has.** Which means the first draw never leaves the pipe: it is accepted, its fences land, and it is still in
+there when the next submission arrives. `fences 4/4` has never meant "the draw finished" — the project knew that
+— but this is the first measurement that says what it *does* mean: **accepted and never retired**.
+
+Three consequences, in order of how much they cost if ignored:
+
+1. **Every `changed 0` in this project is downstream of a hung pipe.** The first draw hangs, so no fragment can
+   reach the RB, so the target stays as the CPU filled it. The `changed 0` results are consistent with a hung
+   pipe and therefore say nothing about the RB, the target format, or the address. They were never evidence
+   about those, and the ladder's steps 1..N never executed at all — a second draw cannot run.
+2. **b346's conclusion is withdrawn.** The page draw's witness in b346 sampled `RBBM_STATUS` 120,000 times
+   during a `2/4` submission — a state in which the pipe is provably holding the previous draw, because that is
+   what makes the next one block — and `pipe_busy_or` was `0x00000` throughout, while the CP's own bits read
+   `0x04003`. So the four pipe bits are silent in a state where the pipe is definitely not idle. They are
+   **inert on a306**, and b346's "the pipe very probably never executes" is not supported. The bits are
+   withdrawn as an instrument; the CP bits remain valid.
+3. **The project finally has a signal that can say yes.** A second draw is a pipe-drain probe: if its `F2`
+   lands, the previous draw drained; if it blocks, the previous draw is still in the pipe. That is a binary,
+   per-boot, one-variable test for "did the draw retire", which is exactly what has been missing since 2c —
+   and unlike a pixel, it does not depend on the RB, the target or the format being right.
+
+#### b350: a defect found by comparing the two registers that must agree
+
+The pipe hangs on the first draw. The first thing to do with a new instrument is point it at the most likely
+cause, and that turned out to be findable without a boot.
+
+`SP_VS_CTRL_REG1.INITIALOUTSTANDING` (bits 24:30) was **0**. fd3 sets it to `vp->total_in`
+(`fd3_program.c:226`), and `total_in` is the number of input *components* the vertex shader reads —
+`total_in += util_bitcount(vp->inputs[i].compmask)` (`fd3_emit.c:434`). The same count is what
+`VFD_CONTROL_0.TOTALATTRTOVS` is set from (`fd3_emit.c:472`), and this driver's `VFD_CONTROL_0` has said **1**
+(`0x08480001`) since 2c.
+
+So two registers that describe the same handshake disagreed: the vertex fetch had one input component to
+deliver, and the shader processor was told zero were outstanding. That is the shape of a pipe that never
+finishes — a producer with something to hand over, a consumer with no slot to receive it in, and no progress
+possible on either side. It is also exactly what a 1-vertex draw has looked like since 2c: accepted by the CP,
+`fences 4/4`, no fragment, and (b349) still in the pipe when the next submission arrives.
+
+Two sites wrote it — the 2b upload (`OP2GPU8916.cpp`, the `v[3]` at `SP_VS_CTRL_REG0`) and
+`op2_c3_shader_bind()` — and both are fixed with `A306_VS_TOTAL_IN = 1`, the component count the VFD decode
+already advertises (`WRITEMASK 1`, r0.x). Nothing else changes.
+
+The boot is the drain probe: two submissions, both 1 vertex, both with identical state; run 0 is the draw, run 1
+is the probe.
+
+- **run 1 lands `4/4`.** The pipe drained draw 0. The input handshake was the hang, the vertex path is alive, and
+  the remaining question is why no fragment reaches the RB — a much smaller question, and the first one this
+  project has been able to ask with a pipe that completes.
+- **run 1 stops at `F2`.** The handshake was not it, and the probe reproduces b349's `2/4` exactly. The witness
+  sample then reports whether anything besides the CP's own bits moved.
+
+The witness is taken in the *blocked* state (2,000 CPU reads of `RBBM_STATUS`, no packets, no delays) rather than
+during a healthy draw, because b349 established that this is a state where the pipe provably holds work. Its
+`pipe_busy_or` is expected to be `0x00000`, and it is logged beside the fence count rather than remembered from
+b346.
+
+One correction to the record while it is fresh: the previous draft of this section proposed testing
+`A306_D4_BIND_IN_DRAW` with the probe. That was wrong and would have cost a boot to learn nothing — **b344
+already ran that configuration and got `fences 2/4`, with `F2` missing on the *first* draw**. A bind inside the
+drawing submission blocks before the draw, so it cannot answer a question about whether a draw drains.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
