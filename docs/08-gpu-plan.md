@@ -4056,3 +4056,42 @@ rasterisation, and a sharper image because the downscale becomes 1.56× instead 
 | `AGXMetalA8` (the driver) | `dyld_shared_cache_arm64` | inside a 1.28 GB cache |
 | `IOAcceleratorFamily2`, `IOSurface`, `AGXAccelerator` | prelinked into `kernelcache.release.iphone7` (14 MB, in the IPSW) — **we load no kexts** | — |
 | `/System/Library/Extensions` on the volume | 14 entries total | — |
+
+---
+
+## MILESTONE — b386: the RB writes colour to system memory
+
+**Result.** The Adreno 306 render backend stores fragments to a system-memory render target.
+`changed 4097` dwords into a 64×64 RGBA8 target (4,096 pixels + the CP control dword), first
+`+0 = 0x00ff0000`, `outside 0`, fences 4/4, `me=0`, `fault=0`, SMMU clean, no panic.
+
+```
+b386 point draw, first submission: DEST 0x91b7e000 (reg 0x48dbf000), 1024 auto-indexed
+    points via the VS, ladder OFF, scan 128 KiB, control 0xdeadbe01 at +49152
+SAMPLE counters: written 8/16 first +0=0x0010c000
+WIDE draw into 0x91b7e000: fences 4/4 window changed 4097 first +0=0x00ff0000 outside 0
+THE RB WROTE -- 4097 dwords in the window (first +0=0x00ff0000) and 0 outside it
+```
+
+**What was wrong, and it was never the store.** Two things, both required:
+
+| | |
+|---|---|
+| **The immediate rectlist makes no fragments.** | `DI_PT_RECTLIST` + `DI_SRC_SEL_IMMEDIATE`, the draw this driver called "the one that needs no vertex shader", wrote the sample counter and every written dword was **zero** (b385). b362, b383 and b384 all used it and all reported `changed 0` — those were empty draws, not failed stores. |
+| **A 1024-point ladder ahead of the page draw broke it.** | b380 and b382 used the *same point draw* as the page draw and were silent; the only material difference from b386 is that they ran it as submission two, behind the ladder. |
+
+**Rules that follow.**
+
+- **A 4/4 fence says the CP walked past the draw packet. It says nothing about pixels.** Never read a
+  fence as evidence about rasterisation.
+- **The page draw must use the point draw** — `CP_DRAW_INDX`, auto-indexed, vertex placed by the shader
+  from constants. The rectlist is not usable as an instrument until its silence is explained.
+- **`A306_D4_RUN_LADDER` stays 0.** One trustworthy submission per boot, and it must be the one being
+  measured.
+- **`BUF_BASE` packed is confirmed:** `(addr>>5)<<4`. `0x91b7e000` → `0x48dbf000`, write landed at `+0`.
+- **Sysmem via `GMEM_BYPASS=1` is the correct configuration.** No GMEM allocation, no resolve pass.
+  The GMEM + `RB_COPY_RESOLVE` hypothesis is dead; `A306_D4_RESOLVE_PASS` has no purpose.
+
+**Open.** The stored value is `0x00ff0000` where `A306_TGT_RED` is `0xff0000ff` — the write is complete
+and correctly placed, but the channel order does not match the constant. That is `COLOR_SWAP` in
+`RB_MRT[0].BUF_INFO` (bits 10..11, currently 0 = WZYX), not a store question.
