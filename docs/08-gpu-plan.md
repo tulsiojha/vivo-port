@@ -3879,6 +3879,44 @@ The rule it encodes is the one b328/b337/b339/b367 kept charging for: **there is
 
 The guard fires on rows two and three, so in the worst case this boot is an experiment that reports its own failure and returns — not a loop. Two boots must agree.
 
+#### b372 result: the pipe drains at 1,024 — and "never drains" was a window, not a deadlock
+
+Row one fired, on seven GPU runs across four boots and a 90 s ring replay, byte-identical every time:
+
+```
+step 0/1 b348: calibration into the ladder buffer: idle=1 at=98 rptr 98->216 wptr=216 w=118 fences 4/4 changed 0 red -1
+step 0: fault=0x00000000 int0=0x00000000 ahb=0x0000009c rbbm=0x80004001 me=0x00000000
+step 0: 4/4 -- the draw retired
+page draw into 0x91ce9400 (status page): idle=1 at=216 rptr 216->334 fences 4/4 changed 0 first 4294967295=0x00000000 red -1, predicted dw 0
+```
+
+`fences 4/4`, `fault=0`, `int0=0`, `me=0`. **1,024 points retires.** The guard never fired, because nothing wedged — so this boot also measures the page draw, and it retires `4/4` too. And boot 1 reaches `Waiting on <dict …Apple`, the root-media wait, which is the whole point of the build: **the image boots.**
+
+The witness is what makes it more than a pass:
+
+```
+b367 witness: dw48 52 samples, firstPipe=0 lastChange=51 all_or=0xf5efc003
+              pipe15_18=0xf front19_29=0x42d cp=0x4003 gpu_busy31=1
+```
+
+52 samples at one read per millisecond is **52 ms of draw**, and `lastChange=51` — the register was still changing at the last sample before the fence landed — means the pipe was **crawling, not stuck**. Every block asserted, exactly as b368 saw, and then it finished.
+
+That re-reads b368, and the arithmetic is the whole argument:
+
+| points | pipe time | source |
+|---|---|---|
+| 1 | retires, `4/4` | b366/b372 page draw |
+| 1,024 | **~52 ms** | b372, `iter=52`, `lastChange=51` |
+| 65,536 | **~3.3 s** at the same 51 µs/point | extrapolation, *not measured* |
+
+b368's witness waited **300 ms**. At 51 µs per point that is 11% of the way through a 65,536-point draw, so `F3` could not have landed whatever the pipe did. **"The pipe never drains" is withdrawn** — it was never a deadlock, it was a timeout shorter than the work. The supporting evidence is that b368's page draw, submitted behind the still-busy 65k draw, went `0/4` with `rptr 216->304`: that is a CP that has not finished the previous batch, not a CP that is parked.
+
+The pre-registered reading of row one stands and is now the working hypothesis: **the fault is a limit or a throughput figure, not an ordering dependency.**
+
+This also explains, without any new mechanism, why every timestamp experiment hung and why removing the timestamps "fixed" it: `CACHE_FLUSH_TS` waits for a drain, a 65k draw needs seconds, and a one-vertex draw needs microseconds.
+
+**What it does not explain is the original bug, and now the question is sharp.** At 1,024 points the pipe rasterises 4,092 px per point — 4.19 M fragments in 52 ms — and the 64 KiB pattern-filled target records `changed 0`, and the status page records `changed 0`. Four million fragments and not one dword. So the RB is definitively not writing at `BUF_BASE`, and the next experiment is the RB's write path: `RB_RENDER_CONTROL.ENABLE_GMEM` (bit 13, set by fd3 at `fd3_gmem.c:420,902,966` and **never by this driver**), the MRT format, and `RB_MRT[0].BUF_INFO`.
+
 
 
 ## Why this matters beyond speed
