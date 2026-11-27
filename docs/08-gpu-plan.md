@@ -3648,6 +3648,173 @@ and the read at **`0x0c07` resets the SoC** — so it can never reach the `0x200
 boot that dies in `hwInit` cannot report whether the ME retires `CP_ME_INIT`. The range resumes above `0x0c07`,
 or at `0x2000` alone, in a boot of its own.
 
+#### b366 result: the block takes writes — b361's write landed, and one of my probe pairs was still ill-formed
+
+Two boots, byte-identical output. Passes 0 and 1 each landed `4/4` with `me=0x00000000`, `rptr 98→122→146`,
+`w=24` — so the CP walked every dword of each stream and the readbacks were taken behind a committed fence.
+
+```
+b366 A CP_SCRATCH_REG0   (0x0578) = 0x00000000 wrote 0xa5a50001 NO
+b366 A RB_MODE_CONTROL   (0x20c0) = 0x00008080 wrote 0x00008080 OK
+b366 A GRAS_SC_CONTROL   (0x2072) = 0x00000010 wrote 0x00000010 OK
+b366 A PC_PRIM_VTX_CNTL  (0x21ec) = 0x00000240 wrote 0x00000240 OK
+b366 A RB_MRT0.BUF_BASE  (0x20c6) = 0x12340000 wrote 0x12340000 OK
+b366 B CP_SCRATCH_REG0   (0x0578) = 0x00000000 wrote 0xa5a50002 NO
+b366 B RB_MODE_CONTROL   (0x20c0) = 0x00008080 wrote 0x00008081 NO
+b366 B GRAS_SC_CONTROL   (0x2072) = 0x00000100 wrote 0x00000100 OK
+b366 B PC_PRIM_VTX_CNTL  (0x21ec) = 0x00000000 wrote 0x00000000 OK
+b366 B RB_MRT0.BUF_BASE  (0x20c6) = 0x00001230 wrote 0x00001234 NO
+```
+
+**The pre-registered branch that fired:** `GRAS_SC_CONTROL` reads back `0x10` and `0x100` — two values in two
+different defined fields, each returned exactly. The register takes writes, **b361's write of `0` landed, and
+`RENDER_MODE` is genuinely not the fault.** That branch also predicted where the search goes next, and it is
+right: the question is no longer "is the RB configured correctly" but "what feeds GRAS".
+
+**This is the first time this project has ever read back a 3D register.** Every register comparison in this
+file up to now compared our *intent* with fd3's *intent* — two source files, no silicon. For the block that
+matters, that gap is now closed, and the closed loop is the reason the b366 conclusion is quotable:
+
+| evidence | why a stale or stuck read cannot fake it |
+|---|---|
+| `GRAS_SC_CONTROL` `0x10` **and** `0x100` | two values in disjoint fields, both exact. A read that echoed one value, or a masked read, cannot return both. |
+| `PC_PRIM_VTX_CNTL` `0x240` **and** `0x0000` | same shape: `0x240` is bits 6 and 9, inside `POLYMODE_FRONT_PTYPE`/`POLYMODE_BACK_PTYPE` (5..7, 8..10) |
+| `RB_MRT0.BUF_BASE` `0x12340000` exact, then `0x00001234` → **`0x00001230`** | the `low=4` mask. A register cannot drop exactly the low nibble of a value it never received. This is the strongest single line in the block. |
+| `RB_MODE_CONTROL` `0x8080` and `0x0000` (b365) | `GMEM_BYPASS` bit 7 set and clear, both exact |
+
+**Anomaly 1, and it is my error again: `RB_MODE_CONTROL` bit 0 does not exist.** `a3xx.xml` gives that register
+`GMEM_BYPASS` at 7, `RENDER_MODE` 8..10, `MRT` 12..13, `MARB_CACHE_SPLIT_MODE` 15, `PACKER_TIMER_ENABLE` 16 —
+**nothing below bit 7**. So `0x8081` sets an undefined bit and reads back `0x8080`, which is the hardware being
+correct and my "positive control" being worthless. It is the same mistake as b365's `GRAS_SC_CONTROL` values:
+a probe value that lands outside every defined field tests nothing. b366 needed no new positive control —
+b365's `0x8080`/`0x0000` pair already was one, and it passed.
+
+**Anomaly 2, and it is not closed: `CP_SCRATCH_REG0` reads `0` after both writes, from a ring.** This is the
+one probe in the batch that was supposed to be the control, and it is the only one that failed. It is not the
+register and it is not the readback:
+
+- `C4` writes it **from the CPU** with `0xa5a5c3c3` and reads that back — `control CP_SCRATCH_REG0 read back a
+  full 32-bit value`.
+- `C2` writes it **from the ring**, at dword 0 of a freshly armed ring, with `0xc0ffee01` — `scratch=0xc0ffee01`.
+- `C3` writes it **from an indirect buffer** with `0xc3ffee03` — `scratch=0xc3ffee03`.
+
+So the address, the packet encoding and the CPU read are all proven. What is new in b366 is *position*: the write
+sits at **dword 98 of a ring that is already running**, after a `CP_ME_CNTL.HALT`, and it is the **first packet
+of the submission**. Every packet after it in the same stream executed. This file already has the precedent, in
+its own words (`op2_gpu_ring_append`, the b313 note): *"the first packet the CP executes after a rewind must be
+a type-0 register write, and that was bought with a 16-dword dead line, because a rewind made the fetcher
+prefetch a line that was then consumed without executing."* b366 is the first experiment that ever asked whether
+that first packet actually runs — and the answer is that it does not. Nothing was harmed because every stream
+here is built **primer-first** and the primer writes `0` to a register nobody reads.
+
+That is a hypothesis with a clean test, and it also matters on its own: **if the first packet of a mid-ring
+submission is silently dropped, then a stream whose first packet carries meaning loses it.** b367 asks it
+directly with two scratch writes back to back — the readback names which one ran.
+
+**What b366 changes for everything after it.** Three consequences, in order of importance:
+
+1. The 3D block accepts configuration writes and the CPU can see what it holds. **Every register conclusion from
+   here on can be checked against silicon instead of against fd3's source**, and any future "we set X" is a
+   claim that now costs one probe.
+2. `RENDER_MODE` is off the suspect list for good, and with it the whole "which pass are we in" family.
+3. The remaining question is upstream of the RB. b346's witness said `pipe_busy_or=0x00000` over 120,000 samples
+   — but that OR is over **bits 15..18 only** (`VBIF`, `TSE`, `RAS`, `RB`), i.e. the *back* of the pipe. The
+   instrument was blind exactly where the fault is. `RBBM_STATUS` also carries `PC_DCALL_BUSY`(19),
+   `PC_VSD_BUSY`(20), `VFD_BUSY`(21), `VPC_BUSY`(22), `SP_BUSY`(24), `HLSQ_BUSY`(29) and `GPU_BUSY`(31), and
+   none of them has ever been sampled.
+
+#### b367: the full-width witness, and the packet that ran
+
+b366 left two things open. The control failed (`CP_SCRATCH_REG0` read `0` from the ring), and the
+witness that says "the pipe never ran" is an OR over `RBBM_STATUS` bits **15..18** only — `VBIF`, `TSE`,
+`RAS`, `RB`, the *back* of the pipe. A primitive that is never assembled never reaches them, so that OR
+cannot separate "the RB is misconfigured" from "the primitive died at PC or VFD". `a3xx.xml` (`RBBM_STATUS`,
+offset `0x0030`) also carries `PC_DCALL_BUSY`(19), `PC_VSD_BUSY`(20), `VFD_BUSY`(21), `VPC_BUSY`(22),
+`UCHE_BUSY`(23), `SP_BUSY`(24), `TPL1_BUSY`(25), `MARB_BUSY`(26), `VSC_BUSY`(27), `ARB_BUSY`(28),
+`HLSQ_BUSY`(29), `GPU_BUSY_NOHC`(30) and `GPU_BUSY`(31). Not one had ever been sampled.
+
+| question | shape | what answers it |
+|---|---|---|
+| did the primitive get built? | OR the whole register across every sample inside a draw | `GPU_BUSY`(31) is the instrument's own control: a draw is by definition busy |
+| which packet ran? | write `SCRATCH_REG1` then `SCRATCH_REG0`, read both; two passes with the positions exchanged | one write per register, so each readback names exactly one packet |
+
+#### b367 result: the first-packet story is false, and the probe cost the boot
+
+Four driver inits, all byte-identical:
+
+```
+b367: pre: REG0=0x00000000 REG1=0x00000000
+b367 pass 0: fences 4/4 rptr 98  w=18 me=0x00000000
+b367 pass 0: pkt0 -> REG0x0579 = 0xdead0001   pkt1 -> REG0x0578 = 0xa5a50002
+b367 pass 0: read REG0 = 0xa5a50002  REG1 = 0xdead0001  -> pkt0 ran and pkt1 ran
+b367 pass 1: fences 4/4 rptr 116 w=18 me=0x00000000
+b367 pass 1: pkt0 -> REG0x0578 = 0xbeef0001   pkt1 -> REG0x0579 = 0xcafe0002
+b367 pass 1: read REG0 = 0xa5a50002  REG1 = 0xcafe0002  -> PKT0 DID NOT RUN, pkt1 did
+```
+
+**Pass 0 executed its first packet. Pass 1 did not.** The hypothesis b366 suggested — that the first packet
+of a mid-ring submission is consumed without executing, the b313 note — predicts the same behaviour in both
+passes and is therefore **false as stated**. The two passes differ in the register written first and in the
+ring offset (`98` versus `116`), and nothing here separates those. So the probe is not a control, it explains
+nothing about b366, and it is switched off.
+
+**It also broke the boot, and that is the more important result.** The page draw — unchanged code, unchanged
+stream, one point — went from `fences 4/4` in b366 to:
+
+```
+b367 page draw: idle=1 at=134 rptr 134->176 fences 0/4 changed 0
+```
+
+`rptr` advanced by **42 dwords** out of the stream's 118 and then stopped, `me=0x00000000`, `fences 0/4` —
+not even `F0`, the primer fence two packets in, landed. That is b285's signature exactly: **the PFP fetches
+and the ME executes nothing.** The 42 is therefore not a packet boundary; it is how far the fetcher ran ahead
+before stalling. The kernel then reset four times in 30 s (four `before: CP_ME_CNTL=0x50000000` lines), and
+the device left USB. Two extra submissions before the draw were enough to do it.
+
+That is the third independent confirmation of the rule this file already carries — **one trustworthy
+submission per boot** — and it now has a cost attached: b367 spent a boot and produced one falsified
+hypothesis. The lesson is not "probe less", it is that **a probe which adds submissions is competing with
+the measurement for the one submission that can be trusted.** Every probe from here belongs *inside* the
+draw stream, the way b364's target write did, or it belongs in a boot of its own.
+
+**What the witness read, and why it cannot be used as the answer.** 120,000 samples, the full outer loop
+with no early exit — i.e. the fence never landed:
+
+```
+b367 witness: 120000 samples, all_or=0x80004001 pipe15_18=0x0 front19_29=0x0 cp=0x4001 gpu_busy31=1
+b367 witness blocks: VBIF=0 TSE=0 RAS=0 RB=0 PCdc=0 PCvsd=0 VFD=0 VPC=0 UCHE=0 SP=0 TPL1=0 MARB=0 VSC=0 ARB=0 HLSQ=0
+```
+
+`GPU_BUSY`(31) and `CP_NRT_BUSY`(14) both assert, so the instrument is alive and the GPU knows it is busy.
+But **this is a hung submission, not a draw**: the ME stopped executing partway through, so silence from
+`VFD`/`RAS`/`RB` says nothing about whether a *completed* draw would have used them. This is precisely the
+ambiguity b350/b358 identified — "a blocked submission is a state in which the pipe is provably holding
+work, so silence here is not 'the pipe is idle'" — and it cuts the other way too: if the ME never dispatched
+the draw, the pipe genuinely was idle and silence is correct. b367 cannot tell which.
+
+**One thing it does settle.** The four bits b346 used are not inert: the very first `RBBM_STATUS` read of
+every boot is `0xc0008001`, which has `VBIF_BUSY`(15) set. So `pipe_busy_or == 0` during a draw is a
+meaningful zero, not a dead field. That was b347's question, and it was answered by accident in a line this
+file has printed for sixty boots.
+
+#### b368: the witness on a draw that lasts long enough to see
+
+The witness has never been taken across a draw big enough for its window. The page draw is **one point** —
+microseconds — so even a healthy run gives 400 samples of nothing. The ladder's step draws
+`A306_D4_MANY_POINTS` = **65,536 points**, which b357 measured as real work, and `op2_c3_sysmem_run` takes
+the witness on exactly that fence.
+
+| outcome | reading |
+|---|---|
+| `VFD`/`VPC`/`PC`/`HLSQ`/`SP` assert, `RB`/`TSE`/`RAS` do not | the front end runs and the primitive dies between VPC and GRAS — the fault is `GRAS_SC`/`GRAS_SU` setup, and the vertex path is exonerated |
+| everything asserts, `RB` included | the whole pipe runs, so `changed 0` is the RB's *write* path, not a missing primitive |
+| only CP bits (0,1,2,14,31) | the CP accepts the draw and nothing behind it starts — the CP-to-VFD handover, which no experiment has touched |
+| `GPU_BUSY`(31) never set | the instrument is blind on this part and every reading is withdrawn |
+
+b367 is off and the ladder is on, so the boot is the canary, the step, and the page draw — the page draw
+back at submission three, where b342 put it. Two boots must agree, and the step's own scan is reported in
+the same boot so "the pipe ran" and "the target changed" stay separable.
+
 
 ## Why this matters beyond speed
 Our own driver says it:
