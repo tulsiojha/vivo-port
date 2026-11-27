@@ -3917,6 +3917,41 @@ This also explains, without any new mechanism, why every timestamp experiment hu
 
 **What it does not explain is the original bug, and now the question is sharp.** At 1,024 points the pipe rasterises 4,092 px per point — 4.19 M fragments in 52 ms — and the 64 KiB pattern-filled target records `changed 0`, and the status page records `changed 0`. Four million fragments and not one dword. So the RB is definitively not writing at `BUF_BASE`, and the next experiment is the RB's write path: `RB_RENDER_CONTROL.ENABLE_GMEM` (bit 13, set by fd3 at `fd3_gmem.c:420,902,966` and **never by this driver**), the MRT format, and `RB_MRT[0].BUF_INFO`.
 
+#### b372 addendum: the RB state is *correct*, and that closes the whole branch
+
+Before spending a boot on the RB, the driver's sysmem setup was diffed against the reference function that does the same job — `fd3_emit_sysmem_prep` (`fd3_gmem.c:719`), whose comment is literally *"for rendering directly to system memory"*. Field for field:
+
+| what | fd3_emit_sysmem_prep | this driver |
+|---|---|---|
+| `RB_FRAME_BUFFER_DIMENSION` | `WIDTH(pfb->width) \| HEIGHT(pfb->height)` | `64 \| (64<<14)` ✓ |
+| `RB_MRT[i].BUF_INFO` | `FORMAT \| TILE_MODE \| PITCH(stride) \| SWAP` with `tile_mode = LINEAR` when `bin_w == 0` | `8 \| 0<<6 \| (256>>5)<<17`, tile 0 = LINEAR ✓ |
+| `RB_MRT[i].BUF_BASE` | `OUT_RELOCW` — the **raw** address | raw ✓ (b366 read it back exact) |
+| `RB_WINDOW_OFFSET` | `X(0) \| Y(0)` | `0` at `0x210e` ✓ |
+| `GRAS_SC_SCREEN_SCISSOR` | `TL(0,0)`, `BR(w-1, h-1)` | `0,0..63,63` ✓ |
+| `RB_MODE_CONTROL` | `RENDER_MODE(RB_RENDERING_PASS) \| GMEM_BYPASS \| MARB_CACHE_SPLIT_MODE \| MRT(n-1)` | `0x8080` ✓ |
+| `RB_RENDER_CONTROL` | `patch_rbrc(BIN_WIDTH(pitch))` — no `ENABLE_GMEM` | `BIN_WIDTH` only ✓ |
+| `GRAS_SC_CONTROL` | `RENDERING_PASS \| MSAA_ONE \| RASTER_MODE(0)` | `0` ✓ (`MSAA_ONE = 0`, `adreno_common.xml:311`) |
+
+Two of these were worth checking properly rather than assuming. **`GMEM_BYPASS` looked like a candidate** — fd3 sets it in exactly one place, `fd3_emit_sysmem_prep:755`, and it is *not* an accident: sysmem rendering is a real, supported path and this driver matches it. And **`ENABLE_GMEM`** is set by fd3 only on the GMEM path (`:410`, `:889`, `:953`); the sysmem path reaches `patch_rbrc` with a base value of `zsa->rb_render_control | blend->rb_render_control` (`fd3_emit.c:503`) which is 0 for ZSA-off/no-blend, so the final value has no `ENABLE_GMEM`. Leaving it clear is correct. Both hypotheses are dead, and they died from the reference rather than from a boot.
+
+Also closed on the way: `RB_MRT[0].CONTROL` is already `ROP_COPY(12) | COMPONENT_ENABLE(0xf)`; `RB_DEPTH_CONTROL = 0` really is "test off" (`Z_TEST_ENABLE` is bit 1, active high, `a3xx.xml:975`); `RB_MSAA_CONTROL` = `DISABLE | SAMPLE_MASK(0xffff)`; `SP_FS_IMAGE_OUTPUT_REG` (0x22f4) and `SP_FS_MRT[0]` (0x22f0) are both written.
+
+**So the RB is not misconfigured.** Every documented field in the fragment's path to memory matches the reference, and the target is valid, pattern-filled memory inside its own allocation (`A306_D4_PAGE_BYTES` is 1024, so the page draw's target at dword 256 and its 768-dword scan both sit inside the single status page). The fault is either upstream of the RB write stage or in state the XML does not document.
+
+#### b373: the point size becomes a clock
+
+The 4,092-pixel point was chosen by b361 to rule out coverage, and it did. But b361 had no clock, so `changed 0` read identically for two very different worlds: the pipe rasterised 4.19 M fragments and dropped them, or it never expanded a point into a pixel. **b372 supplied the clock** — the witness breaks on the fence and reports its sample index at one sample per millisecond, so the draw's duration is now measurable.
+
+`GRAS_SU_POINT_SIZE` 4092 px → **1.0 px** (`0x10`, `fixed radix=4`). Same 1,024 points, same state, same target; the points cover 1,024 pixels instead of 4,194,304.
+
+| witness `iter` | reading |
+|---|---|
+| ~52 again | the cost is per **point**, not per pixel. 51 µs is spent on each point without producing a fragment, so the point is never expanded and the fault is in **GRAS**, upstream of the RB. Every RB experiment was asking the wrong block. |
+| ~1 | the cost was the fragments, so fragments **are** produced. The RB receives them, is configured exactly as the reference configures it, and writes none — which moves the question to the FS output path. |
+| a pixel appears | first pixel in the project's history, and the 4092 px point was itself the fault. |
+
+One variable, and all three branches are actionable. The sample count is printed before `changed` is scanned, so the timing branch is read first. Two boots must agree.
+
 
 
 ## Why this matters beyond speed
