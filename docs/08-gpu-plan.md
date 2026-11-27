@@ -3991,6 +3991,15 @@ The draw goes back to 4,092 px, because maximum fragment count is what produced 
 
 Two boots must agree. The guard stays, so a wedged rung still cannot cascade.
 
+#### b374 result (first attempt): no verdict line, and the instrument could not say why
+
+The wide buffer allocated and filled (`wide target 0x91d4e000, 4096 KiB, base at +65536, filled 0xa5a5a5a5`), the ladder step retired `4/4` with the witness at **51 samples** — consistent with b372's 52, so the 4092 px point was really back — and then **no `WIDE draw into` line**, in the live capture or the ring replay.
+
+That is not a result. The verdict line sat *after* a 1M-dword scan, so two very different things produce it identically: the second submission wedged, or the scan outlasted the boot window. **One failure mode wearing two meanings is this file's oldest mistake, and this time it was my instrument's.**
+
+`b374b` fixes both halves: the wide draw goes back to **1 index** — a single 4092 px point already writes 16 KiB, 4,096× more than a 64 KiB scan needs, so 1,024 indices bought nothing and risked the submission that has failed every time since b367 — and it logs `wide draw: submitting` **before** the submission and `wide draw: fences N/4` **immediately after** it, so the next boot separates wedge from slow scan directly.
+
+
 
 
 ## Why this matters beyond speed
