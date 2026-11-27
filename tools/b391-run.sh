@@ -101,6 +101,45 @@ flash_boot() {
 
 SHOW='b391 [0-9]* points\|b391 row\|wide draw: fences\|WIDE draw into\|WIDE CONTROL MISSING\|THE RB WROTE\|nothing was written\|SAMPLE counters\|SAMPLE raw\|sample counter\|FRAGMENTS REACHED\|the sample counter ran and read ZERO\|ZPASS_DONE did not write\|4/4 -- the draw\|WEDGED at step\|nothing after step\|Waiting on <dict'
 
+preflight() {
+    local img="$1" bad=0 dump=/tmp/b391-preflight.strings
+
+    strings -a "$img" > "$dump" 2>/dev/null
+    if [[ ! -s "$dump" ]]; then
+        echo "!! could not read $img"; return 1
+    fi
+
+    if ! grep -q "op2_gpu=6143" "$dump"; then
+        echo "!! $img does NOT carry op2_gpu=6143."
+        echo "   The first b391 attempt shipped the default op2_gpu=1, booted stage A"
+        echo "   only, and produced zero C3Y lines in 100 s of capture. Rebuild with:"
+        echo "     BASE_CMDLINE=\"... op2_gpu=6143\" MAXBOOT1=300 DEADLINE1=280 ./tools/mkimages.sh"
+        bad=1
+    fi
+    if ! grep -q "b391" "$dump"; then
+        echo "!! $img does NOT carry the b391 strings -- stale package."
+        bad=1
+    fi
+    if ! grep -q "op2_maxboot=300" "$dump"; then
+        echo "!! $img does NOT carry op2_maxboot=300 -- the cycle will not finish"
+        echo "   inside the host's fastboot wait (b336's lesson, one layer out)."
+        bad=1
+    fi
+    return $bad
+}
+
+if ! preflight out/b391-b1.img; then
+    echo "!! preflight failed -- not flashing a known-wrong image"; exit 2
+fi
+echo "    preflight: op2_gpu=6143, op2_maxboot=300, b391 strings all present"
+
+echo "=== waiting for fastboot (up to ${WAIT_SECS:-900}s) ==="
+if ! wait_fastboot "${WAIT_SECS:-900}"; then
+    echo "!! no fastboot after ${WAIT_SECS:-900}s -- nothing flashed, nothing captured"
+    exit 2
+fi
+echo "    fastboot is up"
+
 echo "=== boot 1: flash b391, live capture ${LIVE_SECS}s ==="
 if ! flash_boot out/b391-b1.img; then
     echo "!! could not flash - NOT capturing (a stale ring would lie)"; exit 2
