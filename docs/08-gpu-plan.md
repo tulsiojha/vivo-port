@@ -3063,6 +3063,142 @@ target result can be read, and it is the first wrong field in the block that is 
 | the target stays 0 | the fragment dies before the RB even with a correct ROP. Next suspects, in order: `GRAS_CL_VPORT`/scissor/point size, then the FS output mapping. |
 
 
+#### b358 result: three clean boots out of four, and `changed 0` again
+
+`MRT0_CONTROL` now reads `0x0f000c00` (`ROP_CODE` 12, `COMPONENT_ENABLE` 0xf) and the target is still
+`changed 0 red -1`. The vertex cost reproduces b357 to within 2 ticks, so the boot is measuring the same pipe:
+
+```
+b358  boot 2:  237 / 2214 / 131231   ticks for 1 / 1,024 / 65,536 vertices
+b358b boot 1:  237 / 2209 / 131227
+```
+
+**Boot 1 of the first run disagreed with everything and is recorded as unexplained, not as a result.** It reported
+`fences 2/4` on run 0 and `0/4` on runs 1-2, `rptr 197->197`, `CP_ME_CNTL 0x00000000`, `RBBM_STATUS 0xe0004003`,
+`ahb=0x0000009c`, and a 988-line log. Rather than draw a conclusion from a boot that failed differently from its
+own sibling, the identical image was re-run as `b358b`, which produced two clean boots. So b358 is **3 clean boots
+out of 4**, and the fourth is a submit-path failure with the shape of b328/b337/b339: the CP did not consume the
+stream, and nothing about the draw can be read from it.
+
+#### b359: `RB_MRT[0].BUF_BASE` — the one field chosen by reading mesa instead of measuring hardware
+
+Every other register in this driver was settled by measurement or by a field table. One was not:
+
+```xml
+<reg32 offset="0x2" name="BUF_BASE">
+    <doc>offset into GMEM (or system memory address in bypass mode)</doc>
+    <bitfield name="COLOR_BUF_BASE" low="4" high="31" shr="5" type="hex"/>
+</reg32>
+```
+
+`low=4 high=31 shr=5` reads as `reg = (addr >> 5) << 4`, which for a 32-byte-aligned target is `addr / 2`. The
+driver has written the **raw** address since b340, and the ledger says why: fd3's sysmem path uses
+`OUT_RELOC(ring, rsc->bo, offset, 0, -1)` (`fd3_gmem.c:118`) rather than the packing macro its binning path uses
+(`fd3_gmem.c:114`). docs/08 recorded that as *"settled, and not by argument"* — and that phrase is the problem.
+It was settled by reading which macro fd3 uses, not by observing what the hardware does with the register.
+
+If the field is packed, a raw write is decoded as `(reg >> 4) << 5` = **`addr * 2`**. The RB then writes four
+bytes per pixel into memory nobody scans, at a 32-bit-truncated address that is still inside RAM (for
+`tgtPhys = 0x91b2xxxx` the doubled address is `0x2365xxxx`, about 593 MB), with no fault, no bus error, and four
+landed fences. **That is precisely what `changed 0` has looked like for forty boots**, and it is the only failure
+mode left that explains all of it at once: the draw retires, 65,536 vertices cost 570x one vertex (b357), and the
+state matches fd3 field for field (b352-b358).
+
+Three submissions, one point each, same state, one field different, and **each run re-fills the window and scans
+it itself** so that two runs cannot be read as one shared silence:
+
+| run | `BUF_BASE` | everything else |
+|---|---|---|
+| 0 | packed, `(addr >> 5) << 4` | as b358 |
+| 1 | raw, `addr` | the b340-b358 control, in the same boot |
+| 2 | raw | + the fd3-completeness bundle |
+
+Run 2's bundle is three things at once and is deliberately **not** an attribution: `GRAS_SC_WINDOW_SCISSOR_TL/BR`
+(`0x2079`/`0x207a`, written by fd3 on every draw at `fd3_emit.c:671-675` and never by this driver) plus
+`RB_WINDOW_OFFSET` (`0x210e`), the two regid sentinels (`SP_FS_OUTPUT_REG.DEPTH_REGID` and `SP_FS_MRT[1..3]` set
+to `0xFC` = `regid(63,0)` = INVALID_REG instead of 0 = r0 — the third and fourth instance of the b333/b341
+mistake), and a 4092 px point so that "no fragment exists" and "the point was too small to cover a pixel" stop
+being the same reading.
+
+| outcome | reading |
+|---|---|
+| run 0 red at dw 0 | the field is packed and the RB has been writing at twice the target address since b340. Every `changed 0` in this project is explained, and the next boot is cleanup. |
+| run 1 red at dw 0 | the field is raw and b340 was right. The address is not the fault; the question returns to geometry, which run 2 bounds. |
+| neither, run 2 red | the fault is in the bundle — window scissor, the sentinels, or the point size. One more boot splits it. |
+| nothing red | all of the above are eliminated and the fragment dies before the RB sees it, in PA/SU primitive setup — the only block this file has not re-read. |
+
+The page draw is left at `step 1` (raw, 1.0 px, no bundle) on purpose: it is the cross-boot control, and if the
+address is the fault it should keep reporting `changed 0` while run 0 turns red.
+
+#### b359 result: all three runs silent, on both boots — four hypotheses gone in one boot
+
+```
+boot 1                                    boot 2 (ring replay)
+run 0  packed   4/4  f3-f2=233  changed 0  4/4  f3-f2=235  changed 0
+run 1  raw      4/4  f3-f2=132  changed 0  4/4  f3-f2=135  changed 0
+run 2  bundle   4/4  f3-f2=136  changed 0  4/4  f3-f2=133  changed 0
+page draw       4/4             changed 0  4/4             changed 0
+```
+
+Two boots, agreeing to 2 ticks. Read the runs in order:
+
+- **The address is not the fault.** If the field were packed, run 0 would have been the first write to a target in
+  the project's history. It was silent, so the packed encoding is not the right one — `b340`'s raw write stands,
+  and `OUT_RELOC(…, -1)` does emit what the field wants. That also means the RB has been writing to the address it
+  was given all along, which removes the one explanation that covered every observation at once.
+- **The window scissor is not what clips the fragment.** `0x2079`/`0x207a` written as `0,0..63,63` changed nothing.
+- **The regid sentinels are not what discards it.** `DEPTH_REGID` and `SP_FS_MRT[1..3]` at `0xFC` changed nothing.
+- **Coverage is not what it lacked.** A **4092 px** point at the centre of pixel 0 covers all 4,096 pixels of a
+  64×64 target. Nothing. A fragment that exists cannot miss that target; so either no fragment exists, or the RB
+  discards every one it is handed.
+
+Those last two are the whole remaining space, and they are not the same bug.
+
+#### b360: the clear-pass geometry — disable the transform and the divide
+
+fd3's clear pass is the one draw in fd3 that **cannot depend on a vertex shader**: it is a `RECTLIST` with
+immediate vertices, so its coordinates come from the packet. To make that work it configures the front end to
+stop transforming anything (`fd3_gmem.c:264-281`):
+
+```
+GRAS_CL_VPORT_XOFFSET 0.0f   XSCALE 1.0f   (likewise Y, Z)
+GRAS_CL_CLIP_CNTL = CLIP_DISABLE | ZFAR_CLIP_DISABLE | VP_CLIP_CODE_IGNORE
+                  | VP_XFORM_DISABLE | PERSP_DIVISION_DISABLE      = 0x003b0000
+```
+
+`GRAS_CL_CLIP_CNTL` (0x2040) had **never been written by this driver at all** — not by the C3 stream, not at
+init. Every draw this project has ever submitted ran with the hardware's reset value of it. The rest of that
+group is in the same position: `RB_DEPTH_CONTROL` (0x2100), `RB_STENCIL_CONTROL` (0x2104),
+`RB_STENCILREFMASK` (0x2108) and `RB_Z_CLAMP` (0x2114) are all written by fd3 on every batch and none of them
+has ever been written by the C3 stream. They are all 0 for a draw with no depth or stencil test, and this file
+has *assumed* they reset to 0 since b313. A reset value with `Z_TEST_ENABLE` set and `ZFUNC NEVER`, or a stencil
+`FUNC` of `NEVER`, kills every fragment at the RB while the draw still retires and the pipe still executes the
+vertices — from outside, indistinguishable from "no fragment ever arrived".
+
+b360 writes all five, and runs two geometries in one boot:
+
+| run | viewport | clip | point | vertex shader's c0 |
+|---|---|---|---|---|
+| 0 | 1:1, no transform | `0x003b0000`, divide off | 4092 px | `(0.5, 0.5, 0, 1)` |
+| 1 | 31.5 / 32, as since b325 | 0, transform on | 1.0 px | `(0.5, 0.5, 0, 1)` |
+
+c0 moves from `(-0.96875, -0.96875)` to `(0.5, 0.5)`, and that is not a second variable: `0.5` is the centre of
+pixel 0 with a 1:1 viewport, which is the same pixel `-0.96875` produced through the 31.5/32 transform. Through
+the *old* viewport the same `0.5` lands on pixel 47, still inside the target — so neither run depends on the
+other's arithmetic.
+
+Why this is the right question: `HPOS = (0,0,0,0)` is not a position, it is a discard, and it is exactly what the
+vertex shader produces if `c0` never reached the constant file. Every draw so far has depended on the clipper and
+the perspective divide turning a clip coordinate into a window coordinate. With `VP_XFORM_DISABLE` and
+`PERSP_DIVISION_DISABLE` the position is used directly, so `w` stops being able to kill the primitive.
+
+| outcome | reading |
+|---|---|
+| run 0 fills the target | the rasteriser and the RB accept fragments. The fault was upstream in the transform or the divide, i.e. in `c0`/the constant file or in the viewport path — and run 1's silence then localises it to the transform. |
+| run 0 silent, run 1 silent | a fragment with a window coordinate of `(0.5, 0.5)`, a 4092 px point, clipping off, depth and stencil explicitly off and a valid target still writes nothing. The RB is not receiving fragments at all, and the next subject is the primitive path — PA/SU — not the shader. |
+| run 1 red | the control is not a control: `(0.5, 0.5)` through 31.5/32 reaches the target, which would mean the *old* geometry worked and every earlier silent boot was silent for a different reason. |
+
+
 The b351 recon dump is switched off in the same commit (`A306_RUN_RECON 0`). Its first range begins at `0x0c00`
 and the read at **`0x0c07` resets the SoC** — so it can never reach the `0x2000` range it was written for, and a
 boot that dies in `hwInit` cannot report whether the ME retires `CP_ME_INIT`. The range resumes above `0x0c07`,
