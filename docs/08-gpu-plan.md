@@ -2414,6 +2414,84 @@ the same sampler attached.
 | stays 0 | the four pipe bits are inert on a306; the instrument is withdrawn and the question has to be asked another way |
 
 
+#### b347: the calibration measured its own bug, and is withdrawn
+
+b347 emitted 1,024 back-to-back `CP_MEM_WRITE` packets with the sampler attached. Both boots:
+
+```
+b347 calibration: 3084 dwords of CP_MEM_WRITE, no draw, no state (idle=1 at=93)
+b346 pipe witness: 120000 samples, pipe_busy_or=0x00000 cp_busy_or=0x04001
+b347 calibration: fences 0/4 rptr 93->128
+canary: idle=0 rptr 128->128 wptr=3182 fence=MISSING   me=0x20000000
+```
+
+`fences 0/4`, `rptr` advancing 35 dwords of 3,084, and an ME left **busy** with `fault=0`, `int0=0`, no
+protection status. The tempting reading — "the CP cannot take more than ~11 consecutive memory writes" — is
+wrong, and the arithmetic says so before the hardware does:
+
+- the status page is `IOMallocContiguous(PAGE_SIZE, ...)` (`OP2GPU8916.cpp:1492`) = 4,096 B = **1,024 dwords**;
+- the payload was written at `calibDw + i` with `calibDw = 1000` and `chunk = 1024`, i.e. dwords
+  **1000..2023**;
+- **1,000 of the 1,024 writes were past the end of the allocation.**
+
+So the stall is a write to memory this driver does not own. It is a bug in the experiment, not a fact about
+the CP, and it is recorded here as withdrawn rather than as a finding — both boots agreeing only means the bug
+was deterministic, which is exactly the trap b329 and b336 taught. It also cost the rest of that boot: the
+canary after it missed its fence and nothing else ran.
+
+#### b348: the same question, in bounds
+
+The payload moves into the **ladder buffer** — 64 KiB, and unused because the ladder is compiled out
+(`A306_D4_RUN_LADDER 0`), so dwords 1000..2023 of it belong to nobody else. Fences stay on the status page at
+80..83. b348 also counts how many of the 1,024 dwords hold their value afterwards, which separates "the stream
+ran" from "the stream stalled" without inferring either from `rptr`:
+
+| result | meaning |
+|---|---|
+| `wrote 1024`, `VBIF_BUSY` asserts | the bit works and the CP writes; b346's silence during a draw becomes evidence |
+| `wrote 1024`, `VBIF_BUSY` silent | 4 KiB of writes and the bit never moved — the four pipe bits are inert on a306, b346 is withdrawn, and fence **latency** is the next instrument |
+| `wrote 0`, `fences 0/4` | the stall is real; consecutive `CP_MEM_WRITE`s are the cause, which would also explain the missing fences in b328 and b339 |
+
+
+#### b348 result: the stall is real, and it is not the address
+
+```
+b348 calibration: 3084 dwords of CP_MEM_WRITE, no draw, no state (idle=1 at=93)
+b346 pipe witness: 120000 samples, pipe_busy_or=0x00000 cp_busy_or=0x04001
+b348 calibration: fences 0/4 rptr 93->128 wrote 0/1024 first gap 0
+canary: idle=0 rptr 128->128 wptr=3182 fence=MISSING   me=0x20000000
+```
+
+Identical to b347, on both boots, with the payload now entirely inside a 64 KiB buffer this driver owns. So
+b347's out-of-bounds address was **not** the cause: the stream stalls either way, and `wrote 0/1024 first gap
+0` says **not one** of the 1,024 writes landed, while `rptr` advanced 35 dwords.
+
+That combination is the informative part. `rptr 93 -> 128` is 35 dwords: eleven complete 3-dword packets plus
+the header of the twelfth. The CP **fetched** eleven packets and **executed none** — the first payload dword is
+still the `0xa5a5a5a5` pattern — and then stopped with `fault=0`, `int0=0`, no protection status, and
+`CP_ME_CNTL` reading `0x20000000` (BUSY, bit 29).
+
+So this is a fetch-side stall, not a write-queue one, and it is a hard constraint on every probe in this
+project rather than a fact about the pipe:
+
+- **a stream of ~3,000 dwords of nothing but `CP_MEM_WRITE` wedges the ME** — reproducibly, in two boots, with
+  the payload in two different buffers;
+- the 97-dword mixed stream of b345 (state, flush, wait, draw, fences) runs to `fences 4/4` on the same boot;
+- so the limit is not "how many packets" but what the stream is made of, and the practical rule is the one this
+  project already learned the hard way — **keep probes short and mixed, and never emit a long run of memory
+  writes to make an instrument visible**.
+
+That last point is what b347/b348 were trying to do, and it is now excluded as an approach: the instrument
+cannot be made "louder" by adding writes, because the writes are what stops the CP. The pipe-bit question
+therefore stays **open**, and b348's own branch table applies — `wrote 0` means nothing about `VBIF_BUSY` can be
+concluded either way.
+
+The next instrument has to cost nothing on the stream: **fence latency**. Time the fence for a 1-vertex draw
+against a 65,536-vertex draw. If the pipe processes vertices, the second is measurably slower; if it is not, the
+two are identical. That needs no packet, no counter and no bit that might be inert — the difference is its own
+control.
+
+
 ## Why this matters beyond speed
 Our own driver says it:
 
