@@ -3577,6 +3577,72 @@ probe cannot leave the stream's state changed for the next boot.
 
 Two boots must agree.
 
+#### b365 result: the readback is real, the block takes writes — and two of my probe values were worthless
+
+Both boots identical:
+
+```
+b365 pass 0 (probe A): fences 4/4 rptr 98  w=24 me=0x00000000
+b365 A CP_SCRATCH_REG0  (0x0578) = 0x00000000 wrote 0xa5a50001 NO
+b365 A RB_MODE_CONTROL  (0x20c0) = 0x00008080 wrote 0x00008080 OK
+b365 A GRAS_SC_CONTROL  (0x2072) = 0x00000000 wrote 0x00000005 NO
+b365 A PC_PRIM_VTX_CNTL (0x21ec) = 0x00000240 wrote 0x00000240 OK
+b365 A RB_MRT0.BUF_BASE (0x20c6) = 0x12340000 wrote 0x12340000 OK
+b365 pass 1 (probe B): fences 4/4 rptr 122 w=24 me=0x00000000
+b365 B CP_SCRATCH_REG0  (0x0578) = 0x00000000 wrote 0xa5a50002 NO
+b365 B RB_MODE_CONTROL  (0x20c0) = 0x00000000 wrote 0x00000000 OK
+b365 B GRAS_SC_CONTROL  (0x2072) = 0x00000000 wrote 0x0000000a NO
+b365 B PC_PRIM_VTX_CNTL (0x21ec) = 0x00000000 wrote 0x00000000 OK
+b365 B RB_MRT0.BUF_BASE (0x20c6) = 0x00001230 wrote 0x00001234 NO
+b365 pass 2 (restore): fences 4/4 rptr 146 w=24 me=0x00000000
+```
+
+**First: the readback path is real, and the proof is the one "NO".** `0x00001234` reads back as
+`0x00001230` — the low nibble dropped. That is `RB_MRT[0].BUF_BASE.COLOR_BUF_BASE` being `low=4` as the XML
+says, and it is a *genuine field mask*: a stub, a stuck register or a broken read cannot turn 0x1234 into
+0x1230. So a CPU read of a pipe-window register is safe (no reset), it returns what the hardware holds, and
+**every register comparison in this file stands**.
+
+**Second: the block is accepting writes.** `RB_MODE_CONTROL` reads back `0x8080` and `0x0000`,
+`PC_PRIM_VTX_CNTL` reads back `0x240` and `0x0000`, `RB_MRT0.BUF_BASE` reads back `0x12340000` exactly — each
+value in its own pass, so a stuck register could not pass both. The GRAS/RB block is live and configured. The
+"nothing is being accepted" branch of the pre-registration did **not** fire.
+
+**Third, and this is a defect of mine, not a finding: `GRAS_SC_CONTROL`'s probe values were worthless.**
+`GRAS_SC_CONTROL`'s defined fields begin at **bit 4** — `RENDER_MODE` 4..7, `MSAA_SAMPLES` 8..11,
+`RASTER_MODE` 12..15. The values I chose, `5` (`0b0101`) and `0xa` (`0b1010`), set only bits 0..3, so **every
+defined field is zero in both**. Reading back `0x00000000` is therefore *correct*, and says nothing about
+whether the register takes writes. The probe has to put bits in 4..15 to test anything.
+
+**Fourth: the control failed and that is not yet explained.** `CP_SCRATCH_REG0` reads `0` after both writes,
+even though the driver already relies on a type-0 write to that register inside an indirect buffer. The 3D
+results above do not depend on it — the nibble mask is stronger evidence of a real read than the control is of
+a fake one — but an unexplained control is a loose end and gets closed in b366.
+
+**Fifth, a new hardware fact worth keeping:** `RB_MRT[0].BUF_BASE` masks bits 0..3. That is consistent with
+`low=4 high=31 shr=5`, but it does **not** settle raw versus packed, because a 32-byte-aligned address already
+has bits 0..4 clear — both encodings survive the mask untouched and differ only above it. b359's packed/raw
+pair is still the only test of that, and it is still unreadable until a fragment exists.
+
+#### b366: give `GRAS_SC_CONTROL` a probe that can actually fail
+
+b361's run 0 wrote `GRAS_SC_CONTROL = 0`. That is a valid test *only if the write lands*, and b365 could not
+confirm the write lands because both of its values were zero in every defined field. So the register that was
+supposed to be the last word on "where do fragments go" is still untested.
+
+| register | probe A | probe B | what it tests |
+|---|---|---|---|
+| `GRAS_SC_CONTROL` 0x2072 | `0x00000010` (`RENDER_MODE` = 1 = `RB_TILING_PASS`) | `0x00000100` (`RASTER_MODE` = 1) | does the register accept writes at all, and does `RENDER_MODE` hold a non-zero value |
+| `CP_SCRATCH_REG0` 0x0578 | `0xa5a50001` | `0xa5a50002` | close the control, written from an **indirect buffer** this time, the way the driver already proves it works |
+| `RB_MODE_CONTROL` 0x20c0 | `0x00008080` | `0x00008081` | positive control: two values differing in one bit, so a masked read cannot pass both |
+
+| outcome | reading |
+|---|---|
+| `GRAS_SC_CONTROL` reads back `0x10` and `0x100` | the register takes writes, b361's write landed, and `RENDER_MODE` is genuinely not the fault. The search moves to what feeds GRAS. |
+| `GRAS_SC_CONTROL` reads back `0` for both | the register does not accept writes, **b361 was a no-op**, and `RENDER_MODE` returns to the suspect list with the write itself as the thing to fix. |
+
+Two boots must agree.
+
 The b351 recon dump is switched off in the same commit (`A306_RUN_RECON 0`). Its first range begins at `0x0c00`
 and the read at **`0x0c07` resets the SoC** — so it can never reach the `0x2000` range it was written for, and a
 boot that dies in `hwInit` cannot report whether the ME retires `CP_ME_INIT`. The range resumes above `0x0c07`,
