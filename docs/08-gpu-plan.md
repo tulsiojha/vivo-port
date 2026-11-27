@@ -3550,7 +3550,11 @@ but not one GRAS or RB register. If a block is not accepting writes, every regis
 comparing *our intent* with *fd3's intent* and neither with what the hardware holds.
 
 The probe follows this file's own rule for register probes — width-agnostic, three small values, more than one
-read back required, and a control:
+read back required, and a control — **and one more constraint that decides its shape: a CPU write to the pipe
+window (dword offset ≥ `0x2000`) resets the SoC.** Every one of these registers is in that window, so the writes
+must be emitted as CP type-0 packets from the ring, exactly as the stream already writes them. Only the readback
+is a CPU read, and that is the one part of this probe with no precedent — `RBBM_STATUS`, `CP_RB_RPTR`,
+`CP_ME_CNTL`, `GDSCR` and the VBIF trio are all outside `0x2000..0x2400`.
 
 | register | probe A | probe B | why |
 |---|---|---|---|
@@ -3559,6 +3563,11 @@ read back required, and a control:
 | `RB_MODE_CONTROL` 0x20c0 | `0x00008080` | `0x00000000` | `GMEM_BYPASS`; if this does not stick, sysmem was never selected |
 | `PC_PRIM_VTX_CNTL` 0x21ec | `0x00000240` | `0x00000000` | primitive control |
 | `CP_SCRATCH_REG0` control | `0xa5a50001` | `0xa5a50002` | the one register already proved to hold a value |
+
+Each write is a one-register type-0 packet; each readback follows a `CP_WAIT_FOR_IDLE` and a fence, so the
+value read is the value the CP committed and not one still in flight. The original contents are restored after
+each pair. `RB_MODE_CONTROL` is restored to `0x8080` and `PC_PRIM_VTX_CNTL` to `0x240` whatever happens, so a
+probe cannot leave the stream's state changed for the next boot.
 
 | outcome | reading |
 |---|---|
