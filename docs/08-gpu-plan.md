@@ -4095,3 +4095,24 @@ THE RB WROTE -- 4097 dwords in the window (first +0=0x00ff0000) and 0 outside it
 **Open.** The stored value is `0x00ff0000` where `A306_TGT_RED` is `0xff0000ff` — the write is complete
 and correctly placed, but the channel order does not match the constant. That is `COLOR_SWAP` in
 `RB_MRT[0].BUF_INFO` (bits 10..11, currently 0 = WZYX), not a store question.
+
+### Correction — b387: the store works, but the stored dword is not the fragment colour
+
+`kFsConst` changed from `(1,0,0,1)` to `(0.25,0.5,0.75,1.0)` and the stored dword was
+**byte-identical**: `0x00ff0000`. So the fragment shader's output is discarded between the SP and
+the MRT, and the milestone above is narrower than it first read:
+
+| established (b386, still true) | falsified (b387) |
+|---|---|
+| the RB stores to `BUF_BASE` — 4,096 dwords, nothing outside the window | that the stored value is the FS colour |
+| `BUF_BASE` packed `(addr>>5)<<4` confirmed by measurement | that `A306_TGT_RED` needed a channel swap |
+| `GMEM_BYPASS`, SMMU bypass, tile mode, pitch all correct | that `ENABLE_GMEM` was ever the missing piece |
+
+Read as RGBA8 the values are `(0,0,1,0)` = `0x00ff0000` and `(0,0,0,1)` = `0xff000000` — basis
+vectors, not a colour. Only dwords 4..7 of row 0 differ; every other sampled row is uniform.
+
+The FS program **and** its constants are uploaded in the same submission as the draw
+(`op2_c3_shader_bind`: `CP_STATE_BLOCK_FS` / `CP_STATE_TYPE_SHADER` = `kIr3CopyConst`,
+`CP_STATE_TYPE_CONSTANTS` = `kFsConst`), so this is not a "program not loaded" fault. The suspect is
+now the SP→MRT output path — `SP_FS_IMAGE_OUTPUT`, the FS output register index, or the VPC/SP
+output handoff — not the RB and not addressing.
