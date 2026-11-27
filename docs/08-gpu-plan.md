@@ -3999,6 +3999,31 @@ That is not a result. The verdict line sat *after* a 1M-dword scan, so two very 
 
 `b374b` fixes both halves: the wide draw goes back to **1 index** — a single 4092 px point already writes 16 KiB, 4,096× more than a 64 KiB scan needs, so 1,024 indices bought nothing and risked the submission that has failed every time since b367 — and it logs `wide draw: submitting` **before** the submission and `wide draw: fences N/4` **immediately after** it, so the next boot separates wedge from slow scan directly.
 
+#### b374b result: the RB writes nothing in 4 MiB — with one caveat that is mine
+
+The bracketing worked, and it is the first time a wide draw has been readable end to end:
+
+```
+wide draw: submitting 1 point at 0x91d7d000 (base+65536), scan 4096 KiB
+wide draw: fences 4/4 rptr 216->334 w=118 me=0x00000000
+WIDE draw into 0x91d7d000 (4096 KiB scan, base at +65536): idle=1 at=216 rptr 216->334 fences 4/4 changed 0 first +4294967295=0x00000000 red -1
+the RB wrote NOTHING in 4 MiB around a base set at +65536, with 1024 points of 4092 px retired 4/4 and VBIF busy for the whole draw. The writes are not going to system memory at all.
+```
+
+Two replays agree: `changed 0`, `red -1`. So with the target at `alloc + 64 KiB` and the base written **raw**, the RB writes nothing anywhere in a 4 MiB pattern-filled window, while the same boot's ladder rung rasterises 4.19 M fragments (witness 39–51 samples) and lights VBIF. **Raw addressing is excluded over a 4 MiB window, not a 64 KiB one.**
+
+**The caveat, and it is a design error of mine.** The pre-registration's table claimed `addr << 5` would land at +2 MiB. That is wrong: the table multiplied the 64 KiB *offset*, but the hardware would multiply the **absolute address**, and `0x91d7d000 << 5` wraps out of the window entirely. So b374b covers **raw** only. The other two are covered elsewhere, and one of them not at all:
+
+| encoding | covered by | result |
+|---|---|---|
+| raw — write the address | b374b, 4 MiB | **nothing** |
+| packed — write `(addr>>5)<<4` | b359 step 0 | nothing, but on a 64 KiB window |
+| `addr << 5` | **nothing** | untested |
+
+The third is not idle speculation: `BUF_BASE` is `low=4 high=31 shr=5`, so the field is *documented* to hold `addr >> 5` and the hardware to reconstruct `<< 5`. fd3 writes it raw through `OUT_RELOCW`, which is why this driver does too — but "fd3 does it" and "the hardware decodes it as written" are exactly the two things this project has repeatedly found to be different. The clean test is one dword: write `addr >> 5` and scan the same 4 MiB. If a change appears at the target, the field is packed and every raw write this driver has ever made landed 32× away.
+
+**And the boot is now degraded, which is my instrument's doing.** Neither log reaches the root-media wait (`boots=0`), two cycles die at `vfsinit`, and there is no panic. The difference from b372/b373 is a 4 MiB `IOMallocContiguous` taken during the platform-expert stage, which is the most likely cause — a large contiguous block claimed early and never returned, in a 768 MB system. The GPU measurement itself is unaffected (it completes and prints before that point), but the next build should free the buffer after the scan, and the *next* wide experiment should allocate only what it scans.
+
 
 
 
