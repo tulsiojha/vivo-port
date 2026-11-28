@@ -4175,3 +4175,160 @@ Halving the count makes the two models diverge for the first time:
 One variable: `A306_D4_POINTS_HALF` = 512. The row dump reads row 0 **and** row 40, so a
 half-covered target appears as a boundary in the log rather than being inferred from a total.
 Built and packaged (`out/b391-b1.img`, kernel contains the `b391` strings); not flashed.
+
+### b391 — per pixel, by measurement, and the sample counter retired
+
+512 points instead of 1,024, nothing else changed:
+
+```
+SAMPLE counters: written 8/16 first +0=0x0008a000 sum=1130496
+SAMPLE raw:  0008a000 00000000 0008a000 00000000 00000000 00000000 00000000 00000000
+WIDE draw into 0x91b88000 (128 KiB scan, base at +65536): fences 4/4
+    window changed 4097 first +0=0x00ff0000 outside 0
+b391 row 0[0..15]: 00ff0000 x4, 00000000 x4, 00ff0000 x4, 00000000 x4
+b391 row40[0..15]: 00ff0000 x4, 00000000 x4, 00ff0000 x4, 00000000 x4
+```
+
+**`changed 4097` again — the whole target.** Halving the point count changed nothing, so the write is
+**per pixel**, not 16 bytes per point, and the 4,096-dword count is the surface rather than the
+geometry. The b386 coincidence is now closed by measurement. Row 40 is identical to row 0, so the
+32-byte period is not a row artifact.
+
+**`RB_SAMPLE_COUNT` is not a fragment counter, and that is now measured:**
+
+| points | counter | per point |
+|---|---|---|
+| 1,024 | `0x0010c000` = 1,097,728 | 1,072 |
+| 512 | `0x0008a000` = 565,248 | 1,104 |
+
+A constant ~1.1k per point, while pixel coverage varies 1,024-fold between b373's 1.0-px run and
+these 4092-px runs. It tracks **points**, not fragments. Every use of it as a fragment instrument
+must be re-read, including b386's "FRAGMENTS REACHED THE RB" verdict line. Two dwords are nonzero
+(`+0` and `+2`), not one — the layout is per-MRT pairs.
+
+Boot 2 (ring replay) reached `C3S` and no further, so this is a single-boot measurement. It is
+admissible on its own controls — fences 4/4, the CP control dword at +49152, `outside 0` — but it is
+not a two-boot confirmation.
+
+### b392 — is the RB reading the fragment shader's output register?
+
+The value is invariant under two very different constants, so the constant path is dead. The
+untested half is whether the store is connected to the output register at all.
+
+`SP_FS_MRT[0]` (`0x22f0`) is `REGID low=0 high=7, type=a3xx_regid`; the driver writes `0` =
+regid(0,0) = r0, which is what the shader writes. b392 writes **`4` = regid(1,0) = r1**, which
+nothing writes.
+
+| prediction | reading |
+|---|---|
+| still `00ff0000 ×4, 0 ×4`, `changed 4097` | the RB is **not** reading the field; the value is made inside the RB |
+| value changes, or the target goes uniform | the RB **is** reading it, so r0 is what it stores and r0 ≠ c0 — the fault is the FS constant file |
+
+Built and packaged (`out/b392-b1.img`, preflight checks `op2_gpu=6143`, `op2_maxboot=300`, `b392`).
+
+### b392 result — the RB does read SP_FS_MRT[0], and r0 is not c0
+
+Boot 1, 4m10s, exit 0. `fences 4/4`, `me=0`, `fault=0`, `ahb=0x9c` (unchanged from b386-b391).
+
+```
+b392 SP_FS_MRT[0].REGID=4 (0x04 = regid(1,0) = r1.0), point size 0x0000ffc0, 512 points,
+    DEST 0x91b88000 (reg 0x48dc4000)
+wide draw: fences 4/4 rptr 98->230 w=132 me=0x00000000 fault=0x00000000 ahb=0x0000009c
+WIDE draw into 0x91b88000 (128 KiB scan, base at +65536): idle=1 at=98 rptr 98->230
+    fences 4/4 window changed 4097 first +0=0x0000ff00 outside 0 first +65536=0x0000ff00
+b392 row 0[ 0..15]: 0000ff00 000000ff 0000ff00 00000000 00000000 0000ff00 00000000 000000ff
+                    00000000 000000ff 000000ff 000000ff 0000ffff 000000ff 0000ffff 0000ff00
+b392 row 0[16..31]: 000000ff 00000000 0000ff00 000000ff 00000000 000000ff 00000000 00000000
+                    0000ffff 000000ff 00000007 00000000 0000ff00 00000000 0000ff00 0000ffff
+b392 row40[ 0..15]: 0000ff00 00000000 00000000 0000ff00 00000000 00000000 00000094 0000ff00
+                    0000ffff 0000ff00 00000000 0000ff00 00000000 00000000 000000ff 00000000
+b392 row40[16..31]: 00000000 0000ff00 00000000 000000ff 00000000 0000ffa2 0000ff00 00000000
+                    0000ff00 0000ffff 00000000 00000000 00000000 00000000 00000000 00000000
+THE RB WROTE -- 4097 dwords in the window (first +0=0x0000ff00) and 0 outside it,
+    base PACKED as 0x48dc4000 for 0x91b88000.
+```
+
+**Second branch, taken by measurement: the RB IS reading `SP_FS_MRT[0]`.** Changing one field,
+`REGID` 0→4, moved the stored value from two fixed patterns to a per-pixel spread that includes
+values never seen in this project (`0000ffff`, `00000094`, `0000ffa2`, `00000007`). `changed 4097`
+and `outside 0` are unchanged, so the surface, the address and the pitch are still right — only the
+value moved.
+
+**Structure of the r1 run.** The dword at `0..31` repeats exactly at `32..63`, so the period is
+**32 dwords = 128 bytes**, and row 40 differs from row 0 — the value is position-dependent. Bytes 2
+and 3 of every stored dword are zero; bytes 0 and 1 are `00`/`ff` almost always. That is not what a
+converted float4 looks like (all four bytes would vary), so r1 is not a colour: it is whatever the
+SP left in a register the program never writes.
+
+**What this establishes.**
+1. `SP_FS_MRT[0].REGID` is live and names the register the RB stores. `MRTFORMAT` in
+   `SP_FS_IMAGE_OUTPUT` is not the selector.
+2. The store path — coverage, address, pitch, tile mode, format, swap — is correct for the fifth
+   boot running. Every one of those is now excluded by measurement, not by argument.
+3. The value is the fault, and it is *not* c0.
+
+**Two readings survive, and no constant change can separate them.**
+
+| | reading | consequence |
+|---|---|---|
+| **a** | the FS executes `mov r0, c0` and **c0 does not arrive** | the fault is the constant file |
+| **b** | the FS **does not execute the program** in the shader page, so r0 and r1 are stale register-file content | the fault is program launch, upstream of every constant |
+
+(b) is the reading that explains the shape of the data: a stale register is stable per pixel (r0 =
+`00ff0000`) and a second stale register is per-pixel varying (r1), and neither moves when c0 moves —
+which is exactly b387's null result.
+
+**Checked offline before spending a boot, and every field is right against fd3:**
+
+| field | fd3 | this driver |
+|---|---|---|
+| `CP_LOAD_STATE` block / type | `SB_FRAG_SHADER`=6 / `ST_CONSTANTS`=1 | 6 / 1 ✓ |
+| `DST_OFF` | `regid/2`, and `ir3_const.h` asserts `regid + sizedwords <= constlen*4` — **stage-relative** | 0 ✓ |
+| `NUM_UNIT` / payload | `sizedwords/2` = 8 / 16 dwords | 8 / 16 ✓ |
+| `HLSQ_FS_CONTROL.CONSTSTARTOFFSET` | 128 vec4 | 128 ✓ |
+| `SP_FS_OBJ_OFFSET.CONSTOBJECTOFFSET` | 128 vec4 (`MAX2(128, constlen)`) | 128 ✓ |
+| `SP_FS_OBJ_OFFSET.SHADEROBJOFFSET` | `128 - fpbuffersz` | 123 ✓ |
+| `SP_FS_CTRL_REG0` INSTRBUFFERMODE | BUFFER = **1** (CACHE = 0) | 1 ✓ |
+| `SP_FS_CTRL_REG0` FULLREGFOOTPRINT | `max_reg+1` = 1 | 1 ✓ |
+| `HLSQ_CONTROL_0.SPCONSTFULLUPDATE` | set | set (bit 29) ✓ |
+| `SP_SP_CTRL_REG.CONSTMODE` | `(vs+fs constlen) > 256` → 0 | 0 ✓ |
+
+So the constant upload is **not** the leading suspect any more; it is a field-by-field match. That
+is why b393 stops asking about constants and asks whether the FS runs at all.
+
+**Instruction encoding verified against the ISA XML, not against memory.** `kIr3CopyConst`'s
+`0x00000000 0x20244000` decodes as `mov.f32f32 r0.x, c0.x`: `ir3-cat1.xml` puts cat1 at bits 61:63 =
+`001`, DST at 32:39, DST_TYPE at 46:48, SRC_TYPE at 50:52, and the source variant at bits 53:54
+(`00` gpr, `01` const, `10` immed). `0x03000000 0x00000000` decodes as `end` (OPC at 55:58 = `0110`).
+Both are correct — the program is not the fault, its *launch* might be.
+
+### b393 — does the fragment shader execute the program at all?
+
+One change: the fragment program becomes four **immediate** moves of `1.0` into r0 plus `end`, the
+same ten dwords. No constant, no memory, no varying. `SP_FS_MRT[0].REGID` returns to 0 (b392
+answered it). Everything else — point size, point count, target, scan, control dword — is b392's.
+
+```c
+static const uint32_t kIr3MovOne[10] = {
+    0x3f800000U, 0x20444000U,   /* mov.f32f32 r0.x, 1.0 */
+    0x3f800000U, 0x20444001U,   /* mov.f32f32 r0.y, 1.0 */
+    0x3f800000U, 0x20444002U,   /* mov.f32f32 r0.z, 1.0 */
+    0x3f800000U, 0x20444003U,   /* mov.f32f32 r0.w, 1.0 */
+    0x00000000U, 0x03000000U,   /* end                  */
+};
+```
+
+The encoding is derived from `ir3-cat1.xml`'s `mov-immed` (SRC 0:31 = the f32, bits 53:54 = `10`),
+so the only delta from `kIr3CopyConst` is `0x00200000 → 0x00400000` in the high dword.
+
+`(1,1,1,1)` as RGBA8 is `0xffffffff` under **every** channel order, swap and clamp, and the target is
+pre-filled with `0xa5a5a5a5`, so a written dword still counts as `changed`. The prediction is a value,
+and the log counts it over all 4,096 target dwords rather than inferring it from a total.
+
+| prediction | reading |
+|---|---|
+| all 4,096 dwords `0xffffffff`, `changed 4097`, `outside 0` | **the FS runs** and r0 is its output. The store is sound. The fault is the constant file after all, and it is now a small question: the FS does not read c0 from where it is written |
+| anything else, `0x00ff0000` in particular | **the FS is not executing the program** at `fShaderPhys+984`. r0/r1 are stale register-file content. The fault is program launch — `SHADEROBJOFFSET`, `OBJ_START`, `LENGTH`, or no dispatch — and it is upstream of every constant and every RB field tested so far |
+
+The second branch is the more valuable one: it would invalidate the premise of the whole constant
+thread (b386-bb392) at once, and it is the reading that fits b387's null result and b392's r1 spread.

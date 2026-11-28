@@ -1,0 +1,172 @@
+# b414: one CP_NOP pair in front of CP_DRAW_INDX -- length vs packet type
+#
+# b400-b408, in order: the FS completes a constant read (b400); the move
+# commits and returns ZERO (b401); no base, offset or footprint changes that
+# (b402/b404/b406/b407); no uploaded copy has ever been executed while all
+# eight state fences land (b408). The state is loaded and then discarded.
+#
+# b409: clearing SPSHADERRESTART (9) and SPCONSTFULLUPDATE (29) from the
+#       post-upload HLSQ writes WEDGED the draw -- fences 2/4, counter never
+#       written, target untouched. The bits are required.
+# b410: dropping only bit 29 -> the draw ran (fences 4/4), store still
+#       0x00ffffff. Bit 29 is not the flush.
+# b411: re-issued the block in drawPoint() before CP_DRAW_INDX -> STILL ZERO,
+#       and the stream was still 130 dwords, so the packet never entered it.
+#
+# b411 measured nothing because of a configuration fact that was never
+# checked: op2_gpu=6143 has OP2_GPU_FLAG_POINT (bit 11) CLEAR. Stage 2d does
+# not run at all in this configuration -- the log contains no C3P line -- and
+# the live draw is 2e, the wide draw. Reading a function and assuming it runs
+# is the trap this project already records for op2_c3_shader_bind(); it caught
+# b411.
+#
+# Where that leaves the order:
+#
+#   stateProbe()   HLSQ_CONTROL_0 with the bits, then 4x CP_LOAD_STATE
+#   drawState()    HLSQ_CONTROL_0 with SPSHADERRESTART   <-- the flush
+#   drawSysmem()   the wide draw, no HLSQ_CONTROL_0 write at all
+#
+# The only position that is both after the restart and in a stream that runs
+# is inside drawState(), after its HLSQ_CONTROL_0 write. b403 tried the other
+# end -- inside the wide draw's own stream -- and wedged it (fences 3/4).
+# This boot appends the block just before the G4 fence of drawState, so the
+# G4 fence itself proves the CP walked the packet.
+#
+# PRE-REGISTERED, byte 3 = r0.w = c0.x = 0.25 = 0x40
+#
+#   0x40ffffff  c0.x ARRIVED. SPSHADERRESTART was the flush, and the constant
+#               path is closed. The same explanation covers the instruction
+#               buffer b408 never executed.
+#   0x00ffffff  the draw ran, G4 landed, and the FS still reads zero: the
+#               restart is not the flush either and constant RAM never
+#               receives anything from CP_LOAD_STATE on this part.
+#   G4 missing  the packet stopped 2c -- drawState reports groups 3/4.
+#   other       a constant arrived but not c0.x; byte 3 names the entry.
+#   uniform
+#   not         the FS did not execute -- the register file.
+#   uniform
+#
+set -uo pipefail
+cd "$(dirname "$0")/.."
+
+TAG="${1:-b414}"
+LIVE_SECS="${2:-30}"
+RING_SECS="${3:-70}"
+RECOVERY="out/recovery-b1.img"
+fb() { perl -e 'alarm 120; exec @ARGV' "$@" 2>&1; }
+
+wait_fastboot() {
+    local i
+    for i in $(seq 1 "${1:-400}"); do
+        fb fastboot devices 2>/dev/null | grep -q . && return 0
+        sleep 1
+    done
+    return 1
+}
+
+recover() {
+    local attempt
+    echo "=== recovery: if fastboot is reachable, flash the safe image ==="
+    for attempt in 1 2 3; do
+        if wait_fastboot 40; then
+            if fb fastboot flash boot "$RECOVERY" >/tmp/flash-rec.log 2>&1; then
+                fb fastboot reboot >/dev/null 2>&1
+                echo "    RECOVERED - safe image (op2_gpu=0) flashed and booted"
+                return 0
+            fi
+        fi
+        echo "    recovery attempt ${attempt}: no fastboot"
+        sleep 3
+    done
+    echo "    (device left as-is; the ladder is off, so there is no second"
+    echo "     submission to guard against)"
+    return 0
+}
+trap recover EXIT
+
+flash_boot() {
+    local img="$1" attempt
+    for attempt in 1 2 3; do
+        if fb fastboot flash boot "$img" > /tmp/flash.log 2>&1; then
+            tail -2 /tmp/flash.log
+            return 0
+        fi
+        echo "    flash attempt ${attempt} FAILED:"
+        grep -a "FAILED\|error" /tmp/flash.log | sed 's/^/      /'
+        fb fastboot reboot-bootloader >/dev/null 2>&1
+        sleep 14
+        wait_fastboot 90 || return 1
+        sleep 2
+    done
+    return 1
+}
+
+SHOW='b414 the FS constant block\|b414 row\|b414 THE DRAW DID NOT\|b414 c0.x ARRIVED\|b414 STILL ZERO\|b414 A CONSTANT ARRIVED\|b414 NOT UNIFORM\|C3D: groups\|C3D: stopped\|wide draw: fences\|WIDE draw into\|WIDE CONTROL MISSING\|THE RB WROTE\|nothing was written\|SAMPLE counters\|SAMPLE raw\|sample counter\|FRAGMENTS REACHED\|the sample counter ran and read ZERO\|ZPASS_DONE did not write\|4/4 -- the draw\|WEDGED at step\|nothing after step\|Waiting on <dict'
+
+preflight() {
+    local img="$1" bad=0 dump=/tmp/b414-preflight.strings
+
+    strings -a "$img" > "$dump" 2>/dev/null
+    if [[ ! -s "$dump" ]]; then
+        echo "!! could not read $img"; return 1
+    fi
+
+    if ! grep -q "op2_gpu=6143" "$dump"; then
+        echo "!! $img does NOT carry op2_gpu=6143."
+        echo "   The first b391 attempt shipped the default op2_gpu=1, booted stage A"
+        echo "   only, and produced zero C3Y lines in 100 s of capture. Rebuild with:"
+        echo "     BASE_CMDLINE=\"... op2_gpu=6143\" MAXBOOT1=300 DEADLINE1=280 ./tools/mkimages.sh"
+        bad=1
+    fi
+    if ! grep -q "b414 ONE CP_NOP PAIR IN FRONT OF CP_DRAW_INDX" "$dump"; then
+        echo "!! $img does NOT carry the b414 strings -- stale package."
+        echo "   Check the kernel was actually recompiled: the object must be newer"
+        echo "   than xnu/iokit/Kernel/arm/OP2GPU8916.cpp (b336 flashed as b335)."
+        bad=1
+    fi
+    if ! grep -q "b414 c0.x ARRIVED" "$dump"; then
+        echo "!! $img carries the banner but NOT the verdict strings -- the"
+        echo "   verdict block did not compile into this kernel."
+        bad=1
+    fi
+    if ! grep -q "op2_maxboot=300" "$dump"; then
+        echo "!! $img does NOT carry op2_maxboot=300 -- the cycle will not finish"
+        echo "   inside the host's fastboot wait (b336's lesson, one layer out)."
+        bad=1
+    fi
+    return $bad
+}
+
+if ! preflight out/b414-b1.img; then
+    echo "!! preflight failed -- not flashing a known-wrong image"; exit 2
+fi
+echo "    preflight: op2_gpu=6143, op2_maxboot=300, b414 banner+verdicts all present"
+
+echo "=== waiting for fastboot (up to ${WAIT_SECS:-900}s) ==="
+if ! wait_fastboot "${WAIT_SECS:-900}"; then
+    echo "!! no fastboot after ${WAIT_SECS:-900}s -- nothing flashed, nothing captured"
+    exit 2
+fi
+echo "    fastboot is up"
+
+echo "=== boot 1: flash b414, live capture ${LIVE_SECS}s ==="
+if ! flash_boot out/b414-b1.img; then
+    echo "!! could not flash - NOT capturing (a stale ring would lie)"; exit 2
+fi
+fb fastboot reboot >/dev/null 2>&1
+rm -f "/tmp/${TAG}-live.log"
+python3 tools/m2-capture.py "$LIVE_SECS" "/tmp/${TAG}-live.log" >/dev/null 2>&1
+echo "    /tmp/${TAG}-live.log: $(wc -c < "/tmp/${TAG}-live.log") bytes"
+
+echo "    --- boot 1: the pre-registration, then the verdict ---"
+grep -a "$SHOW" "/tmp/${TAG}-live.log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+
+echo "=== boot 2: ring replay, capture ${RING_SECS}s from the same port ==="
+rm -f "/tmp/${TAG}-ring.log"
+python3 tools/m2-capture.py "$RING_SECS" "/tmp/${TAG}-ring.log" >/dev/null 2>&1
+echo "    /tmp/${TAG}-ring.log: $(wc -c < "/tmp/${TAG}-ring.log") bytes"
+
+echo "    --- boot 2: the same lines, from the replay ---"
+grep -a "$SHOW" "/tmp/${TAG}-ring.log" 2>/dev/null | tr -d '\r' | sed 's/^/    /' | head -40
+
+echo "done"
