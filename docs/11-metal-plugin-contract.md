@@ -1,0 +1,6854 @@
+# The Metal plugin contract, decoded from this device's own binaries
+
+Everything below was read out of `out/ios12-root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`
+with `tools/dsc_dis.py` and the class walker in this note. No part of it is
+inferred from Apple documentation, from another device, or from a macOS build.
+
+Image bases in that cache:
+
+| image | base |
+|---|---|
+| `/System/Library/Frameworks/Metal.framework/Metal` | `0x182fa6000` |
+| `/System/Library/Frameworks/QuartzCore.framework/QuartzCore` | `0x1852c7000` |
+| `/System/Library/PrivateFrameworks/SpringBoardFoundation.framework/SpringBoardFoundation` | `0x193295000` |
+| `/System/Library/Extensions/AGXMetalA8.bundle/AGXMetalA8` | `0x1a1687000` |
+
+`LC_*` note: the cache's `__DATA` pointers are chained-fixup encoded. The
+target is the low 36 bits (`v & 0xFFFFFFFFF`); the high bits are chain
+metadata. Reading them raw gives plausible-looking garbage.
+
+---
+
+## 1. How Metal finds and instantiates a driver
+
+`+[MTLIOAccelDevice registerDevices]` at `0x182fd8684`:
+
+```
+IOMasterPort(...)                                   // logs "IOMasterPort failed %x"
+IOServiceMatching("IOAcceleratorES")                // NOT "AGXAccelerator"
+IOServiceGetMatchingServices(...)                   // logs "... failed %x"
+while (svc = IOIteratorNext(iter))
+        [self registerService:svc]
+```
+
+`+[MTLIOAccelDevice registerService:]` at `0x182fd84d4` — the whole contract,
+in order:
+
+```
+name  = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginName"), 0, 0)
+if (!name) return
+if (CFGetTypeID(name) != CFStringGetTypeID()) return
+path  = [@"/System/Library/Extensions" stringByAppendingPathComponent:name]
+path  = [path stringByAppendingString:@".bundle"]
+bundle = [NSBundle bundleWithPath:path]
+if (!bundle) return
+cn    = IORegistryEntryCreateCFProperty(svc, CFSTR("MetalPluginClassName"), 0, 0)
+cls   = cn ? [bundle classNamed:cn] : nil
+if (!cls) cls = [bundle principalClass]          // THIS is the one that loads
+if (![cls isSubclassOfClass:[MTLIOAccelDevice class]]) return   // 0x182fd8628
+dev   = [[cls alloc] initWithAcceleratorPort:svc]   // svc is an io_service_t
+if (dev) MTLAddDevice(dev)
+[dev release]
+```
+
+### The guard is `MTLIOAccelDevice`, not `NSObject`
+
+This note previously recorded that guard as `isSubclassOfClass:[NSObject class]`,
+and that one wrong word cost a boot. The instructions at `0x182fd8600`–`0x182fd8628`
+are:
+
+```
+182fd8600  adrp x8, 0x1b858c000
+182fd8604  ldr  x0, [x8, #0xf48]     ; the class to compare against, from a GOT slot
+182fd8608  adrp x8, 0x1addd4000
+182fd860c  add  x1, x8, #0xba        ; "class"
+182fd8610  bl   0x1800b7520          ; [<that class> class]
+182fd8614  mov  x2, x0
+182fd8618  adrp x8, 0x1ade13000
+182fd861c  add  x1, x8, #0x3b8       ; "isSubclassOfClass:"
+182fd8620  mov  x0, x22              ; x22 = the class taken from the bundle
+182fd8624  bl   0x1800b7520
+182fd8628  cbz  w0, 0x182fd866c      ; NO -> return. No alloc, no init.
+```
+
+The GOT slot `0x1b858c000+0xf48` holds `0x201ba7cf198`; masked with
+`& 0xFFFFFFFFF` that is `0x1ba7cf198`, a class object whose `class_ro_t` name is
+`MTLIOAccelDevice` and whose superclass chain is
+`MTLIOAccelDevice -> _MTLDevice -> NSObject`. So the guard is:
+
+```c
+if (![cls isSubclassOfClass:[MTLIOAccelDevice class]]) return;
+```
+
+`NSObject` is the *ancestor* the chain happens to end at, which is presumably
+how the wrong reading got written down. A plain `NSObject` subclass satisfies
+"is some kind of object" and fails this test, and that is precisely b486: bundle
+loaded, `+load` completed, both protocols found, `-initWithAcceleratorPort:`
+never called. See §7.2.
+
+`MTLIOAccelDevice` has 38 methods (`method_list_t` at `0x1b138ff08`), including
+`-initWithAcceleratorPort:` (`@20@0:8I16`, IMP `0x182fd8a0c`) and `-registryID`
+(`0x182fd8eac`). Its initialiser is worth reading because it defines what a
+plugin gets for free:
+
+```
+[super init]
+svc = 0x182f9b1ac(port, @"Metal")        ; IOServiceOpen(port, task, type=1, &conn)
+                                         ;   then IOConnectCallMethod(conn, 7, {name[16]})
+                                         ;   then IOConnectCallMethod(conn, 2, ..., 600 B out)
+alloc/init two resource lists            ; initWithResourceListCapacity: 0x400 and 0x100
+```
+
+That is the same ABI `AGXGLDriver` already drives on this port (`sel 7 in=16`,
+`sel 2 out=600`), which is why inheriting `MTLIOAccelDevice` is a real option
+and not a hopeful one.
+
+The four CFString constants it uses are `__cfstring` structs at
+`0x1b137c850`, `0x1b137c870`, `0x1b137c890`, `0x1b137c8b0`; their `cstr`
+fields (at +0x10) point at `0x1830382bd` = `MetalPluginName`,
+`0x1830382cd` = `/System/Library/Extensions`, `0x1830382e8` = `.bundle`,
+`0x1830382f0` = `MetalPluginClassName`. Lengths 15 / 26 / 7 / 20 match.
+
+Three consequences that are easy to get wrong:
+
+1. **The initialiser is `-initWithAcceleratorPort:` and the argument is the
+   accelerator SERVICE, not an `io_connect_t`.** The plugin opens its own user
+   client. `-new` and `-init` are never called.
+2. **`NSPrincipalClass` is what actually gets used.** `-[NSBundle classNamed:]`
+   does not load a bundle; `-principalClass` does. Set both.
+3. **`IOAcceleratorES`, not `AGXAccelerator`.** `registerDevices` matches on the
+   base class name; our nub happens to be an `IOAcceleratorES` subclass, which
+   is why b485's client open happened at all.
+
+## 2. What `MTLAddDevice` requires
+
+`0x182fd9fc4`:
+
+```
+if (![newDevice conformsToProtocol:@protocol(MTLDevice)])     __assert_rtn("MTLAddDevice", 582)
+if (![newDevice conformsToProtocol:@protocol(MTLDeviceSPI)])  __assert_rtn("MTLAddDevice", 583)
+[newDevice initLimits]
+... lock, append to _deviceArray ...
+```
+
+Both asserts end in `brk #0x1`. `MTLDeviceSPI` is a private protocol with no
+public header; add it by name at load time with
+`objc_getProtocol("MTLDeviceSPI")` + `class_addProtocol`. A device that cannot
+satisfy both must return nil from its initialiser rather than let the assert
+fire — a refusal is a log line, an assert is a dead render server.
+
+## 3. What Apple's own driver looks like
+
+`AGXMetalA8`'s `__objc_classlist` (`0x1b60cb2c0`, 33 classes):
+
+```
+AGXPrincipalDevice      size 8        NSObject
+AGXA8Device             size 54505    MTLIOAccelDevice -> _MTLDevice -> NSObject
+AGXA8CommandQueue                     MTLIOAccelCommandQueue -> _MTLCommandQueue
+AGXA8CommandBuffer                    MTLIOAccelCommandBuffer -> _MTLCommandBuffer
+AGXA8RenderContext                    MTLIOAccelRenderCommandEncoder -> ...
+AGXA8Texture                          AGXTexture -> MTLIOAccelTexture -> MTLIOAccelResource
+AGXA8Buffer                           AGXBuffer -> MTLIOAccelBuffer -> MTLIOAccelResource
+```
+
+So the principal class is a **factory of size 8** and the real device is a
+subclass of `MTLIOAccelDevice`, which already implements most of `MTLDevice`
+over an IOAccelerator connection. That is the natural base for our device —
+but it also means inheriting AGX's ioctl ABI, which is the thing this port
+deliberately does not implement. See §5 for why that trade may be worth taking
+later.
+
+### `AGXPrincipalDevice` is not a factory — it refuses
+
+`AGXPrincipalDevice` has **one** instance method and **no ivars**. Its IMP at
+`0x1a16ecf34` logs
+
+```
+"Attempting to load Metal bundle via AGXPrincipalDevice is not supported!\n"
+```
+
+and returns `nil` (`mov x0, #0x0` at `0x1a16ecf70`). The real initialiser is
+`AGXA8Device`'s, at `0x1a16ecf80`, which opens with `objc_msgSendSuper2` on
+`initWithAcceleratorPort:` and then reads `deviceRef` / `sharedRef`.
+
+Two consequences:
+
+- **b485 named the refusing class.** It published
+  `MetalPluginClassName = AGXPrincipalDevice`, so Metal's loader found that
+  class, called the one method it has, and got nil. That is the fourth
+  deliberate refusal in this story and it explains the last loose end in
+  b485's log: `AGXMetalA8` was loaded and registered as a bootstrap service
+  (`com.apple.AGXMetalA8`, a new pid per SpringBoard restart) but never opened
+  a user client.
+- **`NSPrincipalClass` in the bundle's Info.plist is not the device class.**
+  It is whatever the vendor chose to put there; for AGX it is a class that
+  exists only to say no. The device class is named by the accelerator's
+  `MetalPluginClassName` property. Ours sets both to `OP2MetalDevice`, so
+  either route reaches a class that actually works.
+
+If the AGX probe path is ever revisited, `MetalPluginClassName` must be
+`AGXA8Device`.
+
+
+## 4. The wallpaper path is Metal, and it names its requirements
+
+`sbf_imageWithIOSurface:scale:orientation:` — SpringBoardFoundation
+`0x1932f8828` onwards:
+
+```
+desc  = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:w:h:mipmapped:]
+[desc setUsage:4]                                  // MTLTextureUsageShaderRead
+tex   = [device newTextureWithDescriptor:desc iosurface:surface plane:0]
+opts  = @{ ... : ... }                             // one key
+r     = [CARenderer rendererWithMTLTexture:tex options:opts]
+[r setLayer:layer]
+[r setBounds:CGRectZero]
+[CATransaction flush]
+[r beginFrameAtTime:0 timeStamp:0]
+[r render]
+[r endFrame]
+```
+
+There is no GL fallback in this function. `newTextureWithDescriptor:iosurface:plane:`
+is the single call that must succeed for the wallpaper to exist, and the
+`CFRelease(NULL)` crash happens downstream of it returning nil.
+
+## 5. What QuartzCore's Metal backend demands
+
+Source path baked into the binary:
+`/BuildRoot/.../QuartzCore-701.14/LayerKit/ogl/ogl-metal.mm`.
+
+Failure strings, in the order a render hits them:
+
+| string | address | meaning |
+|---|---|---|
+| `Failed to create MTLCommandQueue` | `0x1854e8869` | `newCommandQueue` returned nil |
+| `Unable to create MTLTexture for destination IOSurface` | `0x1854e87dc` | the surface texture failed |
+| `quartzcore_bundle != nil` | `0x1854e8927` | bundle lookup |
+| `metallib_path != nil` | `0x1854e8940` | resource lookup in QuartzCore.framework |
+| `Failed to load Metal library: %@` | `0x1854e8955` | `newLibraryWithFile:` failed |
+| `Metal render pipeline failed to compile: %s` | `0x1854e6abc` | `newRenderPipelineStateWithDescriptor:error:` |
+| `pipe_state && "cannot have null pipeline state"` | `0x1854e69fa` | **hard assert** |
+| `s->vertex && "no vertex shader!"` / `s->fragment && ...` | `0x1854e697a` / `0x1854e69b2` | **hard asserts** |
+
+The library is `QuartzCore.framework/default.metallib` (684,519 bytes, present
+in the rootfs). Its 62 entry points:
+
+```
+clear_vert  std_vert0..3  yuv_vert1..3  lines_vert  points_vert
+upsample_vert  downsample_blur_vert  asg_vert
+path_cubic_vert  path_rect_vert  path_stroke_line_vert  path_stroke_curve_vert
+path_stroke_miter_join_vert  path_stroke_round_join_vert  path_blit_vert
+clear_frag  upsample_frag  downsample_4_frag  downsample_6_frag
+asg_frag  asg_75_frag  asg_50_frag  downsample_blur_2_frag  downsample_blur_4_frag
+narrow_blur_7..27_frag  linear_blur_frag
+axial_shading_frag  radial_shading_frag  radial_complex_shading_frag  conic_shading_frag
+p3_clamp  home_affordance_base  edr_scale  harmony
+display_overdrive_lut_gen  display_overdrive_linearize  display_overdrive_srgb_sampler
+path_cubic_frag  path_rect_frag  path_stroke_line_frag  path_stroke_curve_frag
+path_stroke_miter_join_frag  path_stroke_round_join_frag  path_clear_frag
+path_blit_frag  path_blit_frag_eo
+ca_uber_vertex_lp0  ca_uber_vertex_lp1
+ca_uber_fragment_lp0_cp0_fo0  ca_uber_fragment_lp0_cp1_fo0
+ca_uber_fragment_lp0_cp0_fo1  ca_uber_fragment_lp0_cp1_fo1
+```
+
+**The consequence worth stating plainly:** the AIR inside that `.metallib` is
+never executed by us. Our device receives `newLibraryWithFile:` and decides
+what a library is; it receives `newRenderPipelineStateWithDescriptor:` and
+decides what a pipeline is. The *names* above are the whole interface we need
+to honour, and `ca_uber_*` + `std_vert*` cover the composite path. Compiling
+AIR is one possible implementation; recognising the function name and
+substituting our own ir3 shader is another, and is the one that does not
+require an LLVM-to-ir3 backend.
+
+Two rules follow from the asserts:
+
+- **Return non-nil for every `new*` and `*WithDescriptor:` method.** CA asserts
+  on nil pipeline states, nil vertex functions and nil fragment functions.
+- **A stub that returns nil is therefore not safe** past the first boot. The
+  instrumented build is for finding out what is asked; the functional build
+  has to answer.
+
+## 6. Delivering a plugin without a 3 GB flash per iteration
+
+The path is absolute and there is no hook to redirect it, so the bundle must
+exist at `/System/Library/Extensions/OP2Metal.bundle` in the root filesystem:
+
+```
+tools/op2metal/build.sh           -> out/op2metal/OP2Metal.bundle  (arm64 MH_BUNDLE, ad-hoc signed)
+tools/op2metal/install-rootfs.sh  -> mounts out/ios12-root.hfs, copies it in, unmounts
+tools/flash-system-robust.sh      -> 3.0 GB, ~185 s, with stall detection
+tools/b488-run.sh                 -> flashes boot + system, captures, greps
+```
+
+There is no in-band path: the loader's path is absolute, so the bundle has to be
+in the root filesystem, and every plugin change costs a system flash. Two
+consequences:
+
+- **`install-rootfs.sh` leaves the volume mounted**, and every runner refuses to
+  start while `out/ios12-root.hfs` is mounted (fastboot reads raw bytes, so a
+  mounted volume's writes may still be in flight). `diskutil unmount
+  /Volumes/root` first, or the run exits before flashing anything.
+- **A flash with stdout on a file is blind.** fastboot's stdio is
+  block-buffered, so the log sits at **zero bytes** for the entire transfer and
+  a stall looks exactly like a slow link. b488 lost 23 minutes to this before
+  the alarm fired. A good flash of this image takes 184 s and prints an OKAY
+  every ~5 s, so the reference is measurable. `flash-system-robust.sh` runs
+  fastboot under `script(1)` to get a pty (which makes the progress lines flush
+  as written), watches the log's *size*, and treats 120 s without growth as a
+  stall, then retries with the sparse chunk halved (150M → 8M).
+
+Build notes that cost a cycle each:
+
+- `-bundle`, not `-dynamiclib`. A dylib is shared-cache eligible by default and
+  the linker refuses `-undefined dynamic_lookup` for those.
+- No framework is linked. Every symbol resolves from the host, so the bundle
+  cannot fail on a stub the 2018 runtime does not export.
+- `kIOMasterPortDefault` and `IOMasterPort` are both marked unavailable in a
+  current SDK; pass `MACH_PORT_NULL` instead.
+- `codesign -s -` is enough: the live log already shows
+  `cs_invalid_page(...) ... allowing` for SpringBoard, so AMFI is permitting
+  pages that fail validation.
+
+## 7. How to read the log
+
+The plugin's only channel is `OP2_KMD_LOG` (selector `0x107`), printed by the
+kernel as `OP2 METAL: ...`. `NSLog` goes to the unified log, which a serial
+console cannot see.
+
+| log line | what it proves |
+|---|---|
+| `OP2 METAL: plugin loaded (pid N name)` | the bundle was found AND dlopen'd |
+| `OP2 METAL: protocol MTLDevice -> found` | Metal's protocol table was reachable |
+| `OP2 METAL: -initWithAcceleratorPort:0x…` | the loader accepted our class |
+| `OP2 METAL:   device ready, MTLDevice=1 MTLDeviceSPI=1` | MTLAddDevice's asserts will pass |
+| `OP2 METAL:   REFUSING device` | conformance missing; we chose nil over `brk` |
+| `OP2 METAL: CALL   OP2MetalDevice <sel>` | what CoreAnimation actually asks for |
+
+Absent `plugin loaded` means one of: bundle not on the device, plist not
+parsed, `NSPrincipalClass` wrong, or dyld refused the image — four different
+defects that need four different fixes, which is why the line exists.
+
+## 7.1 What b486 actually produced
+
+```
+OP2 FB: metal=2: published AGXAccelerator naming OP2Metal/OP2MetalDevice
+OP2 METAL: plugin loaded (pid 46 backboardd)
+OP2 METAL: protocol MTLDevice -> found
+OP2 METAL: protocol MTLDeviceSPI -> found
+OP2 METAL: conforms MTLDevice=1 MTLDeviceSPI=1
+OP2 METAL: MTLIOAccelDevice -> found
+OP2 METAL: +load done
+OP2 METAL: CALL   OP2MetalDevice bundleForClass
+```
+
+That is the whole of it — seven lines, one selector, and **no
+`-initWithAcceleratorPort:`**. So the plugin mechanism works (a third-party,
+ad-hoc-signed bundle loads out of `/System/Library/Extensions` and its `+load`
+runs), and the failure is one step later.
+
+**Correction to the first reading of this log.** This note originally concluded
+that the loader had found no class at all, on the grounds that `[[cls alloc]
+initWithAcceleratorPort:svc]` at `0x182fd862c` is only reached when `cls` is
+non-nil. That inference was sound but the premise underneath it was not: `cls`
+can be perfectly non-nil and still never reach `alloc`, because the guard at
+`0x182fd8628` sits between them. `b486`'s `OP2MetalDevice` was an `NSObject`
+subclass, the guard wants an `MTLIOAccelDevice` subclass, and the function
+returned one instruction before the alloc. See §1 and §7.2.
+
+The one selector b486 sent is `bundleForClass` — **no colon**, a different
+string from `bundleForClass:` (Foundation `0x181a89731` vs `0x181a89721`). It is
+a hook Foundation consults while working out which bundle a class belongs to,
+and the instrumentation stub answered it with nil. That is worth fixing on its
+own merits, but it was not what stopped the boot.
+
+Two things b486 did *not* show, and they matter as much as what it did:
+
+- No crash and no backboardd exit. The system carried on: backboardd created a
+  1242x2208 BGRA IOSurface and swapped. A plugin that fails to produce a device
+  is invisible to the rest of the system, which is why the log has to say so.
+- `SIGDELIV` is still 49. The wallpaper kills SpringBoard exactly as before, so
+  nothing about the crash has been explained away.
+
+
+## 7.2 What b488 changes, and why the plugin no longer declares its own class
+
+The device class cannot be written as `@interface OP2MetalDevice : NSObject`
+and it cannot be written as `: MTLIOAccelDevice` either, because no SDK ships a
+header for `MTLIOAccelDevice`. So it is created at runtime, in `+load`, before
+anything asks for it:
+
+```objc
+Class base = NSClassFromString(@"MTLIOAccelDevice");
+Class dev  = objc_allocateClassPair(base, "OP2MetalDevice", 0);
+class_addMethod(dev, sel_registerName("initWithAcceleratorPort:"),
+                (IMP)op2_device_init, "@@:I");
+objc_registerClassPair(dev);
+```
+
+Three consequences worth stating, because each one is a way to get this wrong:
+
+1. **The static class must not exist.** If the image still defined
+   `OP2MetalDevice` as an `NSObject` subclass, `NSClassFromString` would return
+   that one, `objc_allocateClassPair` would be skipped, and the boot would
+   repeat b486. `build.sh` now asserts the *absence* of
+   `_OBJC_CLASS_$_OP2MetalDevice` for exactly this reason.
+2. **`+load` has to run before the lookup**, and the evidence says it does:
+   b486's log shows `+load` completing and the class lookup happening after it.
+   The bundle is dlopen'd by the loader, not by us.
+3. **metal=2 is the right boot arg.** With no `MetalPluginClassName` published,
+   the loader skips `-[NSBundle classNamed:]` — which confirms a class belongs
+   to a bundle by comparing its image, and a runtime-created class has no image
+   — and goes to `-[NSBundle principalClass]`, which is a plain
+   `NSClassFromString` after CFBundle has loaded the executable.
+
+`-initWithAcceleratorPort:` is installed as an IMP that calls through to
+`MTLIOAccelDevice`'s implementation and reports what came back, because "super
+returned nil" and "super was never called" are the two outcomes the boot exists
+to tell apart. It is marked `ns_returns_retained` to match `init`'s +1
+convention: the loader releases the result at `0x182fd8664`.
+
+If the base class returns nil, the plugin returns nil and says so. It does not
+substitute a half-built object: `MTLAddDevice` would then assert about
+protocols on something with no accelerator connection behind it, and the crash
+would blame the plugin for a failure that belongs to the ioctl ABI.
+
+
+## 7.3 What b488 produced: the guard passes, the base class declines
+
+b488 flashed both images and booted with `metal=2`. The whole chain ran:
+
+```
+OP2 FB: metal=2: published AGXAccelerator naming OP2Metal/(principalClass)
+OP2 METAL: plugin loaded (pid 46 backboardd)
+OP2 METAL: base class MTLIOAccelDevice -> found
+OP2 METAL: protocol MTLDevice -> found
+OP2 METAL: protocol MTLDeviceSPI -> found
+OP2 METAL: created OP2MetalDevice (MTLIOAccelDevice subclass), MTLDevice=1 MTLDeviceSPI=1
+OP2 METAL: guard isSubclassOfClass:MTLIOAccelDevice -> 1
+OP2 METAL: +load done, device class ready
+OP2 METAL: -initWithAcceleratorPort:0x7503
+OP2 METAL:   super = MTLIOAccelDevice
+OP2 METAL:   [super initWithAcceleratorPort:] -> NIL
+OP2 METAL:   REFUSING device: base class returned nil
+OP2 METAL: probe: bundle found
+OP2 METAL: probe: infoDictionary 15 key(s)
+OP2 METAL: probe: NSPrincipalClass = OP2MetalDevice
+OP2 METAL: probe: classNamed: -> nil
+OP2 METAL: probe: principalClass -> OP2MetalDevice
+OP2 METAL: probe: done
+```
+
+Four things this settles, each of which was previously an assumption:
+
+1. **The guard passes (`-> 1`).** A runtime `MTLIOAccelDevice` subclass is
+   accepted. The §1 correction is confirmed against the running system, not
+   just the disassembly.
+2. **`-initWithAcceleratorPort:` is called**, with the accelerator service
+   (`0x7503`). b486's blocker is gone; the loader now reaches `alloc`/`init`.
+3. **`principalClass -> OP2MetalDevice` and `classNamed: -> nil`.** Both were
+   predicted in §7.2 and both are exactly right: `classNamed:` filters by image
+   and a runtime class has none, while `principalClass` is a plain
+   `NSClassFromString`. **`metal=2` is not a workaround, it is the only path
+   that can work for a runtime-created class.**
+4. **The base class declines.** `MTLIOAccelDevice`'s initialiser returns nil, so
+   the plugin refuses rather than hand `MTLAddDevice` an object with no
+   accelerator behind it. That refusal is why there is no crash and no
+   `MTLAddDevice` assert.
+
+The ABI did run — the kernel log names it:
+
+```
+OP2 AGX: user client opened (type=1)
+OP2 AGX: user client opened (type=1)
+OP2 AGX: backboardd sel 7 in=16 out=0
+OP2 AGX:  in len=16 6174654d 0000006c ...      <- "Metal"
+OP2 AGX: backboardd sel 2 in=0 out=600
+OP2 AGX: user client closed
+```
+
+`0x6174654d` is `Meta` little-endian and `0x6c` is `l`, so the owner name went
+across correctly. `sel 2`'s 600-byte reply was delivered.
+
+**Where it stops.** `MTLIOAccelDevice`'s initialiser makes two opens: type=1
+(helper `0x182f9b1ac`, which is the one that ran) and then **type=2** (helper
+`0x182f9bb54`, `IOServiceOpen(port, task, 2, &conn)`). The log contains **no
+`type=2` open**, and the kernel prints the real type, so helper 2 was never
+reached — helper 1 returned NULL first. Its NULL return is at `0x182f9b298`,
+taken only when `IOConnectCallStructMethod(conn, 2, …)` returns non-zero
+(`cbz w0` at `0x182f9b28c`), even though the kernel answered that call with
+`kIOReturnSuccess`.
+
+That gap — kernel says success, driver treats it as failure — is the open
+question, and the first-occurrence-only selector log cannot resolve it: it
+records each selector once, so a second call to the same selector with
+different arguments is invisible, and the return code was never logged. b489
+adds an ordered trace of the first 96 calls with their `rc`, plus a line for
+every `newUserClient` request with its type, and rebuilds only the boot image.
+
+Also worth noting: `SIGDELIV` fell from 49 (b486) to **4**, and
+`OP2 FB: now showing surface 2` means the UI came up. A plugin that refuses
+cleanly is invisible to the rest of the system, which is the intended
+behaviour — but it also means the wallpaper crash has not yet been touched.
+
+## 7.4 b489: the 600-byte reply carries a SYMBOL NAME, and that is the wall
+
+b489 added an ordered trace of the first 96 accelerator calls with their return
+codes, plus a line for every `newUserClient` request with its type. It settles
+the b488 contradiction, and the answer is not what the disassembly of
+`-initWithAcceleratorPort:` alone suggested.
+
+Every traced call, across 116 calls and many processes:
+
+```
+OP2 AGX: T1 backboardd sel=7 in=16 out=0    rc=0x0
+OP2 AGX: T2 backboardd sel=2 in=0 out=600   rc=0x0
+OP2 AGX: T3 backboardd sel=7 in=16 out=0    rc=0x0
+OP2 AGX: T4 backboardd sel=2 in=0 out=600   rc=0x0
+```
+
+and every `newUserClient` request is `type=1` — **no `type=2` open exists at
+all**, so helper `0x182f9bb54` is never reached. Both ioctls return
+`kIOReturnSuccess`. So helper 1 was failing *after* them, in code the earlier
+reading had not walked.
+
+That code is at `0x182f9b398`:
+
+```
+182f9b39c  add  x1, x8, #0x18                   ; x1 = reply + 0x18
+182f9b3a0  orr  x0, xzr, #0xfffffffffffffffd    ; -3 = RTLD_SELF
+182f9b3a4  bl   0x180919a08                     ; _dlsym  (verified by symbol)
+182f9b3ac  cbz  x0, 0x182f9b290                 ; NULL -> release(dev), return NULL
+```
+
+`0x180919a08` resolves to **`_dlsym`** at image base `0x180915000` (walked
+`LC_SYMTAB`, 919 symbols, nearest `n_value`). So the initialiser does:
+
+```c
+p = dlsym(RTLD_SELF, (const char *)(reply + 0x18));
+if (p == NULL) { release(dev); return nil; }
+```
+
+**The 600-byte reply is not a struct of numbers — it contains a symbol name at
+offset 0x18, and the driver resolves it in its own image at runtime.** Our reply
+is all zeros, so the name is `""`, `dlsym` returns NULL, and the initialiser
+returns nil before ever issuing `sel 0` (output 0x30) or `sel 5` (output 0x18),
+which sit immediately after at `0x182f9b3d0` and `0x182f9b3f8`.
+
+This changes the assessment of the inherit-`MTLIOAccelDevice` plan. To make
+`[super initWithAcceleratorPort:]` succeed we would have to answer selector 2
+with a reply that names a symbol present in Metal.framework, and then satisfy
+`sel 0` and `sel 5` — that is Apple's AGX kext ABI, which we do not have and
+cannot read from a device that never shipped it. It is not a field or two.
+
+The other route stays open and is much cheaper: **do not call super's
+initialiser at all.** The class is still an `MTLIOAccelDevice` subclass, so the
+guard at `0x182fd8628` passes; the object simply has no accelerator connection
+behind it, and the methods that need one are stubbed. That is rung F1 of §8,
+and it needs no AGX ABI at all.
+
+Measured side effects, for the record: SpringBoard still exits 27 times and
+`SIGDELIV` is 28 in b489. A refused device is invisible to the rest of the
+system, so the wallpaper crash is exactly where it was.
+
+## 7.5 b490: the stub route, and the two inherited methods it stands on
+
+b489's conclusion is that `[super initWithAcceleratorPort:]` cannot succeed
+without Apple's AGX kext ABI, so b490 stops calling it. The class is still an
+`MTLIOAccelDevice` subclass — the guard at `0x182fd8628` only asks about the
+class, not about what the instance can do — and `-initWithAcceleratorPort:` is
+replaced by an IMP that sends `init` instead.
+
+Two questions had to be answered before that was safe, and both were answered
+by reading the code rather than by trying it:
+
+**1. Is `[super init]` safe with no accelerator connection?** `init` resolves
+up from `MTLIOAccelDevice` (which does not implement it) to `_MTLDevice -init`
+at `0x182fc76c0`. Read end to end, it does:
+
+```
+0x182fc76c4  objc_msgSendSuper(&super, "init")
+0x182fc76d8  dispatch_queue_create("Device serial queue")
+0x182fc7704  [<libraryBuilder class> initialize]      (a fresh object)
+0x182fc7820  getenv("MTL_DUMP_LIBRARIES_TO_DIRECTORY")
+0x182fc7874  [self startCollectingPipelineDescriptors]
+```
+
+No accelerator state, no `deviceRef`, no connection. It is safe. Note it sends
+`[self startCollectingPipelineDescriptors]`, so a subclass that stubs `self`
+aggressively could still break inside `init`.
+
+**2. Is `_MTLDevice -initLimits` safe?** `MTLAddDevice` sends it immediately
+after the two protocol asserts, so a crash there is a dead render server with
+no explanation. At `0x182fc8b5c` it is a long chain of `csel`/`fcsel` — a pure
+switch on `[self featureProfile]`. `-featureProfile` is **not** implemented by
+either base class; it is the vendor's job (`AGXA8Device` `0x1a16ee5b8`), so on
+our class it reaches `+resolveInstanceMethod:` and returns 0. The
+`cmp x0, #0` branch of `initLimits` sets a complete, non-zero limit set
+(`0x1f`, `0x3c`, `0xfff8`, `0x60`, …), so 0 is a valid answer rather than a
+degenerate one.
+
+### Which methods must be overridden, and which fall through
+
+This distinction decides the whole design, and it is easy to get wrong in the
+optimistic direction: **a method a base class already implements never reaches
+`+resolveInstanceMethod:`**, so those need hand-written overrides.
+
+Implemented by the base classes (need the connection → must be overridden):
+
+| selector | implemented by |
+|---|---|
+| `newCommandQueueWithDescriptor:` | `MTLIOAccelDevice` `0x182fd9708` |
+| `newEvent`, `newFence` | `MTLIOAccelDevice` |
+| `newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` | `MTLIOAccelDevice` |
+| `maxBufferLength` | `MTLIOAccelDevice` `0x182fd9d5c` |
+
+Not implemented anywhere in Metal.framework — these are the vendor's:
+
+| selector | `AGXA8Device` |
+|---|---|
+| `newBufferWithLength:options:` | `0x1a16ef12c` |
+| `newTextureWithDescriptor:` | `0x1a16ef470` |
+| `newSamplerStateWithDescriptor:` | `0x1a16ef8dc` |
+| `newDepthStencilStateWithDescriptor:` | `0x1a16ee5d4` |
+| `newRenderPipelineStateWithDescriptor:error:` | `0x1a16eff7c` |
+| `featureProfile` | `0x1a16ee5b8` |
+
+The second table is the useful one: **it is the list of methods a Metal driver
+for this part must eventually implement**, and it was obtained by asking what
+the vendor class has that the generic layer does not.
+
+`_MTLDevice -newCommandQueue` (`0x182fc9994`) is a tail call to
+`newCommandQueueWithDescriptor:` with a default descriptor, and
+`newCommandQueueWithMaxCommandBufferCount:` builds one too, so overriding the
+descriptor variant covers all three spellings.
+
+### The stub answers with a type encoding, not a guess
+
+Each unanswered selector is installed with the **real encoding from the
+`MTLDeviceSPI`/`MTLDevice` protocols** (`protocol_getMethodDescription`), which
+are already on the class because `MTLAddDevice` asserts conformance to both.
+The log line therefore carries the signature:
+
+```
+OP2 METAL: MISS O newTextureWithDescriptor: types=@@:@@ -> dummy
+OP2 METAL: MISS V setLabel: types=v@:@ -> 0
+```
+
+That makes the b490 log usable as the contract for F2 and F4 directly, rather
+than as a list of names to look up afterwards.
+
+Object-returning stubs return a dummy **at +1**. Under ARC a plain
+`return [[X alloc] init]` from an `id`-returning function is autoreleased, and
+handing a +0 object to a `new*` caller that releases it is an over-release — a
+crash inside the render server, which would be indistinguishable from the stub
+being wrong.
+
+### Where the trace will stop, read off §5's table
+
+§5 lists QuartzCore's failure strings in the order a render hits them. Matching
+them against the stub set predicts the b490 log before it exists, and — more
+usefully — says which line means "the stub is working" and which means "the
+stub is the problem":
+
+| §5 string | what answers it now | expected |
+|---|---|---|
+| `Failed to create MTLCommandQueue` | our `newCommandQueueWithDescriptor:` override | must **not** appear |
+| `Unable to create MTLTexture for destination IOSurface` | `newTextureWithDescriptor:iosurface:plane:` → vendor method → dummy | must **not** appear |
+| `Failed to load Metal library: %@` | `_MTLDevice -newLibraryWithFile:error:` — **implemented by the base, not stubbed** | may appear |
+| `Metal render pipeline failed to compile: %s` | `newRenderPipelineStateWithDescriptor:error:` → dummy | may appear, harmlessly |
+| `cannot have null pipeline state` | — | must **not** appear |
+
+The library row is the one to watch. `newLibraryWithFile:error:` is on
+`_MTLDevice` (`0x182fc7aac`), so it is *not* covered by the resolver and runs
+for real; if it returns nil without an accelerator behind it, QuartzCore logs
+`Failed to load Metal library` and gives up before the pipeline stage. That
+would still be a useful log — it names the next single override — but it would
+not be the full sequence F1 is asking for.
+
+### What b490 produced: the device is accepted, and the system dies
+
+The mechanism works, and that is the result worth having:
+
+```
+guard isSubclassOfClass:MTLIOAccelDevice -> 1
+-initWithAcceleratorPort:0x9a07 (stub route, super init only)
+  super = MTLIOAccelDevice
+  [super init] -> non-nil
+  device ready, MTLDevice=1 MTLDeviceSPI=1
+CALL   dev featureProfile
+CALL   dev maxBufferLength
+CALL   dev newCommandQueueWithDescriptor:
+MISS O setLabel: types=@@: -> dummy
+CALL   dummy setLabel:
+MISS O device types=@@: -> dummy
+CALL   dummy device
+USER_FATAL_ABORT: pid=46[backboardd] pc=0x1aca0be6c far=0x0 esr=0x92000005
+```
+
+`MTLAddDevice` accepts a device that has no accelerator connection behind it.
+71 backboardd starts produced 71 devices and 71 identical crashes, so this is
+deterministic, not a race.
+
+**But the display never comes up**: `now showing surface` is 0, against 1 in
+b489, and there is no `booted to homescreen`. That is the important finding,
+and it is not a bug in the stub:
+
+> **A registered device is worse than a refused one.** CoreAnimation abandons
+> the path that works the moment it has a device to use, so a half-built
+> driver does not degrade gracefully — it takes the display down with it.
+
+### Where it dies, and why the location was not guessed
+
+`pc = 0x1aca0be6c`, and the image base is not in the log. It was recovered by
+searching the shared cache for the faulting instruction bytes
+(`60 16 41 f9 | 08 00 40 f9 | 08 31 40 f9`, i.e. `ldr x0,[x19,#0x228]` /
+`ldr x8,[x0]` / `ldr x8,[x8,#0x…]`): two hits, the first at `0x18530be68`, and
+`0x1aca0be6c - 0x18530be6c` gives a slide of `0x27700000`. That lands in
+**QuartzCore.framework** at `+0x44e6c`. Symbols there are `<redacted>`, so the
+offset is the identifier.
+
+The code, with the one name that could be resolved:
+
+```
+18530bde8  bl   0x182fd9e28        ; _MTLCreateSystemDefaultDevice
+18530bdf0  cbz  x0, <bail>         ; NULL-checked -- and it was NON-NIL
+18530bdf4  w21=1 ; x3=1 ; x2=0 ; x1=0 ; x4=0
+18530be08  bl   0x1853c5818        ; f(device, nil, 0, 1, nil) -> NULL
+18530be0c  str  x0, [x19, #0x228]  ; stored WITHOUT a check
+18530be68  ldr  x0, [x19, #0x228]
+18530be6c  ldr  x8, [x0]           ; x0 == NULL -> data abort, far=0
+```
+
+`esr = 0x92000005` is a translation fault at level 1 and `far = 0`. So QuartzCore
+obtains the device, calls exactly one device-based factory, and dereferences the
+result without checking it. **The only device factories still running for real
+at that point were the six library ones**, which is what b491 stubs.
+
+Note the shape of the trap for the next reader: `0x1853c5818` is *not* a stub
+in our plugin, so no `MISS` line appears — the trace stops one call before the
+crash and the missing call is invisible from the plugin's side.
+
+### b491: stubbing the library factories changed nothing, and that named the bug
+
+The first hypothesis was that the NULL came from a library factory, because
+those were the only device factories still running for real. b491 stubbed all
+six (`newDefaultLibrary`, `newLibraryWithFile:error:`, `newLibraryWithURL:error:`,
+`newLibraryWithData:error:`, `newLibraryWithSource:options:error:`,
+`newDefaultLibraryWithBundle:error:`) and the trace was **byte-for-byte
+identical** — same five calls, same crash, 71 more times. So the NULL is not a
+library.
+
+The function that returns NULL is QuartzCore `+0xFE818`, and disassembling it
+identifies it immediately: it contains `newCommandQueue`, `setLabel:` and
+`device`, which is exactly the trace we had been reading.
+
+```
+1853c592c  "newCommandQueue"   x0 = x23 (the device)
+1853c5934  bl objc_msgSend                 ; queue = [device newCommandQueue]
+1853c593c  str x0, [x8, #0x28]             ; keep the queue
+1853c5944  "setLabel:"
+1853c5960  "device"                        ; x0 = [queue device]
+1853c5964  bl objc_msgSend
+1853c5968  cmp x0, x23                     ; *** compare with the device ***
+1853c5974  cbz w0, <error path>            ; mismatch -> return NULL
+```
+
+**QuartzCore asks the queue for its device and compares the pointer with the
+device it created the queue from.** A stub that answers `-device` with a fresh
+dummy fails that comparison, the function returns NULL, and the caller
+dereferences it unchecked.
+
+So `-device` is the one selector where "answer with a dummy" is the wrong
+answer — it has to answer with the object that was asked for. `MTLCommandQueue`,
+`MTLCommandBuffer` and `MTLResource` all declare it, so a single
+`-[OP2MetalDummy device]` returning the published device covers every dummy
+that will ever be handed out. b492 does exactly that.
+
+The general lesson is worth keeping: a stub is not "anything non-nil", it is
+"the same object for every question about identity". Anywhere the framework
+does `a == b` or `[a device] == b`, a fresh dummy is a wrong answer that looks
+like a correct one.
+
+### b492: the sequence, and the second class of wrong answer
+
+With `-device` fixed the trace runs past the queue and reaches the real render
+path. It is stable across processes, so this is CoreAnimation's bring-up
+sequence for the compositor, in order:
+
+| # | call | answered by |
+|---|---|---|
+| 1 | `[device featureProfile]` | override → 0 |
+| 2 | `[device maxBufferLength]` | override → 256 MB |
+| 3 | `[device newCommandQueueWithDescriptor:]` | override → dummy |
+| 4 | `[queue setLabel:]` | resolver |
+| 5 | `[queue device]` | **dummy → the device** (the b490 fix) |
+| 6 | `[device newLibraryWithFile:error:]` | override → dummy |
+| 7 | `[queue setGPUPriority:]` | resolver |
+| 8 | `[library newFunctionWithName:constantValues:error:]` | resolver |
+| 9 | `[device newTextureWithDescriptor:iosurface:plane:]` | override → dummy |
+| 10 | `[texture pixelFormat]` | **must be a number** |
+| 11 | `[texture width]` | **must be a number** |
+| 12 | `[texture height]` | **must be a number** |
+
+Note call 9: `types=@40@0:8@16^{__IOSurface=}24Q32`. That is the IOSurface CA
+wants composited into, handed over at the first point in the sequence where it
+is visible — the address rung F3 has to turn into a physical page.
+
+Then backboardd died again, but for a completely different reason:
+
+```
+validateMTLPixelFormat:174: failed assertion
+  `pixelFormat (4301506624) is not a valid MTLPixelFormat.'
+```
+
+`4301506624` is `0x100604000` — a pointer. `-pixelFormat` had fallen through to
+the `"@@:"` default and returned a dummy **object** where an enum was expected.
+
+**That is the second class of wrong answer, and it is systematic.** The type
+encoding was being looked up only in `MTLDevice`/`MTLDeviceSPI`, so every
+selector declared on `MTLTexture`, `MTLLibrary`, `MTLCommandQueue` and the rest
+was treated as object-returning. A stub that answers a getter with a pointer
+does not fail at the call site; it fails much later, in a validation routine
+that reports the pointer as if it were a bad enum value.
+
+Two fixes, both in b493: search every relevant Metal protocol for the encoding,
+and give the dummy the numbers it is asked for — `pixelFormat`, `width`,
+`height`, `length` — with legal defaults (`80` = `MTLPixelFormatBGRA8Unorm`,
+not `0`, which is `MTLPixelFormatInvalid`), filled from the descriptor the
+texture was created with.
+
+### b493: the trace reaches the draw, and stops at the one answer that is memory
+
+Both fixes landed, and the pixelFormat assert is gone: the failure moved from
+`sig=6` (an assertion, in a validation routine) to `sig=11` (a fault), which
+is the signature of the stub now being wrong in a *different* way rather than
+being wrong about the same thing.
+
+The sequence is stable and much longer than b492's — this is CoreAnimation's
+compositor bring-up, in order, with the receiver named where the log can tell
+it apart:
+
+| # | call | answered by |
+|---|---|---|
+| 1 | `[device featureProfile]` | override → 0 |
+| 2 | `[device maxBufferLength]` | override → 256 MB |
+| 3 | `[device newCommandQueueWithDescriptor:]` | override → dummy |
+| 4 | `[queue setLabel:]` | resolver, **`v24@0:8@16`** (b492 saw `@@:`) |
+| 5 | `[queue device]` | dummy → **the device** |
+| 6 | `[device newLibraryWithFile:error:]` | override → dummy |
+| 7 | `[library setGPUPriority:]` | resolver |
+| 8 | `[device newTextureWithDescriptor:iosurface:plane:]` | override → dummy |
+| 9 | `[device newTextureWithDescriptor:]` | override → dummy |
+| 10 | `[texture storageMode]` | resolver, `Q16@0:8` → 0 |
+| 11 | `[library newFunctionWithName:constantValues:error:]` | resolver → dummy |
+| 12 | `newRenderPipelineStateWithDescriptor:error:` | resolver → dummy |
+| 13 | `[queue commandBuffer]` | resolver → dummy |
+| 14 | `[cb enqueue]` | resolver |
+| 15 | `[cb fragmentRenderCommandEncoderWithDescriptor:]` | resolver → dummy |
+| 16 | `[cb addCompletedHandler:]` | resolver, `v24@0:8@?16` |
+| 17 | `[cb renderCommandEncoderWithDescriptor:]` | resolver → dummy |
+| 18 | `setVertexBuffer:offset:atIndex:` | resolver, `v40@0:8@16Q24Q32` |
+| 19 | `setFragmentBuffer:offset:atIndex:` | resolver, same |
+| 20 | `setVertexBufferOffset:atIndex:` | resolver, `v32@0:8Q16Q24` |
+| 21 | `setFragmentBufferOffset:atIndex:` | resolver, same |
+| 22 | `drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:` | resolver, `v56@0:8Q16Q24Q32@40Q48` |
+| 23 | `setViewport:` | resolver, `v64@0:8{?=dddddd}16` |
+| 24 | `[device newBufferWithLength:options:]` | resolver → dummy |
+| 25 | `[buffer contents]` | resolver, `^v16@0:8` → **0** |
+
+Then, immediately:
+
+```
+USER_FATAL_ABORT: pid=46[backboardd] pc=0x1d3a5ae04 far=0x0 esr=0x92000045
+REGS: x0=0x0 x1=0x104000f40 x2=0x20 x3=0x20 ...
+```
+
+`esr = 0x92000045` is a **write**, level 1, and `x2 = 0x20`: the caller wrote 32
+bytes to the NULL that `-contents` returned. Note `-contents` is typed `^v`, so
+the resolver classified it as a scalar and answered 0 — the *opposite* mistake
+to b492's, where an enum was answered with a pointer. Both come from the same
+error: **treating every selector as a question about identity.**
+
+`-contents` is not an identity question. It is memory the framework writes
+*through*, and no value short of real writable memory is correct.
+
+The log also explains a call that is missing rather than present: there is no
+`MISS` line for `newBufferWithBytes:length:options:` because `_MTLDevice`
+implements it as `newBufferWithLength:` followed by a `memcpy` into
+`-contents` — which is exactly calls 24 and 25. So overriding `contents` fixes
+both spellings, and the missing MISS line is not a missing call.
+
+Two more facts worth keeping from this trace:
+
+- **The draw is indexed.** `drawIndexedPrimitives:` arrives with an index
+  buffer, so the display list needs the index bytes, not just a vertex count.
+- **`setRenderPipelineState:` never appears**, and neither does
+  `presentDrawable:`. The encoder is a dummy, so nothing associates the
+  pipeline with the draw — the trace gives the shape of the work, not a
+  validated render.
+
+### b494: the display list, and the first boot where a registered device keeps the display
+
+Rung F2 landed with the `contents` fix, and the result is the first boot in
+which a registered Metal device does **not** take the display down:
+
+```
+plugin loaded:  56      device ready: 56     refused: 0    null-assert: 0
+backboardd USER_FATAL_ABORT: 0            <-- b490/b492/b493 all had one per start
+SpringBoard USER_BREAKPOINT: 31           <-- CoreFoundation +0x2e04
+now showing:    1                          <-- b490/b492/b493 all had 0
+booted to homescreen: 0
+```
+
+> **Read `booted to homescreen: 0` as an instrument that has never produced a value,
+> not as a measurement of zero.** It has never fired in any of the 723 logs in `out/`,
+> and the string is not in the kernel source. The home screen *was* reached — seen on
+> the panel — before the GPU work, and during GPU boots the panel is showing this
+> port's own test output. Full check and both directions it rules out: **§7.26**.
+
+The 25-call bring-up sequence now completes instead of dying at `contents`, and
+CoreAnimation renders its content into the dummy device. `backboardd` no longer
+crashes at all; the only trap left is SpringBoard's, at the same
+`_CFRelease(NULL)` site as the pre-existing wallpaper defect (`_CFRelease`'s
+`brk #1` is at CoreFoundation `+0x2e04`, and it is reached immediately after
+`commitAndWaitUntilSubmitted` returns).
+
+**The wallpaper trap is not caused by the plugin.** It is the same defect the
+`b482clean` revert works around, it happens with no Metal device at all, and no
+Metal call appears between `commitAndWaitUntilSubmitted` and the trap — so the
+NULL is built inside QuartzCore/SpringBoardFoundation, not handed back by a
+stub. What the plugin changes is only that the rest of the system survives it.
+
+`logd` also dies (7–21 times per boot, `pc` in a NULL deref, `far=0`) in every
+one of b492/b493/b494, including the boot with no backboardd crash. It is
+pre-existing and unrelated to the plugin; it is worth one line here only so
+that a later reader does not mistake it for a regression.
+
+#### The display list itself (F2's deliverable)
+
+What CoreAnimation asked for, with the arguments the trace now carries:
+
+| what | value |
+|---|---|
+| shaders | `ca_uber_vertex_lp0`, `ca_uber_fragment_lp0_cp0_fo0`, `ca_uber_fragment_lp0_cp0_fo1`, `downsample_4_frag` |
+| vertex buffer | one 262144-byte buffer, offsets 0…1024; the first quad reads `0.00 162.00 0.00 1.00 / 0.00 162.00 0.00 1.00` |
+| draws | `drawIndexedPrimitives` type=3 (triangle), count=6, itype=0 (UInt16), off=384/640/1024 |
+| indices | `0 1 2 2 3 0` and `0 1 3 3 2 0` — two triangles per quad |
+| viewport | `0,0 1242x2208 z 0..1` for the composite, `0,0 162x162` for the tile |
+| scissor | `{?=QQQQ}`, set per encoder |
+| textures | `newTextureWithDescriptor:iosurface:plane:` 1242x2208 **surface=0x100a33370**, plus two 162x162 scratch textures with no surface |
+| samplers | `newSamplerStateWithDescriptor:` |
+| commit | `commitAndWaitUntilSubmitted` (SPI), not `commit` |
+
+Two of those are new information and both matter for F4:
+
+- **The composite target is the IOSurface CA was handed** (`surface=0x100a33370`,
+  `pf=80` BGRA8, 1242x2208), which is the surface the kernel logs as
+  `create id 2 1242x2208 fmt 0x42475241 bpe 4 bpr 5120 size 11304960`. Naming
+  that surface is what rung F3 needs, and the two logs already agree on it.
+- **The vertex data is real geometry, in floats, in one buffer.** A quad is 6
+  indices and 4 vertices of 16 bytes; the tile pass reads its vertices from the
+  same buffer at a different offset. That is small enough to hand to the CP
+  directly (F4) rather than to emulate.
+
+### b495: the surface has a name and a physical address (F3)
+
+The composite surface is now identified on both sides of the boundary, which
+is the whole of rung F3:
+
+```
+OP2 METAL:   texture pf=80 1242x2208 surface=0x100f37540 id=2 plane=0
+OP2 SURF: backboardd phys id 2 0x959ff000 +0xac8000 bpr 5120 contig 1 below4g 1 scanout 0
+```
+
+Read as a set of independent checks, all of which pass:
+
+- `+0xac8000` is `11304960` = `1280 * 4 * 2208`, i.e. the whole allocation is
+  one contiguous run, and `bpr 5120` matches the `create` line's own stride.
+- `below4g 1`: the GPU's addresses are 32-bit, so a surface above 4 GB would be
+  unreachable however contiguous it is.
+- `id=2` on the plugin side is `IOSurfaceGetID` of the pointer CA handed over.
+  The lookup is dynamic (`dlsym(RTLD_DEFAULT, "IOSurfaceGetID")`) and the
+  `NOT FOUND` line never appeared, so IOSurface.framework is there and the
+  pointer→id bridge works. **That bridge is what F4 needs**: userspace holds a
+  pointer, the kernel holds an allocation, and the id is the only name both can
+  say.
+
+**One correction to F3's test, and it matters for F4.** The test in §8 was
+written as "the logged phys matches the address the framebuffer is scanning
+out". It does not, and cannot: **no surface reports `scanout 1` in 880 s of
+capture.** Every surface CA creates is offscreen — the wallpaper's 1242x2208
+composite, and a stream of 256x1 / 162x162 / 194x237 scratch surfaces. So the
+`scanout` field is answering a narrower question than its name suggests, and
+F4's target is the composite surface (id 2).
+
+**b497 then showed that the conclusion drawn from that — "the panel is fed by
+the CPU path, so nothing we render can be seen" — was wrong.** The line
+
+```
+OP2 FB: now showing surface 2 (swap target 2)
+```
+
+was present in b495 and b496 all along. Surface 2 **is** what the display
+presents; `scanout 0` only says its physical address is not the one
+`op2_fb_last_direct_phys` recorded, i.e. it is not the direct-scanout buffer.
+The two fields answer different questions, and the decisive evidence is not a
+flag at all: **a fill written into surface 2 by the GPU appeared on the panel as
+a blue horizontal line.** `scanout` has only ever held one value in this project,
+which is exactly the state the measurement rules warn about — a field with one
+observed value is unexercised, and reading a meaning into it is a guess. The
+`scanout` field stays in the line because the day a surface reports 1, that is
+the surface a real compositor has to render into.
+
+Nothing regressed: 57 devices, 0 refused, 0 null-assert, `now showing 1`,
+25 SpringBoard traps at CoreFoundation +0x2e04 — the same state as b494.
+
+### b496: `ring=1` in the log, and no ring
+
+b496 was F4a's first attempt: fill 64 KB of opaque red into surface id 2 from
+`-commit`, with `op2_gpu=65` (probe + the C2 ring). The plugin reached the
+kernel — the selector was right, the surface id was right, the phys lookup
+worked in b495 — and the answer was:
+
+```
+OP2 KMD: fill id 2 off 0 words 0/2048 pat 0xff0000ff -> ok 0 fences 0/4 wrong 0 first 0x00000000 phys 0x0 0 us
+OP2 METAL: F4: fill 0 -> kr 0xe00002bc
+```
+
+while the boot line itself said
+
+```
+OP2 GPU8916: op2_gpu=0x41 (probe=1 tune=0 vbif=0 tz=0 sec=0 cb=0 ring=1 ...)
+OP2 GPU8916: stage B complete
+```
+
+and **there was no `OP2 GPU8916 C2:` line at all** — not the ring's, not a
+refusal. Three defects, all on the kernel side, none in the fill:
+
+**1. The guard had no `else`.** `ringStart()` was called from inside
+`if (fFlags & OP2_GPU_FLAG_TZ)`, so a boot that asked for RING without TZ never
+called it, and nothing printed a reason. The log's `ring=1` described a request,
+not a fact. This is the same shape as the §-level rule "a guard with no `else`
+cannot tell you it did not fire" — here it cost the whole boot, because the one
+line that would have said "not asked" was the line that was missing.
+
+**2. The precondition was unobtainable.** `ringStart()` refused unless
+`gOP2TZ.cbRan`, and only `op2_gpu8916_read_cb()` sets that, and that only runs
+under TZ + SEC + CB. So even called, it would have refused: satisfying the ring
+required three flags that have nothing to do with wanting a ring. **A
+precondition that is a measurement must be obtainable by whoever needs it.**
+`ensureBypass()` now performs the measurement on demand — `probe_tz()`,
+`sec_setup()` (which needs `gOP2TZ.ran` first), the SMMU's own clocks, then
+`read_cb()` — and both callers use it. The clocks are not optional: without them
+the context-bank read resets the SoC (b283 stopped mid-line exactly there).
+The verdict itself is not new: b455/b456 measured
+`both GPU contexts are in BYPASS` on this device.
+
+**3. `gOP2C2.ran` was set before the ring existed.** It was `ringStart()`'s
+first statement, ahead of the precondition and ahead of `IOMallocContiguous`. So
+`getInfo()->ringUp` and `fillSurface()`'s gate both read true for a ring that did
+not exist, and the next submit would have dereferenced a NULL `fRingVirt` — a
+latent kernel NULL write, not merely a misleading number. `ran` is now set at the
+one point where it is true: after `CP_RB_BASE`, `CP_RB_CNTL` and `CP_RB_WPTR`
+name the ring. **"Programmed" and "proved" are different questions**: `ran`
+answers the first, the four fences answer the second, and conflating them is how
+a refused ring reports itself as up.
+
+Two smaller corrections came with it. `fillSurface()` returned `false` at six
+places with no log line, which is why the plugin's `kr 0xe00002bc` was the only
+symptom; every early return now names its cause and its numbers. And the fill
+started lazily from the submit rather than from the boot flag, since a submit is
+the moment the ring is actually needed — with `ran` as the single authority, so a
+ring that failed its own proof still gets a fill reported on its own terms
+instead of inheriting a verdict about two other packets.
+
+### b497: the ring starts from `op2_gpu=65` alone, and the GPU's pixels reach the panel
+
+Two things were wrong with b496 and both are now measured, not argued. First the
+ring:
+
+```
+OP2 GPU8916: op2_gpu=0x41 (probe=1 tune=0 vbif=0 tz=0 sec=0 cb=0 ring=1 ...)
+OP2 GPU8916 C2: measuring the context banks on demand (the TZ flags did not ask for it)
+OP2 GPU8916: SMMU secure config restored for both GPU contexts
+OP2 GPU8916: CB0 gfx3d_user SCTLR=0x30000000 M=0 TTBR0=0x00000000
+OP2 GPU8916: CB1 gfx3d_priv SCTLR=0x30000000 M=0 TTBR0=0x00000000
+OP2 GPU8916 C2: ring PROGRAMMED (0x91b50000 65536 B) - a submit is safe from here
+OP2 GPU8916 C2: ME unhalt 0x50000002 -> 0x00000000 (halted=0)
+OP2 GPU8916 C2: scratch=0xc0ffee01 exec=1 | mem cached=0xbeef5678 uncached=0xbeef5678
+OP2 GPU8916 C2: scratch AND memory both landed - the ringbuffer path works end to end
+```
+
+The ring now stands on the one flag that asks for it. `ensureBypass()` ran the
+measurement nobody else had asked for, found both banks at `SCTLR.M = 0`, and
+the ME executed a scratch write **and** a memory write — the discriminator that
+separates "the CP fetches" from "the CP runs".
+
+Then the fill, and this is the part that closes F4a's sentence:
+
+```
+OP2 SURF: backboardd phys id 2 0x978a2000 +0xac8000 bpr 5120 contig 1 below4g 1 scanout 0
+OP2 KMD: fill id 2 off 0 words 2048/2048 pat 0xff0000ff -> ok 1 fences 1/4 wrong 0 first 0xff0000ff phys 0x978a2000 500051 us
+OP2 KMD: fill id 2 off 8192 words 2048/2048 pat 0xff0000ff -> ok 1 fences 0/4 wrong 2048 first 0x00000000
+OP2 KMD: fill id 2 off 16384 words 0/2048 ... -> ok 0
+OP2 FB: now showing surface 2 (swap target 2)
+```
+
+**`wrong 0 first 0xff0000ff` is the claim**: the CP wrote 8192 bytes into the
+composite surface at `0x978a2000`, and the kernel read every one of them back
+through its own mapping and found the pattern. And the panel agreed — a blue
+horizontal line appeared at the top of the screen, which is the first pixel this
+port has ever produced with the GPU.
+
+The colour is worth recording because it corrects a comment rather than a
+measurement. `0xFF0000FF` is a 32-bit word, so little-endian memory holds
+`FF 00 00 FF` — **B=0xFF, G=0, R=0, A=0xFF, i.e. blue.** The source comment said
+"BGRA: B=00 G=00 R=FF" and predicted red, which reads the word in the wrong byte
+order. The surface format is `0x42475241` = `'BGRA'`, so the byte order is not in
+doubt; the comment was.
+
+**What the numbers also expose, and it took two more boots to name.** Only one
+chunk of eight landed in b497, and the first reading — "2048 single-word writes
+cost 500 ms, so the waits are too short" — was wrong. b498 fixed the waits and
+came back **worse**: 30 plugin loads, 113 traps, `RPTR=27008 WPTR=37061` on a
+16384-dword ring. The pointers had left the ring, and the cause was in
+`fillSurface`:
+
+```c
+w = op2_c3_fence(ring, start + w, ...)      /* w was RELATIVE */
+```
+
+`op2_c3_fence(ring, w, …)` takes an **index** into `ring` and returns the next
+index, so after the first call `w` held an absolute index and the second call
+added `start` again. With `start == 0` that is correct by accident — which is
+exactly why chunk 0 landed and nothing else, and why the failure looked like a
+timeout. With `start == 6156` the third fence was written at `6156 + 18459 =
+24615`, i.e. 32 KB past the end of a 64 KB ring, and the published WPTR became
+30777. Every later append was then refused as ring-full, and SpringBoard
+crash-looped.
+
+**The rate was never measured.** 500 ms per chunk was measured *through* that
+bug: the WPTR was bogus, so the CP was chasing a pointer far outside the ring
+and the wait timed out. b499, with one absolute cursor from the first packet to
+the WPTR publish, measured **256 words in 0.3–13 ms** — three orders of
+magnitude cheaper. A measurement taken through a defect reports the defect, and
+this one was reported as a hardware limit.
+
+The waits are still worth fixing on their own terms — a constant poll for a
+variable amount of work is wrong whatever the rate — so `op2_fill_drain()`
+(wait for `RPTR == WPTR`, bounded by the outstanding dwords) and a fence wait
+proportional to `words` both stay. But the fix that mattered was the cursor,
+plus two guards that make the next occurrence self-announcing: `if (at !=
+start + need)` refuses to submit and prints the mismatch, and `fences < 4` now
+prints the four dwords actually read against the prefill value, so "never
+written" and "written with the wrong value" can no longer be confused.
+
+b499 then produced the clean line:
+
+```
+8 x  fill id 2 off <n> words 256/256 pat 0xff0000ff -> ok 1 fences 4/4 wrong 0 first 0xff0000ff
+OP2 METAL: F4: 8/8 fills, 32 fences, 0 wrong of 2048 dwords
+```
+
+with **1** plugin load, 4 traps, 0 ring-full, 0 drain timeouts, 0 cursor
+mismatches — every chunk that did not start at ring offset 0 included.
+
+A third failure in the same boot is worth noting because it was mine, not the
+driver's: the system partition was flashed with `SKIP_ROOTFS=1` on the reasoning
+that the plugin bundle was unchanged, after an earlier aborted sparse flash had
+written only 1 of 21 chunks. `cat_idlookup returned (2)` ×70, `cannot mount
+root`, no SpringBoard — a wasted boot. **An aborted sparse system flash corrupts
+the partition, not just the USB endpoint**, so `SKIP_ROOTFS=1` is only safe when
+the previous full flash completed.
+
+## 7.8 b500: the draw wedges the CP, and two instruments were lying
+
+F4a was a fill. A fill has no geometry, no pitch and no target size, so it would
+work identically with the render backend dead. F4b-1 therefore pointed the draw
+stream that has run since b420 at surface 2: same stream, same state, two inputs
+moved — `tgtPhys` became the surface's physical address, and `gOP2C3Geom` became
+a 64×64 box **at the surface's `bytesPerRow`** (5120 B = 1280 px a row).
+
+It ran, and it wedged the GPU:
+
+```
+OP2 GPU8916 F4b: draw id 2 phys 0xb1261000 1242x2208 pitch 5120 box 64
+    -> ok 0 fences 3/4 changed 0/4096 box r0-0 c0-0 outside 0 (nz 1920/1920) first 0xff0000ff 485129 us
+OP2 GPU8916 F4: CP did not catch up within 128 ms (RPTR=6464 WPTR=7163)   x29
+OP2 KMD: fill id 3 ... -> ok 1 fences 0/4 wrong 256                        (every later submit)
+9 plugin loads, 0 "booted to homescreen"
+```
+
+> Same instrument as above, same caveat: **§7.26**. Zero here is not a statement about
+> the device. The GPU boots displace the home screen because they own the scanout.
+
+`RPTR=6464` does not move across twenty-nine consecutive drains while `WPTR`
+advances: the CP is parked, not slow. F0/F1/F2 landed and F3 — the fence behind
+`CP_WAIT_FOR_IDLE` — never did, which is the stream's own signature for "the
+pipe is holding work that never completes".
+
+The likely cause is the target description disagreeing with itself. `FBDIM` said
+the buffer is 64 px wide; `BUF_INFO` said each row is 1280 px from the next. Those
+two answer "where does row 1 begin" differently, and the RB's bin walk is built
+on both. b501 removes the disagreement rather than arguing about it: `kGeom64`
+unchanged (pitch 256 B = 64 px, the description the pipe has drawn with since
+b420) with only the address moved to the surface. The RB then writes the
+surface's first 16 KB contiguously.
+
+Two instrument defects in the same boot, both of the class this project keeps
+re-learning:
+
+- **One word, two meanings, adjacent lines.** The kernel printed `-> ok 0` for
+  `landed == 4` and `OP2 KMD` printed `-> ok 1` for the function's return value,
+  on the same submission. A reader could not tell which was which. The kernel
+  line now says `fences` only.
+- **`fences 3/4` was reported as a verdict on a CONSTANT 300 ms wait.** b424 had
+  already paid for exactly this — the panel draw needed 2.6 s and was called dead
+  at 300 ms. The wait now scales with `box*box/8` ms, and when the count is short
+  the line prints the four dwords, `RPTR`/`WPTR`, `CP_HW_FAULT`,
+  `RBBM_INT_0_STATUS` and `CP_ME_CNTL`. `RPTR` is what separates "still running"
+  from "stopped for ever", and in b500 that distinction was visible only in the
+  *next process's* log — after the crash.
+
+A third defect was in the runner and it cost nothing because it fired before the
+flash: the preflight checked the **kernel** image for a **plugin** string
+(`the 3D pipe wrote %u/%u dwords`) and reported MISSING. Preflight greps the
+binary; a string that lives in the other binary is a false negative by
+construction, which is the same mistake as a FORMAT string in a `SHOW` filter.
+
+## 7.9 b501/b502: the draw hangs, and b500/b501 never tested the surface
+
+b501 repeated b500 with a coherent target description — `kGeom64`, pitch 256 B,
+only the address moved to the surface — and produced the same `fences 3/4`. Its
+own diagnostic is what made the failure readable, and it is the line b500 should
+have had:
+
+```
+OP2 GPU8916 F4b: fences 3/4, want 0x50000020..0x50000023,
+    have 0x50000020 0x50000021 0x50000022 0xdeadbeef (prefill 0xdeadbeef)
+    RPTR=6383 WPTR=6383 start=6245 w=138 fault=0x00000000 int0=0x00000000 me=0x00000000
+```
+
+F0/F1/F2 landed; F3, the fence behind `CP_WAIT_FOR_IDLE`, never did; no fault;
+the CP unhalted. The CP executed the draw and then blocked waiting for a pipe
+that never went idle. The stream is **138 dwords**, not the 768 that b476
+budgeted, and `w` had never been printed before.
+
+**RPTR is a fetch pointer, not a retirement pointer.** At the draw's own wait
+RPTR equalled WPTR while F3 was missing, and 135 drain timeouts later it read
+6464 — further on, with the CP still stopped. So RPTR says how far the CP has
+*read*, which is why the four fence dwords are the verdict and RPTR is only
+corroboration. b500 read the reverse and spent a boot on a throughput theory.
+
+### The control, and why it was the only way to attribute anything
+
+`changed 0` is produced by two different faults: the draw is wrong, or the
+memory hangs the RB. b500 and b501 could not tell them apart, so neither could
+say anything about surface 2.
+
+b502 therefore draws **the same stream into a 16 KB page the driver allocates**
+and prefills with `0xcdcdcdcd` — memory the 3D pipe has written into since b382
+— *before* touching the surface, and skips the surface draw unless the control
+retires:
+
+```
+OP2 GPU8916 F4b: control into the driver's own page 0xaf10a000: fences 3/4
+    changed 0/4096 outside 0 first 0xcdcdcdcd (prefill 0xcdcdcdcd)
+OP2 GPU8916 F4b: NO SURFACE VERDICT -- the control draw did not retire (3/4
+    fences) into memory this driver owns and the pipe has written before, so
+    the draw itself is what hangs and surface 2 was never tested
+```
+
+**The draw is what hangs.** Same fences, same `start=6245 w=138`, at an address
+the driver owns. So b500's and b501's `changed 0` is not evidence about surface
+2 at all, and F4b-1's original hypothesis — that the surface's address or pitch
+was the problem — is falsified. The control cost one 64×64 draw and turned two
+uninterpretable boots into one attributable result.
+
+The rule, and it is the same one as b496's: **a measurement that two different
+faults produce identically needs a control that differs in exactly the variable
+under test.** Here that variable was the memory, so the control had to own its
+memory — drawing into the surface twice would have varied nothing.
+
+b502's other numbers: 8/8 F4a fills still land (32/32 fences, 0 wrong) — the
+fill path is unaffected by any of this — 40 control draws ran, 0 retired, and
+SpringBoard crash-looped 41 times because a wedged pipe takes the display with
+it. That cost is expected until the draw works, and it is why the draw runs last.
+
+### What b503 bisects
+
+With the fault located in the draw, the next split is the vertex data. With
+`A306_D4_VS_FETCH` on, the SP takes x and y from the buffer through
+`VFD_DECODE`; a misconfigured decode yields positions that are not the floats
+that were written, and a rasteriser handed NaN or an out-of-range position is
+the classic way to hang a pipe without faulting it. With it off the position
+comes from `c0`, a constant written since b325, and the VFD is out of the
+question. Every dependent field moves with the switch (`A306_VS_TOTAL_IN`, the
+program, the fetch address, `VFD_CTL0`, the decode), so it is a whole coherent
+configuration and not one register poked in isolation.
+
+## 7.10 b504/b505: a truncated stream is not a bisection
+
+b503 exonerated the vertex fetch (`A306_D4_VS_FETCH` 0, byte-identical stream and
+byte-identical result: `start=6245 w=138`, `fences 3/4`). The remaining candidates
+were the two packets between F2 and F3 — `CP_WAIT_FOR_IDLE` and
+`CP_EVENT_WRITE(ZPASS_DONE)` — and b504 tried to separate them by passing
+`drain=0` to the stream builder.
+
+**b504 measured nothing, and its own log says so.**
+
+```
+op2_c3_sysmem_stream_d(...)
+{
+    ...
+    w = op2_c3_fence(ring, w, statusPhys, f2Dw, f2Val);
+
+    if (drain == 0U) {
+        return w;                      /* <- F2, and that is the end */
+    }
+
+    ring[w++] = cp_type3_packet(CP_WAIT_FOR_IDLE_OP, 1);   /* 2 dwords */
+    ...
+    ring[w++] = A306_CP_EVENT_ZPASS_DONE;                  /* 2 dwords */
+    ... type-0 separator ...                               /* 2 dwords */
+    ring[w++] = CP_EVENT_CACHE_FLUSH;                      /* 2 dwords */
+    w = op2_c3_fence(ring, w, statusPhys, f3Dw, f3Val);    /* 3 dwords */
+    return w;
+}
+```
+
+`drain=0` returns at F2, so it deleted the wait, the event, the flush **and the
+fence that was supposed to report on them**. The log recorded the cost:
+
+| boot | `w` | fences |
+|---|---|---|
+| b503 | 138 | 3/4 |
+| b504 | 127 | 3/4 |
+
+138 − 127 = 11 dwords, which is the whole tail: 2 + 2 + 2 + 2 + 3. And the fourth
+fence dword was still the prefill, printed next to the count on the same line:
+
+```
+have 0x50000020 0x50000021 0x50000022 0xdeadbeef (prefill 0xdeadbeef)
+```
+
+**`fences 3/4` there counted a fence that was never emitted.** Nothing hung. The
+CP was never asked to drain. b504's pre-registered reading — "3/4 still means the
+CP is blocked at ZPASS_DONE" — was wrong in the one way the instrument could not
+show: the ladder it read is only meaningful if the last rung is written.
+
+Three rules come out of it, and the first is the one that was missed:
+
+1. **A probe that removes a packet must not also remove the fence behind it.**
+   The fence is the measurement; deleting work is only a bisection if the
+   measurement of that work survives. `drain` was written for batching, where
+   dropping the tail is correct because the *next* stream carries it — reusing it
+   as a probe removed the tail with nothing behind it.
+2. **A stream length is a claim to check, not a number to note.** I read `w=127`
+   and attributed the whole 11-dword difference to `CP_WAIT_FOR_IDLE`, a
+   2-dword packet. Printing the packet sizes beside `w` would have caught it in
+   the same line that reported it.
+3. **"Never written" and "written wrong" are different faults, and the prefill is
+   what tells them apart** — the log printed `prefill 0xdeadbeef` and I read past
+   it. A fence dword equal to the prefill is not a failed fence; it is an absent
+   one.
+
+### RBBM_STATUS, decoded
+
+b504 also printed `rbbm 0xc0080001` and I read it as "the pipe reports itself
+busy". It does not. With this driver's own masks (`ALWAYS_ON` bit 0,
+`BLOCK_MASK` bits 1..15, `AHB_MASK` bits 16..21):
+
+| field | value |
+|---|---|
+| `idle` (`ALWAYS_ON`) | 1 |
+| `blockbusy` | `0x0000` |
+| `ahb` | `0x08` |
+| bits 30/31 | `0b11`, not decoded by this driver |
+
+So the register says nothing is block-busy, and the two bits that differ from the
+usual `0x00000001` are ones the driver never reads. The line prints fields now —
+**a register decoded by hand is a register read wrong**, and this is the second
+time in the F4b series that a raw dword was mistaken for a field (`0xFF0000FF`
+being "red" was the first).
+
+### b505: move the fences, delete nothing
+
+The tail is three waiting packets in a fixed order, so their position is
+recoverable by placing a fence after each one instead of removing any:
+
+```
+  ... CP_DRAW_INDX
+      F2                        the CP accepted the draw
+      CP_WAIT_FOR_IDLE
+      Fa   <- probe             did the PIPE go idle?
+      CP_EVENT_WRITE(ZPASS_DONE)
+        type-0 separator
+      Fb   <- probe             did the Z pass counter arrive?
+      CP_EVENT_WRITE(CACHE_FLUSH)
+      F3                        did the flush retire?
+```
+
+`Fa`/`Fb` live at `fenceDw0 + 4` and `+ 5` so the four-dword group that
+`op2_c3_sysmem_run` counts keeps its exact old meaning (`landed == 4` still means
+"F3, the fence behind the flush"), and every caller passing `probe=0` gets a
+stream byte-identical to b503. The stream is 138 + 6 = 144 dwords; **`w=144` is
+the check that the probe took**, and `w=138` in the log means the image is b503
+again.
+
+One boot then names the packet:
+
+| ladder | reading |
+|---|---|
+| `tail wait=0` | parked at `CP_WAIT_FOR_IDLE` — the pipe never went idle, the draw holds it |
+| `tail wait=1 zpass=0` | the pipe went idle and the Z pass counter never arrived |
+| `tail wait=1 zpass=1 flush=0` | both retired, so the blocker is `CACHE_FLUSH` |
+| `flush=1` | the draw retired |
+
+The drain is back on: b504's change is **withdrawn**, not built upon, because the
+ladder needs the tail to exist.
+
+## 7.11 b505: the ladder named the packet, first boot, 41 of 41
+
+The tail ladder answered on the first submission and did not waver for 41 of them:
+
+```
+OP2 GPU8916 F4b: control: fences 3/4, want ...  have 0x50000020 0x50000021 0x50000022 0xdeadbeef
+    RPTR=6389 WPTR=6389 start=6245 w=144
+OP2 GPU8916 F4b: control: tail wait=0 zpass=0 flush=0
+    have 0xdeadbeef 0xdeadbeef 0xdeadbeef want 0x50000024 0x50000025 0x50000023
+    -- parked at CP_WAIT_FOR_IDLE: the PIPE never went idle, so the draw is holding it
+```
+
+| count | value |
+|---|---|
+| `w=144` (probe in) | 41 / 41 |
+| `w=138` (b503) | 0 |
+| `parked at WAIT` | 41 |
+| `parked at ZPASS` | 0 |
+| `parked at FLUSH` | 0 |
+| `tail retired` | 0 |
+| `stream overrun` | 0 |
+
+So: the CP consumes `CP_DRAW_INDX` (F2 lands), walks to `CP_WAIT_FOR_IDLE`, and
+never leaves it. All three tail fences still read the prefill, which means none
+of `CP_WAIT_FOR_IDLE`, `ZPASS_DONE` or `CACHE_FLUSH` retired. **`ZPASS_DONE` and
+`CACHE_FLUSH` are downstream of the wait and were never the problem** — b504's
+premise is dead a second time, and this time by measurement rather than by
+arithmetic.
+
+### The RBBM value, and a decode that was wrong
+
+```
+rbbm 0xc0084003 busy HI,CP_ME,CP_NRT,PC_DCALL,GPU_NOHC,GPU
+```
+
+That line is new, and it exists because the previous one was mislabelled. This
+driver carried three masks claiming `bit 0 = ALWAYS_ON (idle)`, `bits 1..15 =
+block-busy`, `bits 16..21 = the AHB side`. mesa 25.0.7's `a3xx.xml` says
+otherwise, bit for bit:
+
+| bit | name | bit | name |
+|---|---|---|---|
+| 0 | `HI_BUSY` | 19 | `PC_DCALL_BUSY` |
+| 1 | `CP_ME_BUSY` | 20 | `PC_VSD_BUSY` |
+| 2 | `CP_PFP_BUSY` | 21 | `VFD_BUSY` |
+| 14 | `CP_NRT_BUSY` | 22 | `VPC_BUSY` |
+| 15 | `VBIF_BUSY` | 24 | `SP_BUSY` |
+| 16 | `TSE_BUSY` | 27 | `VSC_BUSY` |
+| 17 | `RAS_BUSY` | 29 | `HLSQ_BUSY` |
+| 18 | `RB_BUSY` | 31 | `GPU_BUSY` |
+
+Bit 0 is **not** "idle" and bit 19 is **not** "AHB" — so the old line printed
+`idle=1 ... ahb=0x08` for a GPU that was busy in its draw-call front end. The
+driver now names the set from one table (`op2_rbbm_busy_names()`), and the two
+`idle=%u` prints elsewhere were relabelled `hi_busy=%u` without changing their
+behaviour (`softReset()` waits on bit 0 exactly as before — making a
+load-bearing boot path stricter without evidence is b496's mistake).
+
+Decoded, the signature is:
+
+```
+set:   HI, CP_ME, CP_NRT, PC_DCALL, GPU_NOHC, GPU
+clear: RB, SP, VSC, HLSQ, TSE, VFD, VPC, TPL1, UCHE
+```
+
+**A draw call that never retired, with nothing downstream even started.** PC is
+stuck *before* it dispatches primitives, not part-way through rasterising them.
+That is a different fault from "the rasteriser hangs", and it is the first
+statement about the pipe's internal state this port has had.
+
+### What is left: context, not stream
+
+Every draw that hangs runs from inside the plugin, after `MTLIOAccelDevice` is
+registered. Every draw that was ever measured **producing fragments** — b380's
+ladder, 1,097,728 samples for 1,024 points — ran from `stateProbe()` at boot with
+no plugin in the process. Both go through the same builder
+(`op2_c3_sysmem_stream_d`), so the state group is identical in both cases. What
+differs is *when and where* it runs.
+
+b506 runs the identical draw into the identical control page at boot, before the
+plugin exists, and prints the ladder. One boot then compares the two contexts:
+
+| result | reading |
+|---|---|
+| boot `flush=1`, plugin `flush=0` | the plugin's registration changed the GPU's state — re-establish it before drawing |
+| both `flush=0` | the plugin is innocent; the next suspect is what else `stateProbe()` used to leave programmed |
+
+The cost is real and is the point: if the boot draw wedges, everything after it
+in that boot is dead. The ladder prints first, so the answer survives.
+
+### b506: the plugin is innocent
+
+`drawBootProbe()` ran the identical draw into the identical control page at boot,
+before `MTLIOAccelDevice` existed in the process. It hung identically:
+
+```
+OP2 GPU8916 F4b BOOT: BEFORE THE PLUGIN fences 3/4 tail wait=0 zpass=0
+    flush=0 changed 0/4096 first 0xcdcdcdcd
+OP2 GPU8916 F4b: boot: fences 3/4 rbbm 0xc0084003 busy HI,CP_ME,CP_NRT,PC_DCALL,GPU_NOHC,GPU
+```
+
+| count | |
+|---|---|
+| boot probe ran | 1 |
+| boot `wait=0` | 1 |
+| boot `flush=1` | 0 |
+| plugin draws submitted | 56 |
+| plugin draws parked at `WAIT` | 58 ladder lines, 0 retired |
+| **fills that landed** | **0 of 283** |
+
+So b506's own hypothesis is falsified: the plugin's registration does not change
+the GPU's state in a way that matters. What it did produce is a clean measure of
+the cost — the boot draw wedged the pipe so completely that **not one of the 283
+F4a fills afterwards landed** (227 drain timeouts), where b505 managed 8 because
+its first draw ran late. That is the strongest evidence yet that the wedge is
+total rather than partial, and it is why the draw must stay last.
+
+### The context that is missing
+
+`stateProbe()` — the only code path that has ever produced fragments on this
+silicon — is unreachable from a `metal=2` boot. It lives inside
+`if (fFlags & OP2_GPU_FLAG_TZ)` and behind `OP2_GPU_FLAG_STATE`, and the ladder
+inside it needs `OP2_GPU_FLAG_SYSMEM` as well. Every F4b boot so far ran
+`op2_gpu=0x41`: `tz=0 sec=0 cb=0 state=0 draw=0`. There are two contexts in this
+driver's history and this build has only ever exercised the hanging one.
+
+b507 runs the same kernel with `op2_gpu=4617` (RING|TZ|STATE|SYSMEM) — b380's
+configuration, with the plugin still loaded and the display still up. The boot
+probe stands aside when TZ is set, so the ladder runs unimpeded:
+
+| result | reading |
+|---|---|
+| ladder retires 4/4, samples > 0 | the draw **can** retire in this build; bisect TZ/STATE/SYSMEM next |
+| ladder also hangs | the b380 result does not reproduce; the difference is then-vs-now, a larger question |
+
+## 7.12 b507: a hand-summed bitmask is a claim, not a measurement
+
+**b507 answered nothing, and its own log says why in one line.**
+
+```
+OP2 GPU8916: op2_gpu=0x1209 (probe=1 tune=0 vbif=0 tz=1 sec=0 cb=0
+    ring=0 state=1 draw=0 point=0)
+```
+
+4617 was assembled by hand as "RING(1) + TZ(8) + STATE(512) + SYSMEM(4096)".
+`OP2_GPU_FLAG_RING` is `(1U << 6)`, and the comment beside it literally reads
+`/* +64: C2 ringbuffer + first submit */`. So the boot asked for the state
+ladder with **no ring**, and both entry points refuse without one:
+
+```
+C3S: C2 did not complete (exec=0 mem=0) - not uploading state
+C3Y: 2c landed 0/4 groups - not drawing
+```
+
+`stateProbe()` and `drawSysmem()` both bailed at stage A. The
+`step 0 VFD_INDEX_MAX` line that appears later is the **plugin's** F4b draw —
+`drawInto()` goes through `op2_c3_sysmem_stream_d()`, which is the same builder
+that prints that line. So b507 re-measured the F4b hang (`3/4`, `w=144`,
+`RBBM 0xc0084003`, 20 submissions) and said nothing at all about b380.
+
+Two more things were wrong with the flag set, and both are visible in the call
+sites rather than the comments:
+
+- **`drawSysmem()` needs `DRAW`.** It refuses unless `gOP2C3D.landed ==
+  A306_D2_FENCES`, and that is `drawState()`'s (2c's) result, behind
+  `OP2_GPU_FLAG_DRAW`. SYSMEM alone can never reach a draw.
+- **The decode did not print `sysmem`.** A flag the log cannot name is a flag no
+  runner can check, which is exactly how `ring=0` stayed invisible. The line now
+  prints `sysmem`, `ib` and `pipe`.
+
+The chain, read off the call sites:
+
+```
+RING   (bit 6)   ringStart() -> C2 lands; everything below appends to it
+TZ     (bit 3)   the block containing STATE / DRAW / SYSMEM
+STATE  (bit 9)   stateProbe()  2b, the HLSQ upload
+DRAW   (bit 10)  drawState()   2c, prerequisite of drawSysmem()
+SYSMEM (bit 12)  drawSysmem()  2e, which contains the b424 panel probe
+```
+
+`op2_gpu = 1 + 8 + 64 + 512 + 1024 + 4096 = 5705 = 0x1649` — b508.
+
+**The rule.** A bitmask is derived from the `#define`s, never summed from a
+comment, and the runner asserts each bit **by name** so a wrong one says which.
+The preflight also asserts that the kernel's decode prints every flag the boot
+depends on: an unprintable flag is an uncheckable one.
+
+`A306_D4_VS_FETCH` is also restored to 1. b503's bisection left it at 0, and it
+was 1 in b380 — a bisection flag left flipped is precisely the unrecorded
+difference that makes a reproduction attempt fail for reasons unrelated to the
+hypothesis.
+
+## 7.13 b508: b380 does not reproduce, and the stream is not the reason
+
+**b508 ran b380's draw configuration and the draw still hung.**
+
+```
+C3Y: b476 panel draw: idle=1 at=98 tgt=0x83200000 480x854 pitch=1920
+C3Y: b476 extended wait 8000 ms -> fences 3/4
+C3Y: b476 fences 3/4 rptr 98->236 w=138 me=0x00000000 fault=0x00000000
+C3Y: b476 samples written 0/16 first +-1=0x00000000 sum=0
+C3Y: b476 probes: slot0 0 of 400, slot11 0 of 400
+C3Y: b476 NO VERDICT -- 3 of 4 fences landed
+```
+
+The whole chain below it was healthy, which is what makes the result worth
+something:
+
+```
+C2: scratch AND memory both landed
+C3S: fences 8/8 ... the whole chain retired
+C3D: groups 4/4 ... the 3D register file accepts a draw configuration
+C3Y: b476 ALL TWELVE -- 72 verts, 12 of 12 slots solid
+```
+
+Two numbers in the failure carry more than the verdict:
+
+- **`rptr 98 -> 236`** — the CP fetched *exactly* the 138-dword stream. The ring,
+  the stream and the fetch pointer are all correct; the CP walked to
+  `CP_WAIT_FOR_IDLE` and stopped.
+- **`extended wait 8000 ms`** — 3/4 did not change across eight seconds, 26× the
+  old bound. This is a hang, not a slow pipe.
+
+The cost was total: **0 fills submitted, 0 plugin loads, 0 homescreen**. The
+panel draw submits at stage A, so a wedge there takes the whole boot.
+
+### The stream is not the difference
+
+Diffing `op2_c3_sysmem_stream_d` against the last commit (`b433` — the boot that
+wrote 15,840 dwords and read 400/400 on both probes) leaves four functional
+changes, and three are inert for the ladder:
+
+| change | value during the ladder | effect |
+|---|---|---|
+| `drain`/`probe` args (b504/b505) | `drain=1`, `probe=0` | none — 138 dwords, as b503 |
+| scissor override (b4xx) | `gOP2C3ScissorW/H == 0` | none — geometry used |
+| FS constant offset | `gOP2C3FsConstOff == 0` | none — same address |
+
+So the draw the CP executed in b508 is **byte-for-byte** the draw that worked in
+b433. What differs is the state the boot established *before* it.
+
+### The flags, read out of the old images
+
+```
+out/b380-b1.img   op2_gpu=6143
+out/b430-b1.img   op2_gpu=6143
+out/b433-b1.img   op2_gpu=6143
+b508              op2_gpu=5705
+
+6143 = 0x17ff = ON TUNE VBIF TZ SEC CB RING IB PIPE STATE DRAW SYSMEM
+5705 = 0x1649 = ON      TZ      RING     STATE DRAW SYSMEM
+```
+
+b508 was missing six: **TUNE, VBIF, SEC, CB, IB, PIPE**. Two have a mechanism
+that points straight at the packet the CP parks on:
+
+- **TUNE** writes `RBBM_WAIT_IDLE_CTL=0x10`, `RBBM_SP_HYST_CNT=0x10`,
+  `RBBM_CLOCK_CTL=0xaaaaaaaa` and `RBBM_HANG_INT_CTL`. `CP_WAIT_FOR_IDLE` is
+  exactly the packet the CP parks at, and the idle-detection hysteresis is
+  exactly what that wait consults. A boot that never programmed it is asking a
+  wait to succeed on a condition nothing set.
+- **VBIF** forces `VBIF_CLKON` bit 0 on. The driver's own comment records that
+  the clock reads back `0x00000000` when left alone — dynamically gated — and
+  b507's C2 line confirms it: `VBIF_CLKON=0x00000000`.
+
+**b509 is the one-bit-level reproduction**: same kernel, same 138-dword stream,
+`op2_gpu=6143`, plugin loaded, display up. Draw retires → the fault is one of the
+six and the next boots bisect them (TUNE and VBIF first). Still 3/4 → the flags
+are not it either, and the remaining suspects are the code that changed around
+them (`ensureBypass`/`ringStart`, `drawPrepare`, the C2 rewind) or the
+bootloader's state.
+
+## 7.14 b509: the draw retires — the pre-state was the whole difference
+
+**`op2_gpu=6143` and the panel draw retires on the first submission.** Every
+number is b433's, to the dword:
+
+```
+C3D: groups 4/4
+C3Y: b476 panel draw: idle=1 at=98 tgt=0x83200000 480x854 pitch=1920
+C3Y: b476 fences 4/4 rptr 98->236 w=138 me=0x00000000 fault=0x00000000
+C3Y: b476 samples written 8/16 first +0=0x00003de0 sum=31680
+C3Y: b476 after: 19960 dwords 0xffffffff, box r360-643 c27-452
+C3Y: b476 probes: slot0 400 of 400, slot11 400 of 400
+C3Y: b476 ALL TWELVE SOLID -- 15840 dwords, probes 400/400
+C3Y: b476 sub2 fences 4/4 rptr 236->374 ...
+C3Y: b476 probes bar1 400/400 bar2 400/400 bar2last 400/400;
+     deltas 15840 then 15904
+```
+
+`19960 - 4120 = 15840` (the predicted dword count), the box is the predicted
+`r360-643 c27-452`, `sum=31680` is the predicted sample count, and the **second**
+submission retires too. b509 *is* b433.
+
+Same kernel, same 138-dword stream, same 72 vertices:
+
+| boot | flags | fences | result |
+|---|---|---|---|
+| b508 | 5705 `0x1649` | 3/4 after 8000 ms | hung, 0 samples, 0 probes |
+| b509 | 6143 `0x17ff` | 4/4 | 15,840 dwords, 400/400 |
+
+**So the draw is correct and the pre-state is the entire difference.** The six
+flags b508 lacked — TUNE, VBIF, SEC, CB, IB, PIPE — are the variable, and TUNE's
+`RBBM_WAIT_IDLE_CTL=0x10` / `RBBM_SP_HYST_CNT=0x10` (what `CP_WAIT_FOR_IDLE`
+consults) remains the leading mechanism. `SEC` also does something b508 never
+did: `SMC PTBL_INIT(phys 0x91b60000, 94208) rc=0 ret=0`.
+
+### And b509 still dies at 4.5 s
+
+```
+C3Y: b476 submit: 141 us per submission ...
+stage A complete, service published as OP2GPU
+... BSTRAP pid=33 ... (t=4500 ms)
+<serial stops mid-line>
+```
+
+No panic, no fills, no plugin load, no homescreen. **Every boot that sets
+`SYSMEM` has now died there (b508, b509); every boot without it survived to
+41–56 plugin loads (b505/b506/b507).** The 2e ladder submits 11 more times and
+writes ~36 KB into the scanout, so it is the suspect — and it is not needed for
+F4b-1, because the plugin builds its own stream.
+
+### b510: keep the pre-state, drop the ladder
+
+`op2_gpu=2047 = 0x7ff` = ON TUNE VBIF TZ SEC CB RING IB PIPE STATE DRAW
+(SYSMEM and POINT clear). The plugin gets exactly the state that made the draw
+retire, the ladder cannot kill the boot, and F4a's fills get to land first.
+
+| result | reading |
+|---|---|
+| control 4/4, draws landed, `outside 0`, pixels in surface 2 | **F4b-1 done** — the remaining work is F4b-2, not the pipe |
+| control still 3/4 | the pre-state is not sufficient alone; the difference is then the call path (stateProbe/drawSysmem vs a user client), not the draw |
+
+## 7.15 b510/b511: F4b-1 is done
+
+### b510 — the hang is gone, and nothing was written
+
+`op2_gpu=2047` (b433's pre-state, SYSMEM clear so the ladder cannot kill the
+boot) retired every submission:
+
+```
+C3D: groups 4/4
+F4b: control: fences 4/4 ... -- retired -- all three tail packets returned
+F4b: surface: fences 4/4 ... -- retired -- all three tail packets returned
+F4b: control into the driver's own page 0x91b89000: fences 4/4
+     changed 0/4096 outside 0 first 0xcdcdcdcd (prefill 0xcdcdcdcd)
+F4b: draw id 2 ... geom 64x64/256 fences 4/4 changed 0/4096 box r0-0 c0-0
+```
+
+`tail wait=1 zpass=1 flush=1` — the first time in this rung. 20 fills landed, 5
+plugin loads, the boot survived. **The hang that cost b500–b509 was entirely the
+pre-state.**
+
+And every target was untouched, *including the control page the driver owns*.
+The draw was not at fault: the vertex page holds the **bar at (27,600)** in panel
+pixels, from when the target was the panel, while the geometry is 64×64 — every
+fragment clipped before rasterisation. `changed 0` was the correct reading for
+that stream.
+
+### b511 — a quad that covers the target
+
+`op2_c3_vb_quad()` fills (0,0)–(64,64) and `drawSurface()` uses it for both
+submissions; the surface draw also gets `gOP2DrawGeom = {64, 64, bytesPerRow}`
+so the pitch is the surface's own. Two exact predictions, both met:
+
+```
+control into the driver's own page 0x91b98000: fences 4/4
+    changed 4096/4096 outside 0 first 0xffffffff        predicted 4096
+draw id 2 phys 0x97907000 1242x2208 pitch 5120 box 64
+    geom 64x64/5120 fences 4/4 changed 256/4096 box r0-60 c0-63
+    outside 1 first 0xffffffff                          predicted 256
+```
+
+**256 is the proof.** The measurement window is 4096 dwords; with a 1280-dword
+surface row, quad rows 0–3 land at dwords 0, 1280, 2560, 3840 — which the
+box-coordinate readout reports as rows 0, 20, 40, 60, exactly `1280/64 = 20`
+apart. That is the surface's own stride, observed. `outside 1` is the tail-sum
+flag saying rows 4–63 also changed, as they must at this pitch.
+
+**F4b-1 is done: the 3D pipe renders into surface 2's memory at surface 2's row
+stride.** The remaining work is F4b-2 (per-name ir3 for `ca_uber_*`), and the
+display-side stride defect below, which will make any correct render look like
+dashes until it is fixed.
+
+## 7.16 b512: the panel is the only instrument that reads the scanout path
+
+### The measurements all agreed, and all answered the wrong question
+
+b511 closed F4b-1 with every number in the display stack consistent:
+
+```
+OP2 FB: msm8916 scanout ON 480x854 stride=1920 at 0x83200000 flush=0x8
+OP2 FB: copy 1242x2208 -> 480x854 stride 1920 dst_nz=1/412
+OP2 FB TL min1: ... panel_nz=1/412 ... active=0x83200000
+OP2 FB SASCII live: surf 2 1242x2208 bpr=5120 nz=212   bbox y 0..56
+```
+
+and the person holding the phone reported a **blue line with random white dashes
+or dots**. Both are true. `panel_nz`, `dst_nz`, `bbox` and the ASCII dumps all
+read the buffer the driver **wrote**; none of them reads the buffer the pipe
+**read**. The blue line is real — the F4a fill is 64 KB at the top of a
+2208-row, 5120-byte-pitch surface, i.e. ~12 rows, and `copy` carries it to the
+top of the panel buffer. The dashes are not in any of those measurements,
+because the dashes are what happens *after* the buffer.
+
+**A set of measurements that all read the same side of a pipeline cannot
+disagree, and their agreement is not evidence.** Eleven boots of agreement was
+worth one look at the screen.
+
+### The flush table refutes itself
+
+`op2_fb_kick_panel` wrote `CTL_FLUSH = 0x00020040 | flushBit` with
+
+| pipe | bit | |
+|---|---|---|
+| VIG0 | `1u << 0` | |
+| RGB0 | `1u << 3` | |
+| DMA0 | `1u << 6` | **= LM0's bit** |
+
+`0x00020040` is LM0 (bit 6) | CTL (bit 17). So the table maps **DMA0 and LM0 to
+the same bit**, which cannot be right. If the layout runs VIG0, VIG1, RGB0,
+RGB1, DMA0, DMA1 then RGB0 is bit 2, and `1u << 3` has been flushing **RGB1** —
+the `SRC0` / `SRC0_STRIDE` / `FORMAT` writes never latch, the pipe keeps scanning
+LK's frame forever, and the panel shows a sheared version of a buffer nobody is
+looking at. That is precisely the "stride-mismatched smear" the file's own
+comment predicted for a wrong flush bit.
+
+The error survived because **VIG0 is the only pipe the MSM8994 path ever ran, and
+bit 0 is VIG0 under any ordering.** A field that has only ever held one value is
+unexercised.
+
+b512 does not index the table at all: `CTL_FLUSH = 0x0003FFFF`. MSM8916's
+hardware catalog declares `.flush_hw_mask = 0xffffffff`, so every flush bit is
+real and a flush bit for a block outside this CTL's pipeline is a no-op.
+
+### LM0 was read from a hole
+
+`lm0` was mapped at `0x1a44000`. The mdp5 catalog for this block family gives
+
+```
+ctl      { 0x1000, 0x1200, 0x1400 }   -> 0x1a02000   matches this driver
+pipe_rgb { 0x14000, 0x16000 }         -> 0x1a15000   matches
+pipe_dma { 0x24000 }                  -> 0x1a25000   matches
+pp       { 0x70000 }                  -> 0x1a71000   matches
+lm       { 0x44000, 0x45000 }         -> 0x1a45000   does NOT match
+```
+
+Four of five already match, which is what makes the fifth authoritative rather
+than a guess. So LM0 is `0x1a45000`, and every `b476 lm0` dump in this project is
+all zeros because it was reading a page of nothing. **The mixer has never been
+observed.** b512 maps both and dumps both, so the diff between them is the proof.
+
+### The readout: `op2fb_bands=1`
+
+The driver paints three full-width horizontal bands into the scanout buffer
+*after* the copy, so the copy cannot erase them — red rows 0–53, green rows
+400–453, blue rows 800–853, on black. Then:
+
+- **pipe latched** (32bpp, 1920-byte rows) → three **horizontal** bands;
+- **pipe not latched** (LK's 24bpp, 1440) → three **diagonal** stripes, sheared
+  480 bytes = 120 px per row, wrapping every 410 KB;
+- **no bands at all** → the copy never ran after arming, or the bands landed
+  outside the pipe's window.
+
+Horizontal and diagonal cannot be confused and neither shape can be produced by
+the other hypothesis. All three colours keep their hue under a 24bpp misread
+(`00 FF 00 00` green, `FF 00 00 00` blue, `00 00 FF 00` red under both BGRA and
+BGR), so a channel-order error cannot masquerade as a stride error.
+
+### The result: horizontal, so the pipe latched
+
+b512's boot, read off the panel rather than the log:
+
+> red green and bllue bars top middle and bottom
+
+Three **horizontal** bars. The readout's other outcome was three *diagonal*
+stripes. It is horizontal, so **`CTL_FLUSH` was the entire display defect**:
+RGB0's `SRC0` / `SRC0_STRIDE` / `FORMAT` writes now latch, the pipe scans our
+1920-byte-row 32bpp buffer, and what the driver writes is what the panel shows —
+for the first time in this project.
+
+Two consequences worth stating plainly:
+
+- **The "display-side stride defect" never existed.** `1440` was LK's 24bpp
+  stride, read before the driver overwrote it with 1920. Nothing about the
+  render path needed changing.
+- **F4a's blue fill and F4b's renders were already correct in memory** and were
+  being displayed sheared. The render was never the thing that was wrong.
+
+### b513: both rungs visible on the panel at once
+
+b513 is b512's kernel with the test bands removed, so the copy's own output
+reaches the panel. Read off the screen:
+
+> thin blue line at top and a square white box at top left
+
+Both objects are known, and both sizes are predicted:
+
+| what | in surface 2 | on the 480x854 panel |
+|---|---|---|
+| F4a CP fill, `pat 0xff0000ff` × 8 chunks | 2048 words at offsets 0..7168, i.e. the top few rows, full width | a thin **blue** line across the top |
+| F4b-1 draw, `changed 256/4096 first 0xffffffff`, 64×64 at (0,0) | a 64×64 white quad over the fill's corner | a **white** square, 64·480/1242 ≈ 25 px wide by 64·854/2208 ≈ 25 px tall |
+
+The draw lands *after* the fills, so it overwrites the fill's corner — which is
+why the square is white and the rest of the band is blue, and why the square sits
+at the top **left**.
+
+**This is the same content that used to be diagonal white dashes.** In b511 the
+identical draw produced `changed 256/4096 ... first 0xffffffff` and the panel
+showed dashes; in b513 it shows a correctly proportioned square in the right
+place. Nothing about the draw changed — only the flush mask. So the shearing was
+entirely the display path, and **the first GPU-drawn pixels are now visible on
+the panel.**
+
+### b512's own first failure, and what it cost
+
+The first packaging boot-looped every ~6 s for twelve sessions, no panic, the
+serial log cut mid-word:
+
+```
+OP2CPU(3): ACC release + SEV complete
+APG1 .. APG5
+arm_cpu_init(): cpu 3 online        <- then dead
+```
+
+To make 15 bytes of room for `op2fb_bands=1` under the 255-byte cmdline limit,
+`cpus=2` had been dropped. Without it the kernel brings up CPUs 2 and 3, and
+CPU 3's online path resets the SoC: `arm_cpu_init(): cpu 3 online` appears **0**
+times in b511 and **6** times in b512, once per boot.
+
+**`cpus=2` is load-bearing, not a budget line.** The 8 bytes came out of
+`keepsyms=1` instead, and the runner now asserts `cpus=2` in its preflight.
+
+**A boot argument is an experiment surface, not a byte budget.** Trading a known
+necessary argument for a new one changes the experiment, and it is invisible in
+the diff that matters — the source. And a hard reset with no panic and a log cut
+mid-word is a watchdog, not a fault: read the *tail* of the session, not the head.
+
+
+
+### The three rules this rung earns
+
+1. **A measurement of the writer is not a measurement of the reader.** If every
+   instrument reads the buffer you wrote, they will agree with each other and
+   tell you nothing about the panel. Find the instrument on the other side of the
+   boundary, even when it is a person.
+2. **A lookup table that maps two different things to the same bit is refuted by
+   its own contents.** `DMA0 → bit 6` and `LM0 → bit 6` in the same table is a
+   proof of error, not a style question — and it was visible by reading the
+   table, not by running it.
+3. **A block that reads all zeros is either idle or misaddressed, and the
+   neighbouring page decides which.** A live layer mixer cannot have every
+   register zero; the dump was evidence of a wrong base for as long as it
+   existed, and was read as "the mixer is unconfigured".
+
+
+
+## 7.17 b514: F4b-2a — the fragment name selects the program
+
+F4b-1 left one half of its own criterion untouched. Every draw up to b513 ran
+**one** hand-written fragment program, placed at a **fixed** offset, and nothing
+in the submission could change which program ran. The ladder's F4b test says
+"per-name ir3 … driven by that list", so the question that remained was not
+"does a fragment program run" (b511 answered that) but:
+
+> **are the programs the display list NAMES the ones that RUN?**
+
+QuartzCore asks that question with a string. b494's display list records
+`ca_uber_vertex_lp0`, `ca_uber_fragment_lp0_cp0_fo0`, `fo1`, `downsample_4_frag`.
+A real driver compiles the named function. This one has no compiler, so the
+honest substitute is a table — and the substitute is only honest if a name
+outside the table is **refused**, not quietly mapped to entry 0.
+
+### The mechanism: "per-name" is which ten dwords go at 984
+
+No compiler is needed for this rung, because of where the programs already live.
+`drawPrepare()` copies the vertex program to offset 0 of the shader page and the
+fragment program to offset 984 = `(128 - 5) * 8`, from a compile-time array, **on
+every call**. So selecting a program per name is not a code-generation problem;
+it is *which ten dwords get copied to 984*:
+
+```c
+memcpy((void *)((uintptr_t)fShaderVirt + (128U - A306_INSTRLEN) * 8U),
+    kOp2FsProgs[gOP2FsProg].prog, A306_INSTRLEN * 8U);
+```
+
+The table:
+
+| name | program | `expect` |
+|---|---|---|
+| `ca_uber_fragment_lp0_cp0_fo0` | `kIr3MovOne` | `0xffffffff` |
+| `ca_uber_fragment_lp0_cp0_fo1` | `kIr3MovHalf` | `0x80808080` |
+
+`kIr3MovHalf` is `kIr3MovOne` with **exactly one dword changed per instruction**:
+the f32 immediate `0x3f800000` (1.0) becomes `0x3f000000` (0.5). Same length,
+same opcodes, same swizzles, same registers — no constants, no memory, no fetch.
+So a difference between the two cannot be a length, an offset, a register or a
+constant file. And RGBA8 of (0.5, 0.5, 0.5, 0.5) is `0x80808080` under **every**
+channel order, exactly as 1.0 is `0xffffffff`, so the prediction does not depend
+on anything still unknown about this pipe.
+
+### The third submission, and why it is the rung
+
+`op2_shaded_once()` submits three times into the **same** 64×64 box at (0,0), so
+each read-back is a statement about that submission alone and cannot be
+inherited from the one before it:
+
+```
+fo0  expect 0xffffffff   white
+fo1  expect 0x80808080   mid grey
+fo9  UNKNOWN             -> a REFUSAL is the pass
+```
+
+Without `fo9`, "the lookup matched nothing and fell through to entry 0" would
+produce `0xffffffff` — **identical** to "fo0 selected entry 0". The two failures
+are indistinguishable in every read-back the kernel can print. `fo9` separates
+them by making a refusal the pass condition, and the refusal is made in the
+kernel *by name* before any state is touched.
+
+### The defect this rung found in its own guard, before it was ever run
+
+The guard was written as:
+
+```c
+kr = IOConnectCallStructMethod(...);
+if (kr != KERN_SUCCESS) { log; continue; }   /* <-- swallows the verdict */
+if (i == 2) { ...REFUSED BY NAME (correct)... }
+```
+
+The kernel ends with `return ok ? kIOReturnSuccess : kIOReturnError`, and the
+refusal path `goto done` **without setting `ok`**. So a refusal arrives as
+`kr = kIOReturnError`, takes the `continue`, and the label
+`REFUSED BY NAME (correct)` **can never print**. The one case that exists to
+prove the table does not default would have reported nothing at all — and
+"no line" is exactly what a working refusal looks like. This is the same shape
+as the rule `ring=1` taught: **a guard that cannot tell you it did not fire is
+not a guard.** The fix is to judge the refusal case *before* the transport:
+
+```c
+if (i == 2) {
+    bool refused = (out.ok == 0 && out.status == (uint32_t)kIOReturnNotFound);
+    ...
+}
+if (kr != KERN_SUCCESS) { ... }
+```
+
+The structure output is still valid on that path — the kernel `memcpy`s it before
+returning, and IOKit copies it out unconditionally. The test is **fail-closed**: a
+call that never reached the method leaves `out` all zero, which does not equal
+the refusal signature, so it reports `ACCEPTED (WRONG)` rather than passing
+quietly.
+
+### Two constants one byte apart, and a hand hex that would have been wrong
+
+The refusal returns `kIOReturnError` (`0xe00002bc`) as the **method result** and
+sets `kIOReturnNotFound` in **`out.status`**. Those differ by one byte:
+
+```
+kIOReturnError     iokit_common_err(0x2bc)   0xe00002bc
+kIOReturnNotFound  iokit_common_err(0x2f0)   0xe00002f0
+```
+
+The first draft of the plugin spelled the constant out as `0xe00002bc` — which
+is `kIOReturnError`, so **every correct refusal would have been reported as a
+failure**. It was caught by grepping `IOReturn.h` instead of trusting the value.
+The plugin now includes `<IOKit/IOReturn.h>` and compares against
+`kIOReturnNotFound` by name; the header is #defines only, so it links nothing.
+
+**A constant copied by hand is a constant that can be off by one byte, and this
+project has no exception for byte offsets.** `RBBM_STATUS` already cost a boot
+for the same reason.
+
+### What b514 changes, in one line each
+
+- **ABI** (`OP2KMD.h` + the plugin's hand copy): `OP2_KMD_SUB_SHADED 3u`, and
+  `char fsName[32]; char vsName[32];` **appended**, so every earlier offset is
+  unchanged and a FILL is unaffected.
+- **Kernel** (`OP2GPU8916.cpp`): `kIr3MovHalf`, `kOp2FsProgs[]`, and
+  `op2_c3_fs_select / _expect / _name`. The compare is a local full-equality
+  loop, not `strcmp` and not a prefix match.
+- **Dispatch** (`OP2AGX.cpp`): SHADED merged into the DRAW branch; an unknown
+  name is refused with `kIOReturnNotFound` **before** any state is touched, and
+  the verdict line is a **comparison** (`d.first == op2_c3_fs_expect()`), not a
+  colour report.
+- **Plugin** (`OP2Metal.m`): `op2_shaded_once()` as above, guarded by
+  `gShadedTried` and called at the end of `op2_fill_once`.
+
+`vsName` is carried and logged but selects nothing yet — that is F4b-2b, and
+carrying it now means the ABI does not change twice.
+
+### The panel prediction
+
+The box is 64×64 at (0,0), i.e. ≈ 25×25 px at the top left. b513 showed it
+**white**. After b514 the last submission into it is `fo1`, so the square should
+be **mid-grey** — visibly dimmer than b513's, with the blue line unchanged. A
+grey square and two `MATCH` lines close F4b-2a; a white square with
+`fo1 MISMATCH` says the name resolves but the placed program does not execute;
+a white square with **both** `MATCH` says 0.5 is being clamped somewhere in the
+output path, because the read-back and the panel would then disagree.
+
+
+
+## 7.18 b514: F4b-2a did not close, and the read-back is the reason
+
+b514 ran clean — one session, no panics, the refusal-by-name worked 35 times — and
+**the rung still did not pass.** The counts the runner printed looked like a
+disaster (1 MATCH, 69 MISMATCH) and the single sequence that matters explains both
+numbers. In backboardd, in log order:
+
+```
+1479  draw  changed 256/4096  box r0-60 c0-63  first 0xffffffff   <- F4b-1 quad
+1494  draw  changed 0/4096    box r0-0  c0-0   first 0xffffffff   <- SHADED fo0
+1497  F4b-2a fo0 prog 0 expect 0xffffffff -> first 0xffffffff MATCH
+1510  draw  changed 0/4096    box r0-0  c0-0   first 0xffffffff   <- SHADED fo1
+1513  F4b-2a fo1 prog 1 expect 0x80808080 -> first 0xffffffff MISMATCH
+```
+
+### The MATCH was inherited
+
+The F4b-1 quad at 1479 wrote `0xffffffff` into that box. fo0 then wrote the same
+value over it, and damage is `old \ new`, so `changed 0` and `first` was **the
+quad's** value. The verdict tested `first` alone, so a submission that wrote
+nothing passed.
+
+That is the same defect as a count without its denominator, arriving from a new
+direction: **a test that can be satisfied without the thing it tests happening is
+not a test.** The read-back was right and the label was wrong, and the label is
+what the runner counts.
+
+### The control is what answered the question
+
+In the fo1 submission — `0.5` sitting at page offset 984, exactly where fd3's
+`fsoff` says the FS lives (`SP_FS_OBJ_OFFSET = 123` in 8-byte units) — the
+full-surface control draw in the **same submission** reported:
+
+```
+control fences 4/4 changed 4096/4096 first 0xffffffff
+```
+
+A 4096/4096 write, with the page holding 0.5, producing 1.0. So:
+
+> **The SP does not execute the bytes at page offset 984.**
+
+This contradicts what §7's b409 comment asserts (that b408 "settled that the
+uploaded copy is never executed"). Both copies have held the same bytes since
+b343, so **no boot before this one could tell them apart** — and the comment was
+recording an inference, not a measurement. The driver ships two copies of the
+fragment program: the page copy from `drawPrepare()`, and a block-6
+`CP_LOAD_STATE` upload from the stream builder.
+
+### The second instrument defect: a status that could not travel
+
+```
+OP2 METAL: F4b-2a: fo9 -> kr 0xe00002bc ok 0 status 0x0 ACCEPTED (WRONG ...)
+```
+
+`status 0x0`, not `0xe00002f0`. The kernel set `kIOReturnNotFound` and logged
+`REFUSING, not defaulting` 35 times — **the refusal works**. But the method
+returned `kIOReturnError`, and IOKit does not copy the structure output back when
+the method returns an error, so `out` arrived all zeros. §7.17 asserted the
+opposite ("IOKit copies it out unconditionally"), which was an assumption and
+produced a false alarm on 35 correct refusals.
+
+**A status that travels in a struct needs a successful call to travel in.** A
+refused *request* is a successful *call*: the kernel now returns
+`kIOReturnSuccess` for a refusal it made deliberately and puts the reason in
+`out.status`. That is also why the guard must be judged on the status and not on
+the transport — the two are no longer the same question.
+
+### What b515 asks instead
+
+Not "does the name select the program" (wired, and the refusal proves the table
+is consulted) but **which copy of the program the SP executes**. Three arms, each
+placing 0.5 in exactly one copy and 1.0 in the other, all with the same name:
+
+| arm | page @984 | block-6 upload | reading means |
+|---|---|---|---|
+| 0 | 0.5 | 1.0 | `0x80808080` → the **page** runs |
+| 1 | 1.0 | 0.5 | `0x80808080` → the **upload** runs |
+| 2 | 0.5 | 0.5 | the **control** |
+
+Arm 2 is what makes a null result readable: if it also reads `0xffffffff`, then
+0.5 never reaches the output at all and the location was never the question.
+Without it, arms 0 and 1 both failing would be ambiguous between "wrong copy" and
+"0.5 does not survive this pipe" — the same shape as b504's withdrawn `drain=0`,
+where a removal made two causes look identical.
+
+Two instrument changes ride with it:
+
+- **A sentinel before every arm.** The kernel writes `0xa5a5a5a5` into the
+  measured window (the first `box*box` dwords, **linearly** — exactly `region` in
+  `drawInto`, not the pitched rectangle) so `changed` counts dwords *this*
+  submission wrote.
+- **`MATCH` now requires `changed > 0`** as well as the value, and the case that
+  fooled b514 gets its own label, `MATCH-WITHOUT-A-WRITE`, rather than being
+  folded into either answer.
+
+### b515: neither copy is executed
+
+Three arms, each with 0.5 in one copy and 1.0 in the other, all with the same
+name, each with a `0xa5a5a5a5` sentinel in the measured window:
+
+```
+arm 0  page@984=0.5 upload=1.0   -> first 0xffffffff changed 256/4096 MISMATCH
+arm 1  upload=0.5   page@984=1.0 -> first 0xffffffff changed 256/4096 MISMATCH
+arm 2  both=0.5                  -> first 0xffffffff changed 256/4096 MISMATCH
+control, every submission        -> changed 4096/4096 first 0xffffffff
+```
+
+**The control is the answer.** With 0.5 in *both* copies — the page at 984 *and*
+the block-6 upload — a full-surface draw still wrote 1.0. So the FS executes
+**neither** copy the driver writes, and the question stops being "which copy" and
+becomes "where does the FS read its program at all".
+
+Both instrument fixes are confirmed on hardware:
+
+```
+changed 256/4096   where b514 read changed 0 for the same submission
+fo9 -> kr 0x0 ok 0 status 0xe00002f0 REFUSED BY NAME (correct)
+```
+
+`kr 0x0` — a refused request is a successful call, and the status travels. Two
+refusals, zero false alarms (b514: zero correct, thirty-five false alarms).
+
+### The tell was already in the file
+
+`drawPrepare()`'s own comment has said it since b343: the program is copied to
+"BOTH offsets the SP can be told to use — 0 (the VS's) and 984 (the FS's) — which
+is free **because both stages run the same program**." That comment is the tell.
+**The FS has never run a program different from the VS**, so every boot that
+"changed the fragment program" changed a copy nobody reads. Two candidates remain:
+
+- the FS executes offset 0 of the shared page, so `SP_FS_OBJ_OFFSET` is not doing
+  what the driver thinks — and it was decoded by hand, which §7's own rule forbids;
+- the colour does not come from the FS program at all but from the constant page
+  or a varying (`kFsConst` is 1.0 = `0xffffffff`).
+
+The discriminator is two arms: give the FS a **separate page** with the program at
+offset 0 (removing `OBJ_OFFSET` from the question, and the likely real fix), and
+write the selected program at **offset 0** of the shared page (if the FS reads
+there the box turns grey; the geometry moves with it, which is acceptable because
+"grey" and "nothing drawn" are different answers).
+
+### b516: the arms were never sent
+
+Five arms: the three from b515, plus the FS on its **own page** at offset 0
+(`OBJ_OFFSET` 0), plus the selected program at **offset 0** of the shared page.
+All five read `first 0xffffffff changed 256/4096`.
+
+**Arm 4 is the giveaway.** Overwriting offset 0 — the VS's own slot — with
+`mov r0, 0.5` changed neither the colour **nor the geometry**: same 256/4096, same
+`box r0-60 c0-63`. If the VS read offset 0, the quad would have moved. So the VS
+does not read offset 0 either, and the draw is not reading the page as written.
+
+Then the reason, in one line of the source:
+
+```c
+#define A306_D4_BIND_IN_DRAW    0
+```
+
+The draw stream never emits `op2_c3_shader_bind`. So the `fsc[]` `OBJ_OFFSET`
+write and the FS `OBJ_START` write in the draw stream are **dead code** — arm 3's
+"own page" was never pointed at, and tested nothing. The SP keeps the
+`OBJ_START`/`OBJ_OFFSET` it was given at init.
+
+And b438's own note (line 3454) supplies the rest:
+
+> **b436 measured this GPU's fetches to be cached per address** — the same address
+> with new contents returns the old data.
+
+That is why the constants had to move *offset* rather than be rewritten, and it
+applies to instruction fetches too.
+
+### The coherent story, and it fits all three boots
+
+**The SP executes the page bytes it fetched at the init-time bind, and nothing
+re-fetches during a draw.**
+
+| boot | arm | why it was white |
+|---|---|---|
+| b514 | 0.5 at 984 | the cached 1.0 executes |
+| b515 | 0.5 in the upload | the SP executes the page, not the upload (b408's finding) |
+| b516 | 3, own page | the bind that would point at it was never emitted |
+| b516 | 4, offset 0 | offset 0's fetch was cached at init, so still the VS program |
+
+So the "per-name" question was being asked of an address the SP had already
+cached, and the mechanism to change the address is disabled because, emitted in
+full, it wedges the draw — docs/08 records b344 running that configuration and
+getting `fences 2/4`, "a bind inside the drawing submission blocks before the
+draw".
+
+### b517: the minimal re-bind
+
+b344 says the **full** bind wedges the draw. It does not say which of its writes
+does. So emit **only the FS address pair** in the draw — `SP_FS_OBJ_OFFSET` with
+`OBJ_OFFSET` 0, and `SP_FS_OBJ_START` = a fresh page — as two type-0 packets, and
+ask two questions of one boot: does the submission still retire 4/4, and does the
+box turn grey. A fresh page is an address the SP has never fetched from, so the
+per-address fetch cache cannot answer for it.
+
+### b517: the two registers are safe, and still not enough
+
+Arm 5 emitted only `SP_FS_OBJ_OFFSET` (`0x00800000` = constant offset 128, shader
+offset 0) and `SP_FS_OBJ_START` = a fresh page, and the driver logged the emission
+so a white result could not be confused with "the packets were never sent":
+
+```
+OP2 GPU8916 F4b-2a: b517 minimal FS re-bind objoff 0x00800000
+    objstart 0xb2acc000 (page 0xb2acc000, bind_in_draw 0)
+OP2 METAL: F4b-2a: arm 5 [OWN PAGE + 2-REG REBIND]
+    -> ok 1 fences 4/4 changed 256/4096 first 0xffffffff MISMATCH
+```
+
+Two findings, one durable and one negative:
+
+1. **The two registers do not wedge.** `fences 4/4`, the draw retired and wrote
+   256 dwords. So b344's hang was **not** these two writes — it is something else
+   in `op2_c3_shader_bind`: the HLSQ control with the restart bits, the PVT
+   memory, the length registers, or the two shader uploads. A hang that has stood
+   since b344 is now narrowed to a smaller set, and an address change is
+   established as safe to do inside a drawing submission.
+2. **And it still does not change the program.** The FS was pointed at a page the
+   SP had never fetched from, with `OBJ_OFFSET` 0, and the box still read
+   `0xffffffff`. The program is latched **before** the draw, and an address change
+   does not reload it.
+
+### b518: is the 1.0 the FS's output at all?
+
+The FS writes 1.0 whatever is placed anywhere reachable. Exactly **two** programs in
+this file can produce `0xffffffff`, and they live on different pages:
+
+- **`kIr3MovOne`** — an immediate 1.0, sitting at offset 984 of the *shared* page
+  (`fShaderVirt`), which is where `drawPrepare()` has always put it. It reads
+  nothing, so no constant can change it.
+- **`kIr3FsProbe`** — `mov r1.xy, c0.xy; sam r0, r1.xy`, sitting at offset 0 of the
+  FS's **own** page (`fShaderFsVirt`). It samples the texture at `c0.xy`, and
+  `kFsConst`'s `c0.xy` is 0.28125 — the centre of texel 4, in the texture's **white**
+  half. So it also produces `0xffffffff`.
+
+`kIr3CopyConst` is **not** a third candidate, and it is worth writing down why: it
+copies c0 to the output, and `kFsConst`'s c0 is `(0.28125, 0.28125, 1.0, 1.0)`, which
+as RGBA8 is `0xffff4848`. A const-copying FS would have been *pale blue*, not white.
+That rules out the whole "the FS is running the VS program" family on arithmetic
+alone, without a boot.
+
+So the two candidates differ in **what they read**, and one constant block separates
+them: move the FS constant block from offset 0 (`kFsConst`, texel 4, white) to offset
+128 (`kFsConstZero`, texel 12, black).
+
+- `kIr3FsProbe` → **black**
+- `kIr3MovOne` → **still white**
+
+b438 already built the knob: `gOP2C3FsConstOff`, 0 = `kFsConst`, 128 =
+`kFsConstZero`, loaded per submission by `SS_INDIRECT` from
+`gOP2ConstPhys + off`. So arm 6 is one submission with the block moved to 128. Its
+pass condition is **"the value changed"**, not a colour — `kFsConstZero` holds a
+coordinate, so naming an expected dword would be naming one chosen after the fact.
+
+Two properties make this arm worth a boot on its own:
+
+- **it moves no instruction**, so the instruction latch that defeated b514–b517
+  cannot answer for it;
+- **it moves an ADDRESS** (page+0 → page+128), so b436's per-address fetch cache
+  cannot answer for it either.
+
+That is the first instrument in five boots that is immune to both of the things
+that have been eating the answers.
+
+Arm 7 then asks the other question, and it is one packet wide: b517's arm 5 plus
+`CP_LOAD_STATE` with `CP_STATE_TYPE_SHADER`. `a3xx.xml` says BUFFER mode means
+"execute out of state memory", i.e. fetch from `OBJ_START` — so by the book b517's
+fresh address should have worked. The packet b408 measured is the one thing that can
+tell the SP a program changed: b408 uploaded `kIr3MovOne` while the page held
+`kIr3FsProbe` and the **page** program ran, which reads as "the payload is not the
+program", not as "the packet does nothing". Arm 7 is last in the list because it is
+the only arm that adds a packet b344 saw wedge the pipe, and a wedge there must not
+cost the arms before it.
+
+## 7.21 b518: the FS is alive, and it is running `kIr3FsProbe`
+
+Flashed 185.4 s (40 OKAY), booted, eight arms plus the guard. Every arm retired
+`fences 4/4` and wrote `changed 256/4096`. Arms 0–5 and 7 read `0xffffffff`, as
+they had for four boots. **Arm 6 read `0x0000ffff`.**
+
+```
+OP2 METAL: F4b-2a: arm 6 [CONST@128    predict BLACK]
+    -> ok 1 fences 4/4 changed 256/4096 first 0x0000ffff CHANGED
+OP2 METAL: F4b-2a: arm 7 [ARM 5 + FS SHADER LOAD]
+    -> ok 1 fences 4/4 changed 256/4096 first 0xffffffff expect 0x80808080 MISMATCH
+OP2 GPU8916 F4b-2a: b518 arm 7 FS shader load 5 inst 10 dwords
+    (objstart 0xb0fa7000, page 0xb0fa7000, prog 1)
+```
+
+### `0x0000ffff` was predicted to the byte
+
+`kIr3FsProbe` is four `mov`s and an `end`:
+
+```
+mov.f32f32 r0.x, 1.0
+mov.f32f32 r0.y, 1.0
+mov.f32f32 r0.z, c0.z
+mov.f32f32 r0.w, c1.x
+end
+```
+
+With `kFsConst`, `c0.z` and `c1.x` are both 1.0, so the output is `(1,1,1,1)` =
+`0xffffffff` — **white, which is exactly what every boot since b511 has measured.**
+With `kFsConstZero`, both are 0, so the output is `(1,1,0,0)` = `0x0000ffff`. That
+is the dword arm 6 read, to the byte.
+
+So the white was never a mystery and never a latch: it is two immediate 1.0s in
+`.x` and `.y`, and the `.z`/`.w` channels were the constant file all along. Four
+things follow, and none of them needed a new boot:
+
+1. **The fragment stage executes.** Not a fixed function, not a resolve pass, not a
+   fill. The output changed with a constant, so a program is running and it reads
+   the constant file.
+2. **The program is `kIr3FsProbe`**, and `kIr3FsProbe` exists at exactly one address:
+   offset 0 of `fShaderFsVirt`, the FS's **own** page. It is written there in one
+   place in the whole driver, line 4898, always with those same ten dwords.
+3. **The FS is not reading offset 984 of the shared page.** `kIr3MovOne` lives there,
+   it is an immediate, and arm 6 proves the running program reads `c0` — so every arm
+   of b514–b517 was rewriting a slot nothing reads. `drawPrepare()`'s own note has
+   said so since b400: "The FS is deliberately NOT switched: it keeps `kIr3FsProbe`
+   on its own page."
+4. **`CP_LOAD_STATE` from a drawing submission reaches the SP.** Arm 6's constant
+   block was loaded by `op2_c3_load_state_indirect` inside `sysmem_stream_d`, and the
+   colour followed it. This is the fact that makes arm 7's failure a *narrow* one
+   rather than a general "nothing in the draw stream works".
+
+### Arm 7 failed, and the failure is informative
+
+Arm 7 emitted both packets — the log proves it, twice, once for the control draw and
+once for the surface draw — and the submission retired 4/4, and the box stayed
+white. So a `CP_LOAD_STATE type SHADER` in a drawing submission does **not** replace
+the program.
+
+The reason is the same one that has been sitting in this file since b420, in a
+comment about constants:
+
+```
+    the constant load   SS_INDIRECT   works   (arm 6, and b419/b420)
+    the shader load     SS_DIRECT     inert   (arm 7, and b408)
+```
+
+`op2_c3_load_state` is `CP_STATE_SRC_DIRECT`. `op2_c3_load_state_indirect` is the
+form b420 established for the submission that draws, which is why the constant load
+in this stream has been indirect since b420. **The shader load has only ever been
+tried direct** — including in b408, the boot that concluded "the payload is not the
+program". b408 did not test the shader load. It tested the inert form of it.
+
+That is b519's single variable: the same bytes, the same page, one packet whose
+`STATE_SRC` differs.
+
+### A measurement that reports a number, not a story
+
+Arm 6's verdict line prints `CHANGED`, not `MATCH`, and it does so through a table
+(`kChangedOnly[]`) rather than a hand-written branch. `kFsConstZero` holds a texture
+coordinate, so there is no expected colour to compare against, and naming one after
+the fact is the b514 mistake in a new costume. `CHANGED` requires
+`ok && landed == 4 && changed > 0`, which is exactly what all six earlier arms
+failed.
+
+The guard was refused by name 1× and accepted-wrong 0×, `MATCH-WITHOUT-A-WRITE` 0,
+panics 0.
+
+## 7.22 b519: the transport was not the answer either
+
+Ten arms, all `fences 4/4`, all `changed 256/4096`. Arm 6 still read
+`0x0000ffff`; arms 8 and 9 read `0xffffffff`.
+
+The loads were emitted — this is the rendered log, not the format string:
+
+```
+OP2 GPU8916 F4b-2a: b519 arm 8 FS shader load INDIRECT 5 inst from 0xb1983000 (prog 1)
+OP2 GPU8916 F4b-2a: b519 arm 9 FS shader load INDIRECT 5 inst from 0xb1983000 (prog 2)
+```
+
+So the same page, two different programs (`prog 1` = 0.5, `prog 2` = 0.25 — the
+name table reached `drawPrepare()` and filled the page correctly), delivered by the
+transport b420 established, and the box did not move. **`CP_LOAD_STATE` with
+`CP_STATE_TYPE_SHADER` does not load a program on this part, in either transport.**
+
+### The asymmetry is the answer
+
+Arm 6 and arms 8/9 were in the same submission, through the same builder:
+
+| what | how | result |
+|---|---|---|
+| the fragment **constant file** | `CP_LOAD_STATE`, `SS_INDIRECT`, address page+128 | **changes the colour** |
+| the fragment **program** | `CP_LOAD_STATE`, `SS_DIRECT`, ten dwords | no change (b518) |
+| the fragment **program** | `CP_LOAD_STATE`, `SS_INDIRECT`, address page+0 | no change (b519) |
+| the fragment **program** | `SP_FS_OBJ_START` + `OBJ_OFFSET`, fresh page | no change (b517) |
+
+That is not a defect, it is the shape of the hardware: **constants are data and are
+read when a fragment needs them; the program is loaded into the SP's instruction
+store at bind time.** A drawing submission has never contained a bind
+(`A306_D4_BIND_IN_DRAW` is 0), so the program it runs is the one the init-time
+`stateProbe()` bind left — `kIr3FsProbe`.
+
+So the question is no longer *which packet*. It is **what a bind declares that the
+drawing submission never declares**, and the list is finite and short:
+`HLSQ_VS/FS_CONTROL` (CONSTLENGTH, CONSTSTARTOFFSET, INSTRLENGTH),
+`SP_FS_CTRL_REG0` dwords 0–1 (mode, footprints, SHADERLENGTH, CONSTLEN),
+`SP_FS_LENGTH_REG`, `SP_FS_PVT_MEM`. b520 bisects them, one group at a time, on top
+of the address pair b517 proved safe.
+
+### A verdict that greps the log must grep rendered text
+
+The first b519 verdict printed `indirect loads: 0` for five real emissions, because
+it grepped `'b519 arm %u FS shader load INDIRECT'` — a **format** string — against
+the log. This is the mirror of the preflight rule: the preflight greps the binary,
+where `%u` is present because the format is a literal; a verdict greps the log,
+where the arguments have already been substituted and `%u` can never appear. Fixed
+in the runner; the count now comes from `'FS shader load INDIRECT'`.
+
+### Every arm count is doubled, and that is a feature
+
+Both b518 and b519 produced twice the expected arm lines (16 for 8 arms, 20 for 10),
+two guard refusals, and two full passes. The plugin's `-commit` runs once per
+**process** that loads it, and two do (SpringBoard and backboardd). Both passes
+agreed on every arm in both boots, so each boot is an internal replication rather
+than a single sample — but a verdict that expects 8 when it sees 16 reads as a
+defect. The runners now state the doubled numbers and say why.
+
+## 7.23 b520, before it boots: three things the sources say that this driver does differently
+
+b520 is staged and waiting on a key press. Before it runs, the oracle was re-read
+rather than remembered, and three of the assumptions underneath it moved.
+
+**The oracle is now one tree, not two.** `/tmp/mx` holds `mesa-25.0.7` only;
+`mesa-22.3.6` is gone. The a3xx driver sources are the same in both, so no
+conclusion here depends on which tree it came from — but a future reading should
+not assume the 22.3.6 copy is still on disk, and register names should be taken
+from `src/freedreno/registers/adreno/` in whatever tree is present.
+
+### The two buffer modes were inverted in this driver's own table
+
+`OP2GPU8916.cpp` carried, since b405, the line
+
+```
+threadmode  MULTI = 0      instrbuffermode  BUFFER = 0, CACHE = 1
+```
+
+`adreno_common.xml` says the opposite:
+
+```xml
+<enum name="a3xx_instrbuffermode">
+  <value value="0" name="CACHE"/>
+  <value value="1" name="BUFFER"/>
+```
+
+with a doc block that is worth more than the numbers:
+
+```
+BUFFER => execute out of state memory
+CACHE  => use available state memory as local cache
+NOTE that when CACHE mode, also set CACHEINVALID flag!
+```
+
+No value this driver ever wrote depended on the table — `1U << 1` is BUFFER either
+way, and the comments beside the writes always said BUFFER. b405 is the one arm
+that read the table: it set bit 1 clear "to get CACHE", and by the enum that *is*
+CACHE, so its arm was the mode it meant to test. Its null result therefore stands
+on the ground it was already given — the upload and the page held the same bytes —
+not on having tested the wrong mode. The table is corrected in place.
+
+**What it changes is the model, not the code.** BUFFER is documented as *execute
+out of state memory*, i.e. read the program from `OBJ_START`, which is not the same
+claim as "the program is copied into an instruction store once and never again".
+`SP_FS_OBJ_START_REG` is described in `a3xx.xml` as *"contains pointer to fragment
+shader program"*, and fd3 fills it with `OUT_RELOC(ring, fp->bo, 0, 0, 0)` — a
+memory address, relocated. So the address is the whole description, and something
+must be deciding when the SP re-reads it.
+
+**`CACHEINVALID` has never been written.** It is bit 2 of `SP_FS_CTRL_REG0`, and
+fd3 sets it on every bind *in CACHE mode only*:
+
+```c
+COND(fpbuffer == CACHE, A3XX_SP_FS_CTRL_REG0_CACHEINVALID)
+```
+
+In BUFFER mode fd3 sets nothing, which means the reload in BUFFER mode is expected
+to happen because of something else in the bind. CACHE mode — the mode whose whole
+purpose is to fetch from `OBJ_START` — has been tried exactly once (b405) and with
+identical bytes on both sides, so it has never been tested at all.
+
+### The bind's order is inverted, and every arm since b517 inherits it
+
+fd3 emits the fragment stage in this order (`fd3_program.c`, `fd3_program_emit`):
+
+| # | write |
+|---|---|
+| 1 | `HLSQ_FS_CONTROL` (CONSTLENGTH, CONSTSTARTOFFSET, **INSTRLENGTH**) |
+| 2 | `SP_FS_LENGTH_REG` |
+| 3 | `SP_FS_CTRL_REG0`, `SP_FS_CTRL_REG1` |
+| 4 | `SP_FS_OBJ_OFFSET` |
+| 5 | `SP_FS_OBJ_START` — **the last write of the pair** |
+
+Steps 4 and 5 are one packet, `OUT_PKT0(ring, REG_A3XX_SP_FS_OBJ_OFFSET_REG, 2)`:
+offset first, start second, start last. This driver's `op2_c3_shader_bind()` writes
+them in a different order:
+
+```
+SP_FS_CTRL_REG0, CTRL_REG1, OBJ_OFFSET   -> one 3-dword packet
+SP_FS_OBJ_START                          -> alone
+SP_FS_LENGTH_REG                         -> AFTER the start
+HLSQ_VS_CONTROL, HLSQ_FS_CONTROL         -> after all of it
+```
+
+The same inversion exists on the VS side. If `OBJ_START` is the latching write —
+which is what writing it last implies, and what a two-register packet with the
+pointer second is for — then **every bind this driver has ever issued committed a
+program descriptor whose length and stage control arrived afterwards.** On the
+first bind the length register still held its reset value at the moment of the
+latch.
+
+That matters for b520 specifically: its four arms copy their values *and their
+sequence* from the init stream, so they re-declare the stage in the inverted order
+too. A white result from arms 10–12 would therefore be ambiguous — "the
+declarations are not the trigger" and "the latch committed before the length
+arrived" produce the same colour.
+
+### What survives the re-reading
+
+**b517's arm 5 could never have answered, and b519's arm 9 is the arm that did.**
+Arm 5 pointed `OBJ_START` at a page holding `kIr3MovOne`, while the SP executed
+`kIr3FsProbe` against constants of 1.0. Both programs produce `0xffffffff`:
+
+```
+kIr3MovOne        mov r0, 1.0                       -> ff ff ff ff
+kIr3FsProbe       mov r0.x,1; r0.y,1; r0.z,c0.z; r0.w,c1.x   with c0.z=c1.x=1.0  -> ff ff ff ff
+```
+
+So arm 5's `0xffffffff` cannot separate "the pointer was ignored" from "the pointer
+worked". Arm 9 can: the page held `kIr3MovQuarter` (0.25, expected `0x40404040`)
+and the box still read `0xffffffff`. That is the boot that makes the pointer
+result readable, and it says the pointer is inert inside a drawing submission.
+
+**b520's arms are genuinely new writes.** The ring stream never emits
+`SP_FS_CTRL_REG0` or `HLSQ_VS/FS_CONTROL` — those exist only in
+`op2_c3_shader_bind()`, which `A306_D4_BIND_IN_DRAW == 0` excludes. It does emit
+`SP_FS_PVT_MEM` (`0x22e4`, three dwords) on every draw, so `SP_FS_PVT_MEM` is *not*
+a candidate and b520 correctly leaves it out.
+
+### What that does to the plan
+
+b520 is still worth its boot: four arms, already built, and if any of 10–12 moves
+the colour the order was never the problem. But it should be read as a test of
+*declaration* only, and a white result should not be read as "no declaration
+matters".
+
+**b521 is therefore one variable: the same bind, in fd3's order.** Move
+`SP_FS_LENGTH_REG` and `HLSQ_FS_CONTROL` ahead of `SP_FS_OBJ_START`, change nothing
+else — not the values, not the addresses, not the arms. If the colour moves, the
+bug was the sequence and b517's minimal pair starts working. If it does not, the
+next boot is `CACHE` + `CACHEINVALID` + a page holding a *different* program, which
+is the one configuration the register documentation says fetches from memory and
+which has never been run.
+
+## 7.24 The two explanations left for "a draw cannot load a program", and how to tell them apart
+
+After b517–b519 the evidence is: a bind in its **own** submission loads a program
+(the init path has done it since stage 2b — `kIr3FsProbe` executes), and every
+attempt to change the program from **inside** a drawing submission has been inert
+or wedged. Two explanations survive, and they predict different next boots.
+
+**H1 — the descriptor is latched, and our bind latches it too early (§7.23).**
+fd3 writes `HLSQ_FS_CONTROL`, then `SP_FS_LENGTH_REG`, then `CTRL_REG0/1`, then
+`OBJ_OFFSET`, then `OBJ_START` last. We write `OBJ_START` before the length. Under
+H1 the init bind still *runs* a program because the SP reads the length at draw
+time from a live register, but a re-declaration inside a draw commits a descriptor
+whose length and stage control arrive after the latch — so nothing re-decodes.
+
+**H2 — the bind must not share a submission with the draw.** This is the pattern
+this port has always had: stage 2b uploads and fences in one submission, 2c and
+2e/D4 draw in others. It is also what b344 tried to stop doing, and b344 is the
+boot that wedged (`fences 2/4`).
+
+**The oracle refutes H2 as a general rule, which is the useful part.** fd3 emits
+program, constants, state and draw into **one** ring in one batch
+(`fd3_program_emit` then `fd3_draw`) and works on the same silicon. So "a
+submission cannot contain both a bind and a draw" is not a property of the
+hardware — if H2 turns out to be what this driver needs, the cause is something
+narrower than the submission boundary, most likely a race between the state writes
+and a pipe that is already busy.
+
+That makes **H1 the better-supported hypothesis and the cheaper boot**: it is a
+reorder inside one function, no restructuring, and the oracle demonstrates the
+same-submission model working *with that order*.
+
+### The order of the next three boots
+
+| boot | change | what a colour would mean |
+|---|---|---|
+| **b520** (staged) | arms 10–13, declarations in the current order | a declaration alone triggers a reload; the order never mattered |
+| **b521** | the same bind, fd3's order, one variable | H1 — the latch committed before its data |
+| **b522** | the bind as its own fenced submission, then the draw | H2 — and the cause is a race, not the boundary, because fd3 disproves the boundary |
+
+**b523**, only if all three are white: `CACHE` + `CACHEINVALID` + a page holding a
+different program. It is last because it changes the *mode* of the pipe rather than
+the sequence, so it cannot share a boot with the others and its result would
+explain nothing about them.
+
+## 7.25 Another port: `square3ang/m0xnu`, and the three things that transfer
+
+`https://github.com/square3ang/m0xnu` — XNU (iOS 9.3.5, `iPhone4,1` kernelcache,
+patched at build time) running bare-metal on a **Galaxy S3 / Exynos 4412**, with
+**Mali-400 MP4** driven by a Mesa Lima userspace bundle. Different SoC, different
+GPU, different API (GLES, not Metal), and a different method: they patch a stock
+kernelcache and hook by hardcoded kernel address, where this port rebuilds XNU from
+source. So the ISA layer, the job format and the driver bundle transfer nothing.
+
+Three things do.
+
+### 1. What actually satisfies the display stack, stated as a condition
+
+Their display note (`notes/display-driver.md`) works the layer map out from the
+kernelcache and ends the IOMobileFramebuffer layer with one sentence:
+
+> IOMobileFramebuffer userland: needs no changes, as long as `AppleMobileCLCD`
+> reports 720x1280 and accepts swaps.
+
+That is a checkable condition, and it is a cross-check for this port's `homescreen 0`.
+`OP2Framebuffer.cpp` already implements exactly that surface — selectors 4 `SwapBegin`,
+5 `SwapEnd` (struct `0x46c`, swap id at `+0x50`, IOSurface id per layer at `+0x54`),
+6 `SwapWait`, 7 `GetID`, 8 `GetDisplaySize` — and already counts
+`op2_fb_begin_count` / `op2_fb_end_ok` / `op2_fb_end_bad`. So the question "is the
+pipe the reason nothing presents" is answered by data this driver already prints: if
+`SwapBegin` keeps arriving and `SwapEnd` is accepted, the pipe is fine and the defect
+is upstream of it — which is where the wallpaper `_CFRelease(NULL)` sits (§00).
+
+### 2. The zero-tear shadow-latch rule
+
+`tools/xnushim/disp.c` carries a rule this port has not written down, and it is the
+same class of mistake as b512's `CTL_FLUSH`:
+
+> NEVER release the previous scanout buffer until FIMD0 has genuinely latched
+> `swap_target_pa` onto `SHD_VIDW00ADD0B0` (or `INTFRMPEND`). Skipping this check
+> when `swap_begin` finishes past VSYNC causes backboardd to overwrite the live
+> scanout buffer mid-frame (flickering/tearing).
+
+The mechanism they use is the part worth copying: after programming the new address,
+**read the shadow register back** (or poll the frame-pending bit), bounded by a
+deadline, and if it has not latched, **defer the completion** (`can_complete = 0`)
+rather than reporting the swap done. A swap that completes before the hardware has
+taken the buffer is a lie the compositor then acts on — it reuses the old surface.
+
+This port's vsync timer presents frames into panel memory from `SwapEnd`; whether it
+waits for a latch is a question worth asking before the first per-frame render,
+because the failure it produces (tearing, flicker) looks exactly like a timing bug
+and would be chased as one.
+
+**It does not wait.** `op2_fb_kick_panel()` guards with *time*, not with the
+hardware: if less than 280,000 ticks have passed since the last kick it `IODelay`s
+the difference (capped at 15 ms), then writes the flush. There is no read-back of a
+shadow register and no deferral — the swap is reported complete on the assumption
+that 14.6 ms is long enough. For the one-shot handoff this was written for, that is
+adequate; for a per-frame composite it is the primitive m0xnu's comment warns
+against, and it would fail as tearing rather than as an error. Worth fixing before
+F5, not during it.
+
+### 3. The split that answers F4b-2a's endgame
+
+They build the GPU command stream **in userspace** (Mesa Lima writes the job
+descriptor) and the kernel driver only submits it. That is not an accident of Mali;
+it is what makes per-draw state changes cheap — the userspace side owns the whole
+stream, so a program change is just more stream.
+
+This port does the opposite: the ring is built in the kernel by
+`op2_c3_sysmem_stream_d()`, and `A306_D4_BIND_IN_DRAW` decides whether a bind may
+appear in it. If b521/b522 conclude that the SP can only be rebound in a submission
+of its own, the consequence is architectural and this is the shape it takes: **one
+bind submission per pipeline change, then the draw submission** — a split the plugin
+already has the information to request, because it sees the pipeline being created.
+
+### What to ignore
+
+- The hardcoded kernel addresses (`0x80332405` for `IOService::start`, etc.) — they
+  are offsets into one specific kernelcache and mean nothing in a source build.
+- `gpu/mali400/*` — Mali's job descriptor has no instruction store, no `OBJ_START`,
+  no buffer mode; nothing there speaks to §7.23/§7.24.
+- `notes/display-driver.md`'s own header: **"Nothing here is tested on hardware."**
+  It is static analysis of the kernelcache. Treat it as a design hypothesis, which
+  is why only its *conditions* are used above and none of its numbers.
+
+## 7.26 The `homescreen` counter has never fired — checked, not assumed
+
+Several sections here report `booted to homescreen: 0` as if it measured the device.
+It does not, and the check is cheap enough that it should have been done first:
+
+- **Of the 723 boot and build logs in `out/`, not one contains the string
+  `homescreen`** — not `booted to homescreen`, not any variant. `grep -il homescreen
+  out/*.log` returns nothing.
+- The line is not in the kernel source either; the only occurrences of the word there
+  are comments citing `docs/milestone-19-lockscreen-homescreen-verified.md`.
+- **That document is not in the tree.** `docs/` holds `00`–`12`; there is no
+  `milestone-19*` anywhere under the repo. So the verification it names survives only
+  as a citation in those comments.
+
+What that does and does not support:
+
+- **It does not support "the port has never drawn a home screen."** The home screen was
+  observed on the panel before the GPU work began. A counter that never fires cannot
+  contradict an observation.
+- **It does not support "nothing is wrong either."** During the GPU boots the panel
+  shows the test output — the F4a fill and the F4b-1 quad — because this port's own
+  display path drives the scanout while those boots run. The home screen genuinely is
+  not visible *during them*, and that is the GPU path owning the panel, not a failure
+  to boot.
+
+So the correct reading of `homescreen: 0` is: **this instrument has never produced a
+value.** A line that can never print is not evidence of absence, and a line that never
+fires is not evidence of presence either — neither direction is available from it, and
+the only instrument that has ever answered this question is the panel.
+
+## 7.27 b520: the declarations are not the trigger, and the whole bind wedges the CP
+
+b520 asked one question four ways, on top of the address pair b517 proved safe: which
+part of a *bind* makes the SP reload its instruction store, given that a drawing
+submission can change the constants but not the program (§7.22)?
+
+**Answer: none of them. And the bind itself deadlocks the pipe.**
+
+The measurement, from `/tmp/b520-live.log` (1,005,823 B). The runner was killed at
+12 m 59 s during its verdict phase, so these numbers are reconstructed from the capture
+by hand — the log is the measurement, and it is complete.
+
+| arm | what it adds | fences | first pixel |
+|---|---|---|---|
+| 0–5 | the b518/b519 baseline | 4/4 | `0xffffffff` |
+| 6 | const block moved to page+128 | 4/4 | **`0x0000ffff` CHANGED** |
+| 7–9 | shader load, direct and indirect | 4/4 | `0xffffffff` |
+| 10 | `HLSQ_VS/FS_CONTROL` stage control | 4/4 | `0xffffffff` |
+| 11 | `SP_FS_CTRL_REG0/1` | 4/4 | `0xffffffff` |
+| 12 | both together | 4/4 | `0xffffffff` |
+| 13 | the whole bind, then the safe pair again | **0/4** | `0x00000000` |
+
+Arm 6 is the boot's own control and it still works — `0x0000ffff`, the FS probe's own
+arithmetic, predicted to the byte. So the instrument was live for the whole sweep and
+the constant path was never in question. Arms 10, 11 and 12 each produce **exactly the
+arm-9 baseline**, with the pipe retiring every fence. A stage being *declared* is not
+what makes the SP re-read the program.
+
+**The second finding is the more useful one.** Arm 13 does not merely fail: it takes the
+CP down and the pipe never comes back. Every one of the 39 draws logged after it reads
+`fences 0/4 changed 0/0`, to the end of the boot. This is b344's hang, reproduced inside
+a context where every other part is individually known safe.
+
+**And it silently deletes the replication.** The plugin's arm sweep runs **ten** times
+per boot (five per process, two processes), not twice — 140 arm lines, 10 per arm. Only
+**pass 1** is live; every later pass reads `0/0` from its arm 0 onward. That looks like
+the two processes agreeing and it is silence: the pipe was already dead when the second
+pass began. The rule this belongs to is already in the record — *a hang and a clip look
+identical in a count* — and this is its sharpest form: **an arm that wedges the pipe
+destroys every measurement after it, including the one that was supposed to replicate
+it.** A boot containing the whole bind yields exactly one valid pass, and that pass must
+be read from its position in the log, not from the total.
+
+**What the wedge localises.** The bind's declarations are individually safe (10–12, all
+4/4). A shader upload alone is safe (b518 arm 7, 4/4). `SP_FS_PVT_MEM` is emitted on
+every draw already, so it is not the candidate it looked like. What is left is the one
+thing b520 deliberately did not vary: the **order**. fd3 writes the stage control, then
+the length, then the control registers, then `OBJ_START` **last** as the latch; this
+driver writes `OBJ_START` before the length and the stage control last (§7.23). A latch
+committed before its data is exactly the shape of thing that deadlocks a state machine.
+
+So the wedge is not a nuisance that invalidated the boot — it is **evidence for the
+order hypothesis**, and it makes b521 the highest-value next boot rather than a
+consolation. b520 excluded one candidate and promoted another in the same submission.
+
+## 7.28 b521: the order was not the cause — a bind in a drawing submission is fatal
+
+b520 left one candidate standing: the bind's **order**, which is inverted against
+fd3 (§7.23). b521 changed that and nothing else. Arm 13 calls a new
+`op2_c3_shader_bind_fd3()` which emits the same values in fd3's sequence, taken from
+`fd3_program.c` (25.0.7) rather than from memory:
+
+```
+HLSQ_CONTROL_0..3
+HLSQ_VS_CONTROL, HLSQ_FS_CONTROL
+SP_VS_LENGTH_REG
+SP_VS_CTRL_REG0, 1, PARAM
+SP_FS_LENGTH_REG
+SP_FS_CTRL_REG0, 1            two dwords, NOT three
+SP_VS_OBJ_OFFSET_REG, 2       OFFSET then OBJ_START -- the latch, last
+SP_FS_OBJ_OFFSET_REG, 2       OFFSET then OBJ_START -- the latch, last
+```
+
+`op2_c3_shader_bind()` was left untouched, so the init stream and the baseline arms
+are unchanged and comparable.
+
+**Result: arm 13 wedges exactly as before.** `fences 0/4`, `changed 0/0`, and every
+draw after it reads `0/4` to the end of the boot — the same signature b520 produced
+with the driver's own order. The kernel line confirms the arm ran the new path:
+`b521 arm 13 declares hlsq 0 ctrl 0 bind fd3`.
+
+So the order is not what wedges the CP. A bind issued inside a drawing submission is
+fatal on this part **whatever its sequence**.
+
+**And the boot confirms it against itself.** The runner counts arm 6 — the constant
+path's liveness check — and expects two, one per process. b521 reports
+**`arm 6 CHANGED: 1`**. Exactly one pass in the whole boot saw a pipe that could still
+retire a fence; every other pass, in either process, measured a dead one. That is the
+§7.27 rule showing up as a number instead of a caution: after the wedge, the
+replication is not agreement, it is silence, and the only valid reading is pass 1.
+
+**What F4b-2a has now excluded, one variable at a time:**
+
+| candidate | boot | result |
+|---|---|---|
+| the address pair (`OBJ_START`+`OBJ_OFFSET`) | b517 | safe, inert |
+| a shader load, direct transport | b518 | inert |
+| a shader load, indirect transport | b519 | inert |
+| the declarations (stage control, `CTRL_REG0/1`, both) | b520 | inert, pipe live |
+| the bind's **order** | b521 | **still wedges** |
+
+Five mechanisms, five separate boots, one surviving conclusion: **the program cannot
+be placed by anything the drawing submission emits.** That is not a defect in the
+stream — it is the shape of the part. The SP takes its program at bind time, and a
+bind is not something a draw may contain here.
+
+**This closes the draw-time route and settles what F4b-2a must be.** The rung asks for
+the fragment **name** to select the program. The name reaches the kernel on every
+draw (`F4b-2a fs "ca_uber_fragment_lp0_cp0_fo1" prog 1 where 0`), so the mapping is
+already there; what is missing is that the program is written to the FS's own page
+**once, at init** (line 4898) and never changes. The correct implementation is
+therefore to select **at init**, before that page is written — per-name, not
+per-draw. That is what the rung literally asks for, and b517–b521 have now shown, five
+different ways, that the per-draw form cannot work.
+
+The remaining open question is narrower than it was: whether the selection can be
+deferred to *pipeline creation* rather than kernel init, since SpringBoard names the
+pipeline after boot. If the page can be rewritten and the bind re-issued in a
+**submission of its own** before the draw, the ordering problem disappears — that is
+the b522 idea, and it is now the only draw-adjacent route left.
+
+## 7.29 b522: the page the FS executes cannot be rewritten either — the fetch is cached per address
+
+b517–b521 all concluded "a draw cannot replace the program". Before accepting that,
+one gap had to be checked: **every one of those arms wrote a page the FS does not
+execute.**
+
+b518 proved by arithmetic that the fragment stage runs `kIr3FsProbe` from offset 0 of
+`fShaderFsVirt`, and line 4976 writes that page **exactly once, at init**. But the arms
+wrote `gOP2FsPageVirt` — a different page — and moved `SP_FS_OBJ_START` to point at it.
+If the FS ignores `OBJ_START`, those writes landed where the SP never reads, and "no
+effect" was guaranteed before the boot started.
+
+b522 stopped moving the pointer and wrote the page the SP is already executing. Arm 9
+carries the only name whose program is a *different colour* (`fo2` → `kIr3Quarter`,
+0.25, expected `0x40404040`), so it is the only arm where "the page changed" and "the
+output changed" can be told apart. Every other arm restores `kIr3FsProbe`, so no arm is
+explained by the one before it.
+
+**The write is confirmed in the log, with the right program:**
+
+```
+OP2 GPU8916 F4b-2a: b522 wrote the EXECUTING page 0x91b3c000 with the
+SELECTED program (where 9, prog 2)
+```
+
+**And the output did not move: arm 9 still reads `0xffffffff`.** The write happened, to
+the right page, with the right program, and the SP did not see it.
+
+That is the project's own rule arriving where it had never been applied — *the fetch is
+cached per ADDRESS* — and it explains the whole b517–b521 series without any need for
+a mysterious latch: every one of those arms either rewrote an address the SP had
+already executed, or moved a pointer the FS ignores.
+
+**Arm 13 was retired in this boot and behaved as an inert control** — `fences 4/4`,
+`0xffffffff`, no wedge. With the wedging arm gone the arm sweep is measurable in both
+passes for the first time since b519.
+
+**But the boot then panicked, and it must be recorded as unattributed.** After the
+seventeenth page write, and after a *successful* control draw (`fences 4/4`,
+`changed 4096/4096`, `first 0xffffffff`), the kernel took a data abort
+(`x2 = x3 = 0x80`, i.e. a 128-byte copy) and the dump was truncated by the death of the
+console. Two explanations fit and the evidence does not yet separate them:
+
+- **latent, exposed by progress** — b520 and b521 wedged the pipe at arm 13, so no real
+  draw ever *executed*; b522's draws do execute, and the fault is in the render path
+  those boots never reached. The plugin's own draw had already returned an error
+  (`OP2 METAL: F4b: draw -> kr 0xe00002bc`) before the control draw succeeded;
+- **mine** — the page write added in this boot.
+
+The memcpy itself is unlikely to be the site: it ran and logged **seventeen** times
+successfully before the fault, and the fault lands after a draw completes rather than
+inside `drawPrepare`. But "unlikely" is not "measured", and this project does not accept
+that. **The separating boot is the same kernel with the page write removed and arm 13
+still retired** — if it panics too, the fault is pre-existing and the wedge had been
+hiding it; if it does not, the write is the cause and b522's result needs re-reading.
+
+The arm measurements above stand either way: they were all taken before the fault, and
+arm 6 was still `0x0000ffff`.
+
+**Both in-draw routes are now closed, for different reasons:**
+
+| route | why it fails |
+|---|---|
+| rewrite the page the FS executes | cached per address — b522, logged and measured |
+| move `OBJ_START` to a different page | the FS ignores it — b519 arm 9 pointed at a page holding 0.25 and the box did not move |
+
+So the program is fixed by whatever runs at **init**, and nothing a draw emits can
+change it. What has *not* been tested is the one configuration that differs in kind
+rather than degree: **a bind in a submission that contains no draw.** Every bind this
+project has issued inside a live drawing context has either been inert or wedged; a
+standalone bind submission is a different question, and it is now the only one left.
+
+## 7.30 b523: the panic is pre-existing — the wedge had been hiding a fault in the surface path
+
+b522's arm-9 measurement was sound but its boot died, so the death had to be attributed
+before anything could rest on the result. b523 is the separating control: **the same
+kernel with the page write removed and arm 13 still retired.** One variable.
+
+**It panics identically** — kernel data abort, `x2 = x3 = 0x80`, at essentially the same
+point in the boot. So the page write is exonerated and **b522's result stands unchanged:
+the fetch is cached per address.**
+
+The mechanism is visible in the counts, and it is the more important finding. The code
+that runs after a control draw has a guard:
+
+```
+if (ctl.landed != 4U) {  "NO SURFACE VERDICT" ... return true;  }
+s = op2_surface_copy(id);            <-- the fault is at or after here
+```
+
+| boot | control draws | "NO SURFACE VERDICT" early returns |
+|---|---|---|
+| b520 | 153 | 149 |
+| b521 | 236 | **237** |
+| b523 | 17 | **0** |
+
+In b520 and b521 the pipe was wedged, so every control draw failed to retire, the guard
+fired every time, and the function returned **before touching the surface**. In b523 the
+pipe is alive, the control draw retires `4/4` every time, the guard passes, and the code
+reaches `op2_surface_copy()` — where it aborts.
+
+**So the wedge was not only costing measurements; it was masking a fault.** Every boot
+from b520 back has been running with a dead pipe that short-circuited the surface path
+before it could fail. The moment the pipe works, the surface path faults.
+
+**What this means for F4b-2a.** The rung is no longer blocked on the program — it is
+blocked on this. Per-name selection is now understood: the fetch is cached per address,
+so the page cannot be rewritten in place; a different address needs a bind, and every
+bind in a live drawing context has been inert or fatal. But none of that can be tested
+while a working pipe kills the kernel on the first real draw. **The next boot is not a
+shader boot — it is this fault.**
+
+Two things make it tractable: it is deterministic (two boots, same signature, same
+place), and it is localised to one function's tail. The `x0 == x1` in the dump — source
+and destination the same register pair — with a 128-byte length is a shape to read
+carefully rather than guess at, and `op2_surface_copy()` is the first thing to examine.
+
+## 7.31 b524: the overflow was the panic, and the fix reaches a second wedge at the ring
+
+### The fault §7.30 pointed at was one frame too late
+
+§7.30 closed with "`op2_surface_copy()` is the first thing to examine". It is not.
+`op2_surface_copy()` is a locked table lookup and a `retain()`; with a 128-byte copy it
+cannot fault. The log had already named the fault, two lines before the abort:
+
+```
+OP2 GPU8916 F4b: surface target holds 128 dwords, too small for a 64 box (4096 dwords)
+OP2 PANIC: Kernel data abort.
+    x0: 0xfffffff000801000  x2: 0x00000080  x3: 0x00000080  x8: 0x0000000000001000
+```
+
+`x8 = 0x1000 = 4096 = box * box`; `x2 = x3 = 0x80 = 128` = the surface's own size;
+`x0` = the surface's kernel address. And the writer is the b515 sentinel:
+
+```c
+if (gOP2FsArm) {
+    for (q = 0; q < box * box; q++) kb[q] = 0xa5a5a5a5U;   /* 4096 dwords */
+    op2_flush_dcache((vm_offset_t)kb, (vm_size_t)(box * box) * 4U);
+}
+```
+
+4096 dwords written into a buffer holding 128 — 16 KB into 512 bytes. **The refusal
+came from `drawInto`, which is called after this loop.** A guard that runs after the
+write cannot prevent the write. That is the whole bug, and the "too small" line was
+printed by the very function that was asked to protect a buffer the caller had already
+overrun.
+
+The fix is to move the same test in front of the first store, against the same `total`
+`drawInto` would have tested — not a second opinion, the same test relocated:
+
+```c
+region = box * box;
+if (gOP2FsArm && total < region) { "b524 surface %u (%ux%u pitch %u) holds %u dwords,
+    too small for a %u box (%u dwords) - ... refusing" ; return false; }
+```
+
+**b524's answer: no panic.** `panic lines: 0`. The data abort is gone, and a surface too
+small is now a refused measurement that the verdict can read.
+
+### What the boot then produced: the first complete live-pipe arm table
+
+One instrumentation change came with the fix, and it changed no behaviour: the control
+line now carries `ARM where %u prog %u`. It had to. With the surface leg refused, the
+**control draw is the only measurement an arm produces**, and until now that line did
+not say which arm it belonged to — the arm's answer could only be recovered by counting
+lines backwards through two processes' interleaved output, which is exactly how b520's
+140 arm lines were first misread as "the sweep runs twice". `where 99` means "not an
+arm", so a stale `gOP2FsWhere` cannot masquerade as a live one.
+
+| where | prog | count | first | changed | fences |
+|---|---|---|---|---|---|
+| 0–5 | 1 | 2 each | `0xffffffff` | 4096 | 4/4 |
+| **6** | 1 | 2 | **`0x0000ffff`** | 4096 | 4/4 |
+| 7–8 | 1 | 2 each | `0xffffffff` | 4096 | 4/4 |
+| 9 | 2 | 1 | `0xffffffff` | 4096 | 4/4 |
+| 9 | 2 | 1 | `0xcdcdcdcd` | 0 | **0/4** |
+| 10 | 1 | 1 | `0xffffffff` | 4096 | 4/4 |
+| 10 | 1 | 1 | `0xcdcdcdcd` | 0 | **0/4** |
+| 11–13 | 1 | 1 each | `0xffffffff` | 4096 | 4/4 |
+
+Pass 1 completed all fourteen arms with a live pipe — 14 of 14 at `4/4`, `changed
+256/4096` on the surface, and **arm 6 the only one whose value moved** (`0x0000ffff`,
+its constant block holding a texture coordinate). That is the F4b-2a baseline the rung
+has never had: every line attributable by name, one variable per arm, no wedge, no
+panic. **Arm 13, retired, is inert** — `4/4`, `0xffffffff` — which is what "retired"
+should look like and had not been demonstrated before.
+
+It also confirms the rung's standing result from the other side: arm 9 names
+`ca_uber_fragment_lp0_cp0_fo2` (prog 2), the name is accepted, and the control still
+reads `0xffffffff` — the program `kIr3FsProbe`. **The name selects nothing that
+executes.**
+
+### The new fault: the draw at WPTR = 0, and a ring that cannot recover
+
+Pass 2 got through nine arms and then died. The transition is exact:
+
+```
+control ... RPTR=151 WPTR=151 start=0 w=151
+control: fences 0/4 rbbm 0x80004001 busy HI,CP_NRT,GPU rptr 151 wptr 151
+control: tail wait=0 zpass=0 flush=0 ... -- parked at CP_WAIT_FOR_IDLE:
+    the PIPE never went idle, so the draw is holding it
+```
+
+`start=0` is the **only** `start=0` in the entire boot. `RPTR=151 = WPTR=151`, so the CP
+fetched the whole 151-dword stream; it then parked at `CP_WAIT_FOR_IDLE` because the 3D
+pipe never went idle. `wait=0 zpass=0 flush=0` — nothing after the wait executed.
+
+So the pipe dies at the first stream that begins at ring offset 0, after 23 clean draws.
+**This is a second, independent wedge.** It is not arm 13's: arm 13 wedges on the 14th
+draw of a ring cycle, and b520 and b521 reproduced it with two different bind orders,
+while this one needs 23 draws to appear and no bind at all. It was simply never reached
+before — every earlier boot wedged at arm 13 or panicked at draw 17, both before the
+ring's first wrap.
+
+What happens next is worse than the wedge, because it is permanent:
+
+```
+control: CP did not catch up (RPTR=176 WPTR=74244) - appending anyway
+C3Y: ring full: WPTR=74244 + 1024 > 16384
+control: ring full (need 1024 dwords, ring 16384)
+```
+
+The driver wrote `start + w = 302`; the register reads back **74244**. `RPTR` freezes at
+176. And `op2_c3_ring_wrap()` then latches it:
+
+```c
+if (wptr >= A306_RB_CP_DWORDS) { *wptrIn = wptr; *padOut = 0U; return 0U; }  /* gives up */
+```
+
+Once WPTR is past the ring size, the wrap helper **declines to wrap**, `ensure_room`
+returns 0, and `op2_gpu_ring_append` reports "ring full" for ever. **138 arm lines after
+this point read `changed 0/0` — that is silence, not agreement**, and the same is true
+of the 42 guard passes that follow. The sweep is not re-measuring anything.
+
+Two things the boot cannot say, and both are instrumentation gaps rather than results:
+
+- **Whether WPTR = 0 was a wrap or a reset.** There is no wrap accounting anywhere in
+  the log — `gOP2C3Wraps` is printed by the fill path only, and `op2_c3_ring_wrap` logs
+  nothing. `start=0` is the only evidence, and it does not distinguish the two.
+- **What holds the pipe busy.** The CP reached the end of its stream, so the pad is not
+  what the CP choked on; the draw is. But the boot cannot say whether the wrap pad left
+  the 3D pipe in a bad state or the draw itself was the first one to hang.
+
+### A count with a varying denominator
+
+b524 ran **42** guard passes, not the 10 that b520 ran and that the memory carried
+forward. The sweep is one pass per plugin load, and how many processes load the plugin
+varies per boot (`plugin loaded (pid 46 backboardd)` and others). So "140 arm lines" is
+not a valid expectation and the b524 verdict printed the right number for the wrong
+reason. A count without its denominator misreads in both directions; here the
+denominator is not a constant of the port.
+
+### What the next boot must be
+
+Not a shader boot, and not a bind. **Instrument the wrap, and change nothing else**:
+log WPTR before `ensure_room`, whether it wrapped, the pad length and the pad's first
+dword, RPTR at the wrap, and RPTR after the pad is consumed. That separates "the pad
+leaves the pipe busy" from "the first post-wrap draw hangs", which is the one question
+standing between this port and a compositor that draws more than 23 frames.
+
+## 7.32 b525: the pad is an odd number of zero dwords, and that is a desync
+
+### The instrument
+
+b524 could not see the wrap: `gOP2C3Wraps` is printed by the fill path only and
+`op2_c3_ring_wrap` logs nothing, so `start=0` was the whole of the evidence. b525 changes
+nothing behavioural — the same two calls, in the same order, with the same arguments —
+and only reads what was previously discarded:
+
+```
+b525 ring draw N (what): wptr W rptr R need N pad P wrap W start S   /* first 40 draws */
+b525 WRAP draw N (what): at A pad P odd O hdr H rptr R -> wptr W start S
+```
+
+`ensure_room`'s return value had been `(void)`-discarded; it is now the answer to "did this
+draw wrap".
+
+### The ring's accounting, which b524 could not supply
+
+| draw | wptr | rptr | pad | wrap |
+|---|---|---|---|---|
+| 0 | 6333 | 6333 | 0 | 0 |
+| 24 | 9873 | 9873 | 0 | 0 |
+| 39 | 15224 | 15224 | 0 | 0 |
+| **40** | **15375** | 0 | **1009** | **1** |
+
+Two things this settles. **`wptr == rptr` at every single draw** — the CP fully caught up
+after each submission, so the pipe was healthy and nothing was accumulating. And **WPTR
+advances by the stream length (~144–161 dwords), not by the 1024-dword reservation**, so
+a ring cycle holds about a hundred draws; the wrap came at draw 40 only because the boot
+had already spent 6333 dwords before the first one logged. b524's `start=0` at draw 24 was
+the same event, reached sooner because that boot's surface leg was refused and its draws
+were shorter.
+
+### The hypothesis, and it holds
+
+Both pad variants are compiled out (`A306_D4_TYPE2_PAD = 0`, `A306_D4_NOP_PAD = 0`), so
+`op2_c3_ring_wrap` writes `pad` **zero** dwords. A zero dword is not a skip: this file's
+own encoder says `cp_type3_packet(op,cnt)` stores `cnt-1`, so a zero dword is a **type-0
+header with one payload dword — a two-dword packet**. Consecutive zeros therefore pair up:
+
+- pad **even** — the last pair is (4094, 4095), and the CP arrives at `ring[0]` on a
+  packet boundary;
+- pad **odd** — the last header is at **4095** and its payload is `ring[0]`, so the CP
+  eats the first dword of the next stream and decodes everything after it one dword late.
+
+`pad = 16384 - wptr`, so the pad is odd exactly when `wptr` is odd. The prediction was
+therefore sharp, and the boot returned it:
+
+```
+b525 WRAP draw 40 (control): at 15375 pad 1009 odd 1 hdr 0x00000000 rptr 0 -> wptr 0 start 0
+    -> control fences 0/4   first 0xcdcdcdcd
+control: tail wait=0 zpass=0 flush=0 ... parked at CP_WAIT_FOR_IDLE:
+    the PIPE never went idle, so the draw is holding it
+```
+
+`pad 1009` is odd, `hdr 0x00000000` is the type-0 header the pad opens with, the draw
+that followed retired **0 of 4** fences and left the window at its untouched prefill
+(`0xcdcdcdcd`), and the CP parked at `CP_WAIT_FOR_IDLE`. Then `ring full` 990 times.
+**No panic** — 0 lines.
+
+### What this boot cannot separate, and must not be read as separating
+
+There was **one wrap in the boot**. So "an odd pad desyncs" and "any wrap kills the pipe"
+predict the same observation here. The mechanism is consistent, the encoding supports it,
+and the parity was predicted before the boot — but it is not yet *separated*. **b526 is
+that separation**: pad to an even count and leave everything else alone. If the pipe
+survives the wrap, the odd pad was the cause; if it dies again, the wrap itself is, and
+the search moves to what the CP does at the boundary rather than to the pad's parity.
+
+The fix itself is one rule, and it is the same one the disabled type-2 branch already used
+for the ring's last dword — a **self-contained one-dword packet at 4095**, which the init
+prefill already writes into every filler cell:
+
+```c
+uint32_t zpad = pad & ~1U;                       /* even, so every pair is whole */
+for (i = 0; i < zpad; i++) ring[wptr + i] = 0U;
+if (zpad < pad) ring[wptr + zpad] = cp_type3_packet(CP_NOP_OP, 1);  /* 4095 */
+```
+
+> **Corrected by §7.33.** b526 made exactly this change, verified it in the log
+> (`zpad 1008`, `last 0xc0001000`), and the wedge was **unchanged** — same draw, same
+> `0/4`, same `CP_WAIT_FOR_IDLE`, same 74244. The desync described above is a real defect
+> of an odd-length pad and is now fixed, but it is **not** what holds the pipe. Read the
+> mechanism here; do not read the causal claim.
+
+## 7.33 b526: the pad's alignment was a real defect and NOT the cause
+
+§7.32 concluded that an odd-length all-zero pad desyncs the CP. That is true of the pad,
+and b526 fixed it — but b526 also shows it is not what kills the pipe, so the causal half
+of §7.32 is withdrawn here rather than edited there.
+
+**The fix is in the image and it ran.** One rule, the same one the disabled type-2 branch
+already used for the ring's last dword: an even number of zeros, and a self-contained
+one-dword NOP in the last dword when the length is odd.
+
+```c
+uint32_t zpad = pad & ~1U;
+for (i = 0; i < zpad; i++) ring[wptr + i] = 0U;
+if (zpad < pad) ring[wptr + zpad] = cp_type3_packet(CP_NOP_OP, 1);
+```
+
+The wrap line prints the ring's last dword, so this is verified in the log rather than
+inferred from the source — `cp_type3_packet(CP_NOP_OP, 1)` is `0xc0001000`:
+
+```
+b526 WRAP draw 40 (control): at 15375 pad 1009 odd 1 zpad 1008 hdr 0x00000000
+    last 0xc0001000 rptr 0 -> wptr 0 start 0
+    -> control fences 0/4   first 0xcdcdcdcd
+```
+
+`zpad 1008` — the even count. `last 0xc0001000` — the NOP is in the ring's last dword.
+`last=zero` count: **0**. So the pad is now correctly terminated, and the pad length is
+unchanged from b525 (1009, still odd) because it is derived from WPTR — which means this
+is a controlled comparison of **content only**, not of a luckier parity.
+
+**And the failure is byte-for-byte the same as b525:**
+
+```
+control: fences 0/4 ... RPTR=151 WPTR=151 start=0 w=151
+control: tail wait=0 zpass=0 flush=0 ... parked at CP_WAIT_FOR_IDLE:
+    the PIPE never went idle, so the draw is holding it
+control: CP did not catch up (RPTR=176 WPTR=74244) - appending anyway
+C3Y: ring full: WPTR=74244 + 1024 > 16384
+```
+
+Same draw, same fences, same untouched prefill, same park, same 74244. So:
+
+**The odd-pad desync is refuted as the cause of the wedge.** It was a genuine defect — an
+odd pad really does end its last packet at dword 4095 and eat `ring[0]` — and it is now
+fixed. But the pipe dies at the first post-wrap draw whether the pad ends on a boundary or
+not, so alignment was not what held it.
+
+### What the negative result buys
+
+The pad is off the suspect list, and two things remain, in order of cheapness:
+
+1. **The pad's effect, not its alignment.** The pad still writes ~504 type-0 packets, and
+   a type-0 packet is a *register write* — 504 writes to register 0, immediately before a
+   3D draw. The disabled `A306_D4_NOP_PAD` branch replaces all of that with a single
+   type-3 `CP_NOP` whose count covers the whole pad, so the CP skips it without touching
+   the register file. If the wrap then survives, the zero pad's register writes were
+   perturbing the 3D pipe; if it still dies, they were innocent.
+2. **The wrap itself.** If (1) fails, the fault is the boundary transition, and the next
+   probe is the CP's own position across it rather than anything the driver writes.
+
+One thing §7.32 read as an anomaly is now explained, and it was never one: `rptr 0` in the
+wrap line is read at the *end* of `op2_c3_ring_wrap`, after the pad is published and the
+drain poll has run. It is the CP sitting at the start of the new cycle — the wrap working,
+not failing.
+
+`A306_D4_NOP_PAD` has a history worth respecting: b457 enabled it and the CP consumed the
+pad and then stalled 80 dwords into the next stream. That was the fill path, with a
+different submission shape, and it is a reason to read the result carefully rather than a
+reason to skip the test.
+
+## 8. The ladder from "it loads" to "the wallpaper renders"
+
+Each rung is a boot, and each rung's test can fail.
+
+| rung | change | test |
+|---|---|---|
+| **F1** | return non-nil for every `new*` / `*WithDescriptor:` and log every call | the log carries the full call sequence CA issues for one wallpaper, in order — **DONE in b493/b494** (25 calls, table in §7) |
+| **F2** | record that sequence into a display list instead of discarding it | the log prints the recorded list: pipeline function name, vertex buffer bytes, textures, draw call, viewport, scissor — **DONE in b494** (four names, two indexed draws, real quad geometry) |
+| **F3** | `newTextureWithDescriptor:iosurface:plane:` resolves the surface to a physical address via `OP2_KMD_SURFACE` | **DONE in b495** — the plugin names the surface by id and the kernel prints `phys`, `contig`, `below4g`; the stride matches the create line. The original test ("matches the address the framebuffer is scanning out") was wrong: **no surface is ever the scanout buffer**, every one is offscreen |
+| **F4a** | `commit` translates the display list into a CP ring submission and returns a fence — **the plumbing only**: single-word `CP_MEM_WRITE` packets, no shader, no geometry, no state group | the fence completes, `rptr` advances, and a known fill value appears in the surface — **DONE, b497 for the pixel and b499 for the repeatability**. b497 wrote 8 KB into surface id 2, read all 2048 dwords back as `0xff0000ff`, and the panel showed a blue line: the first GPU-produced pixel in this port. b499 then landed **8 of 8 chunks with 32/32 fences and 0 wrong**, which is the version that matters — the chunk that only works when its ring offset is zero is not a working path, and b498 showed the index bug behind it. A draw would have tested the fill **and** a shader, a state group, a geometry and a rasteriser — five more things that can each look like "the fill did not land" |
+| **F4b** | per-name ir3 (or PM4) shaders for the names in the b494 display list, driven by that list | a vertex program runs, a fragment program runs, and the surface's contents change in a way the CPU can attribute to the geometry — not to a fill. **Split in two, because the first half was already true:** F4b-1 (b511) = the pipe draws into the surface at its own stride, and b513 put that quad on the panel as a correctly proportioned white square. F4b-2a (b514–b519) = the **fragment** name selects the program (`fo0` → `0xffffffff`, `fo1` → `0x80808080`, `fo2` → `0x40404040`, an unknown name **refused by name**), so the mapping is per-name rather than per-index — **OPEN, but the pipe is no longer opaque**: b518 proved by arithmetic that the running program is `kIr3FsProbe` (`0x0000ffff` from a moved constant block, predicted to the byte) and that it lives on the FS's **own** page, so b514–b517 were rewriting a slot nothing reads; b518 also showed a **direct** `CP_LOAD_STATE type SHADER` in a drawing submission is inert, which is the form b408 had concluded from. What is proved: the refusal by name, the selection logic, and which program actually executes. What is not yet proved: that a program placed by the *name* runs. b519 asked that with an **indirect** shader load and the answer was no — the load was emitted, from a page holding 0.25, and the box did not move (§7.22). b520 bisected what a bind *declares* and excluded that candidate (arms 10–12 sit on the baseline with the pipe live), while the whole bind wedged the CP; b521 then put that same bind in **fd3's order** and it **still wedged** (`fences 0/4`, every later draw `0/0`). Five mechanisms are now excluded one variable at a time — the address pair, a shader load in either transport, the declarations, and the order — so **nothing a drawing submission emits can place the program**. The rung therefore resolves to selecting the program **at init**, before the FS's own page is written: per-name, not per-draw, which is what F4b-2a literally asks for (§7.28). b522 then closed the last in-draw route: every arm had been writing a page the FS never executes (`fShaderFsVirt` is written once at init), and writing **that** page with a different program changed nothing — **the fetch is cached per address** (§7.29). So both in-draw routes are closed — rewrite = cached, `OBJ_START` = ignored — and the program is fixed by whatever runs at init. **b524 then cleared the blocker underneath all of it**: b522/b523's panic was the b515 sentinel writing `box*box` dwords into a surface holding 128, with the size guard inside `drawInto` — after the write; the check now runs before the first store and the boot takes **no panic**. That gave the first complete live-pipe arm table (§7.31): 14 of 14 arms `4/4`, arm 6 the only value that moves, **arm 13 retired and inert**, and arm 9 naming `fo2` still reading `0xffffffff` — so the name selects nothing that executes, now measured with a working pipe rather than inferred. **The one configuration never tested is a bind in a submission that contains no draw**, and it is no longer the next boot: b524 found a **second wedge at the ring's first wrap** (the draw at `start=0` parks the CP at `CP_WAIT_FOR_IDLE`, and a WPTR past the ring size makes `op2_c3_ring_wrap` refuse for ever), which caps the pipe at ~23 draws and must be instrumented before a compositor or another bind is worth attempting (§7.31). **b525 instrumented it and named it**: the ring's pad is `pad` ZERO dwords, a zero dword is a two-dword type-0 packet (`cp_type3_packet` stores `cnt-1`), and the single wrap in the boot took `pad 1009 odd 1 hdr 0x00000000` — an odd pad leaves a header at dword 4095 whose payload is `ring[0]`, so the CP eats the first dword of the next stream; that draw retired 0/4 and parked at `CP_WAIT_FOR_IDLE` (§7.32). One wrap per boot means "odd pad" and "any wrap" are not yet separated — **b526 padded to an even count and changed nothing else**, and the pad is now provably correct (`zpad 1008`, `last 0xc0001000`) with the **same** `0/4` and the same `CP_WAIT_FOR_IDLE`: so alignment was a real defect and **not** the cause, and the pad is off the suspect list (§7.33). What remains is the pad's *effect* — ~504 type-0 register-0 writes immediately before a 3D draw — and the wrap boundary itself. F4b-2b = the same for `vsName`, still carried but not yet selecting |
+| **F5** | the recorded display list drives the frame — the VS consumes the recorded vertex buffer through VFD, the FS samples a texture through TPL1, and the composite blends | four tests, each one a constant-colour, constant-geometry path cannot pass: **change one vertex** in the buffer and the drawn shape changes; **change one texel** and that pixel changes; **overlap two quads** and the overlap is a blend, not the last quad; **two names in one commit** and one frame carries two different results. Each is falsifiable by the CPU alone — the buffer and the texture are ours to edit, and a path that ignores them produces identical pixels for any edit |
+
+### F5 is written down before it is reached, because it sizes everything else
+
+The four tests are ordered by cost, not by ambition. Test 1 needs no texture path
+at all — it asks only whether the vertex stage reads the buffer we handed it. Test
+2 needs the whole TPL1 path and nothing else. Test 3 needs two draws in one
+submission. Test 4 needs the selection mechanism F4b-2a is still looking for.
+
+What they share is the rule that makes them tests rather than demonstrations: **the
+CPU must be able to change the input and predict the pixel.** A frame that comes
+out right when the input is wrong is the failure this port keeps meeting — the
+panel showed dashes for eleven boots while every instrument agreed on the buffer
+we had written (§7.16). So each F5 test edits one dword of an input we own and
+asserts the output *moves*, before it asserts the output is correct.
+
+None of the four may share a boot with another. Two edits in one boot separate
+neither, and the last one always looks like the cause.
+
+**Test 1 is already writable, because the display list recorded the geometry.** The
+first quad's vertices are in the recorded buffer as floats — `0.00 162.00 0.00 1.00`
+— so the edit is one component and the prediction is arithmetic: move that `0.00`
+by `+64.00` and the drawn edge must move by 64 × 480/1242 ≈ **24.7 px** on the
+panel (§7.16's scale, the same one that turned the 64×64 quad into a 25 px square).
+A picture that is identical before and after the edit is the falsifier: it means the
+vertex stage is not reading the buffer, whatever the geometry on screen looks like.
+
+F4a's boot also had to fix the ring's own contract, and the three defects are
+worth keeping as a rule rather than a story (details in §7, b496): **a boot flag
+that names a capability must be able to run it.** If satisfying the flag's
+precondition requires three other flags, the flag is a request, not a control —
+and a nested guard with no `else` will report nothing at all, which is
+indistinguishable from success in a log that only prints what ran.
+
+Rung F1 is the one that matters next, because everything after it is sized by
+what it records. **b490 is F1**, and the two rules it has to obey come straight
+from the asserts in §5: never return nil from a `new*` method, and never let
+`MTLAddDevice`'s protocol asserts fire.
+
+The one design decision that is already settled by the evidence: **the AIR in
+`default.metallib` is never executed.** Our device is handed a function *name*
+and asked for a pipeline. So F4 needs a hand-written ir3 (or PM4 shader) per
+name CA actually uses — `ca_uber_vertex_lp0/lp1` and
+`ca_uber_fragment_lp0_cp{0,1}_fo{0,1}` for the composite path, and `clear_vert`
+/ `clear_frag` if the surface needs clearing — not an AIR→ir3 compiler.
+
+
+## 7.34 b527: the instrument never fired, because the failure moved upstream of it
+
+b527 asked where the 3D pipe goes busy across the wrap, and removed the `CP_ME_CNTL = 0`
+write that the source had called the prime suspect since b460. It answered **neither**:
+the boot produced **zero wraps**, so `op2_c3_ring_wrap` was never reached and not one of
+the five `A3XX_RBBM_STATUS` snapshots was ever printed.
+
+```
+wraps taken:          0      (b525 and b526: 1 each)
+st4 idle:             0
+st4 busy:             0
+me HALT set:          0
+ring full:          512
+control draws:        0
+panic lines:          0
+```
+
+**A null result, not a refutation.** The `CP_ME_CNTL` removal is *untested* — it cannot
+be credited or blamed for anything, because the code path containing it never executed.
+That distinction is the whole content of this section.
+
+**What the boot does show.** The GPU did initialise and it did reset the ring. The
+periodic health line reports the stored post-init values:
+
+```
+OP2 GPU8916 C2: alloc=1 ring=0x91b60000 status=0x91b38000 rb=0x91b60000/0x0800000d
+    me=0x00000000 exec=1 scratch=0xc0ffee01 mem=1 word=0xbeef5678
+    rptr=5 wptr=5 fault=0x00000000
+```
+
+`rptr=5 wptr=5` — the ring starts healthy. And the reachability sweep retired its fence,
+which is the one thing in the boot that proves the CP was alive:
+
+```
+OP2 GPU8916 C3S: ring[19..136] fences 8/8 alive=0xc3b20001 ... rptr=136
+```
+
+Then RPTR stops at **176** — 40 dwords later — and never moves again, while WPTR climbs
+to **74244** with no wrap ever taken:
+
+```
+OP2 GPU8916 F4: CP did not catch up within 128 ms (RPTR=176 WPTR=74244) - appending anyway
+OP2 GPU8916 C3Y: ring full: WPTR=74244 + 780 > 16384
+```
+
+74244 is b526's exact end-state, and 176 is where b526's RPTR also froze. That is not
+retention across the reboot: the init line above shows 5/5 in *this* boot, and the timer
+ticks are monotonic across the whole log, so the order is real. The CP parks at ring
+offset 176 in both boots — once after a wrap, once before any wrap.
+
+**So the ring filled from 5 to past 16384 without a single successful wrap**, and that is
+the defect b527 uncovered by accident. `op2_c3_ring_wrap` logs nothing when it declines
+(`wptr >= A306_RB_CP_DWORDS` returns early), and once WPTR is past the ring size it
+declines for the rest of the boot — so "no wrap line" and "ring pushed past its own end
+by appends that never asked" produce the same silence.
+
+**The capture was also lossy in exactly the wrong place.** The host lost the console
+between tick 4 and tick 10 — a 92-second wall-clock gap for 6 ms of kernel time, at the
+USB hand-off — which is where the GPU init's detail lines live. `ring rewound`,
+`ring PROGRAMMED` and `ME unhalt` are all absent from this log while the periodic C2
+health line survived. That is why the init looked, for a while, like it had never run.
+
+**The rule this boot costs:** *an instrument placed behind a gate you have not proved is
+reached measures nothing.* b525's instrumentation fired because the wrap happened; b527's
+did not because the failure moved earlier, and a log with no wrap line reads identically
+whether the wrap was skipped or the ring never got there. b528 therefore has to make the
+boot self-explaining **upstream** of the wrap: print the ring state at the top of
+`drawInto` before the ring-full early return, print every append that returns `~0U` with
+WPTR, and give `ring_wrap`'s decline branch the voice it has never had.
+
+## 7.35 b528: the snapshots fired, and the wrap commits into a busy pipe
+
+b527's five `A3XX_RBBM_STATUS` snapshots were written for a wrap that never happened. b528
+took one, and they printed:
+
+```
+b527 PIPE at 15375 st0 80004001 st1 00000001 st2 80004001 st3 c000c001 st4 80000001
+    me 00000000 00000000 00000000
+names: after-pad HI  after-drain HI,GPU
+```
+
+**Bit 0 is not a busy bit.** The driver aliases it — `RBBM_STATUS_ALWAYS_ON` is
+`RBBM_STATUS_HI_BUSY` — so the `HI` in the names line is the always-on bit and every
+snapshot carries it. Reading the hex with that correction:
+
+| point | value | pipe state |
+|---|---|---|
+| st0 entry, before the pad | `80004001` | **CP_NRT + GPU** — already busy |
+| st1 after pad + flush | `00000001` | idle |
+| st2 after `wait_idle` | `80004001` | **CP_NRT + GPU** — still busy |
+| st3 after `WPTR = 0` | `c000c001` | CP_NRT + VBIF + GPU_NOHC + GPU |
+| st4 after the drain poll | `80000001` | GPU |
+
+**st2 is the finding.** It is read *after* `op2_c3_wait_idle()` returned, and the 3D pipe
+is still running. `op2_c3_wait_idle` polls `CP_ME_CNTL.BUSY` — the microengine that walks
+the ring — and the ME can be idle while the fixed-function pipe it just fed is not. So
+every wrap since b524 has committed a new stream into a pipe that had not drained, and
+the comment above `wait_idle` has claimed the opposite since b449: *"with BUSY clear the
+CP has stopped walking the ring, so there is no window in which it could read a pointer
+mid-stream."* True, and beside the point.
+
+**A fence landing is not a pipe drain.** The fence is `CP_MEM_WRITE`, executed by the CP
+when it reaches that packet; it proves the CP got there, not that the 3D work retired.
+That is why 25 of 27 control draws retire `4/4` and the one after the wrap retires `0/4`:
+the wrap is the only submission that arrives without the pipe having gone quiet first.
+
+**`CP_ME_CNTL = 0` was inert, and b527's removal is now tested rather than untested.**
+`me` reads `0x00000000` at entry, after the write's old site, and after the commit — HALT
+was never set, so there was nothing for that write to re-enable. The removal is exonerated
+as a cause and shown to have been unnecessary.
+
+**And the pointer was never ours to blame.** All eight `CP_RB_WPTR` writers now route
+through `op2_ring_publish()`, which logs the label, the value and RPTR:
+
+```
+#  who        w        rptr     flag
+1  ib         11       5
+2  sub-a      136      16
+3  sub-b      93       144
+...
+24 sysmem-a   8209     8061
+```
+
+24 publishes, **zero out of range** — and the register later reads `74244` with RPTR
+frozen at `176`. So no path of this driver wrote that value. b528 cannot say where it
+comes from (the CP writing back, or a wedged read), but it can say it is not ours, which
+removes the whole "who pushed WPTR past the ring" line of enquiry that b527 opened.
+
+`b528 WRAP DECLINED` also gave the silent early-return a voice for the first time: four
+refusals, all `wptr 74244 >= ring 16384, rptr 176`.
+
+**b529 is the change this pays for:** `ring_wrap` waits for the *pipe* — polling
+`RBBM_STATUS` until `GPU_BUSY` and `CP_NRT_BUSY` are clear on three consecutive reads, up
+to 100 ms — and refuses to wrap at all if it will not drain. Three consecutive reads
+because b528 saw st1 clear and st2 busy with no submission between them: the bits flap as
+the pipe finishes, so one read is not an answer.
+
+> **CORRECTION (§7.37).** The reading of `st2 80004001` below — that the wrap "commits
+> into a busy pipe" — does not survive b530. That exact value, `ALWAYS_ON | CP_NRT | GPU`,
+> is what `RBBM_STATUS` reads on every one of 56 drain attempts in a boot where 25 control
+> draws retired `4/4` with `changed 4096/4096` and the CP never once failed to catch up.
+> The bits are not a pipe-busy signal, so st2 never showed a busy pipe. What stands from
+> this section: the snapshots fired, `me` is 0 throughout (so b527's removal was inert),
+> and all eight WPTR writers were cleared with zero out of range.
+
+## 7.36 b529: the wrap fix was never tested, but the GPU turned out not to be dead
+
+b529 replaced the wrap's ME-only wait with a pipe drain (`RBBM_STATUS` clear on three
+consecutive reads, 100 ms cap) and refused to wrap if the pipe would not drain. The boot
+took **zero wraps** — so, for the third round running, the change is **untested rather
+than refuted**. Nothing in the log can credit or blame it.
+
+```
+wraps taken:          0      (b528: 1)
+pipe drained:         0
+pipe STILL BUSY:      0
+control draws:        4      (all 4/4)
+ring full:          640
+did not catch up:   320
+panic lines:          0
+```
+
+**What the boot does establish, and it is worth more than the fix was.**
+
+The arm sweep completed — every arm visible in the log retired `4/4`, the last of them
+`arm 10 [ARM 9 + HLSQ STAGE CONTROL]`. Draws 15..23 walked the ring monotonically,
+`wptr == rptr` at each one, from 8501 to 9722. The ring was healthy and the sweep worked.
+
+Then SpringBoard loaded the plugin and made its first real Metal fill:
+
+```
+F4: CP did not catch up within 128 ms (RPTR=192 WPTR=74244) - appending anyway
+C3Y: ring full: WPTR=74244 + 780 > 16384
+F4: ring full (need 780 dwords, ring 16384)
+```
+
+and from that line on, 640 `ring full` and 320 `did not catch up`, **every one of them
+carrying the same frozen pair**. Between draw 23's live read of `wptr 9722` and this
+first read of `74244` there is no publish of ours — b528 put all eight on the record and
+every one was in range.
+
+**74244 is the same number in b526, b527, b528 and b529.** Four boots with different
+histories produce the same WPTR on a 16384-dword ring. A value that does not depend on
+history is not a value this driver's appends produced.
+
+**And the GPU was never dead.** A later C3S sweep, at `t=156 s`, retired `fences 8/8`,
+and the periodic health line kept reading `status=0x80004001`. So the boot did not end
+because the hardware broke. It ended because nothing in the driver could put the ring
+back: `op2_c3_ring_wrap` declines for `wptr >= CP_DWORDS`, `op2_gpu_ring_append`
+refuses, and each is correct in isolation while together they make the fault permanent
+for the remaining 300 seconds of the boot.
+
+**A latent wild write, found on the way.** `op2_c3_ensure_room`'s room test was
+`wptr + need <= A306_RB_CP_DWORDS` — an unsigned add on a value that is supposed to be
+inside the ring. With `wptr = 0xFFFFFF00` the sum wraps to `0x2C` and the test **passes**,
+so the caller appends "with room" and writes at `ring + 0xFFFFFF00`. That is the b515
+sentinel's shape exactly: a bound checked in a form the fault can step around.
+`op2_gpu_ring_append` had the same test in the opposite direction — `wptr + need >
+CP_DWORDS` also wraps, so it returned `0xFFFFFF00` as a valid append position.
+
+**The capture was lossy in a way that cost a measurement.** `b526 ring draw` printed 9
+times where 24 were expected, `b528 ENTER` 0 times where 12 were, and
+`b528 WRAP DECLINED` 0 times where 4 were — the console dropped them under the load of
+170 plugin loads, and the 92-second USB hole at tick 4-10 took the rest. The image
+contained every one of those strings; the lines were emitted and lost. **A log is not a
+recording of everything the kernel said**, and this boot is the first where that
+distinction changed the reading rather than merely annoying it.
+
+**b530 is the change this pays for**, in one idea — *an implausible pointer is not a full
+ring*: `ensure_room` range-checks WPTR before the room test and calls
+`op2_c3_ring_resync()`, which publishes RPTR back as WPTR (safe precisely because a WPTR
+the CP can never walk means no work of ours is outstanding), reads it back, and if the
+register will not hold the value, re-establishes the ring the way `ringStart()` does.
+Plus `op2_ring_publish` now reads the register back after writing it, which is the
+measurement that settles the 74244 question: if the read-back is what we wrote, the
+register is ours and the value came from elsewhere; if it is not, every `start` this
+driver ever computed came from a register that does not hold what we put in it.
+
+## 7.37 b530: the register is truthful, and the drain predicate can never pass
+
+b530 was built to recover a ring whose pointer had left it. It never got the chance — no
+`b530 RING RESYNC` line and no `b530 ring pointer out of range` line — because the pointer
+never left the ring. Its own fix is therefore **untested**. But the instrument it added
+answered two questions that were blocking everything else.
+
+```
+panic lines:             0
+DRIFT lines:             0        (24 publishes, every read-back == the value written)
+RING RESYNC attempts:    0
+append range refusals:   0
+control draws:          25        (all 25 retired 4/4)
+ring full:            1162
+did not catch up:        0        (b529: 320)
+```
+
+**1. `CP_RB_WPTR` holds what we write.** Every one of the 24 publishes reads back exactly
+the value `op2_ring_publish` put in it. So the 74244 that four boots ended on was **not a
+misread**. Something wrote it — and it was not any path of this driver, which b528
+established by putting all eight writers on the record with zero out of range. The
+remaining author is the hardware.
+
+**2. `RBBM_STATUS`'s busy bits are not a pipe-busy signal on this GPU.**
+
+```
+56 x  b529 WRAP PIPE STILL BUSY rbbm 0x80004001 HI,CP_NRT,GPU
+ 1 x  OP2 GPU8916 alive: ... status=0x80004001 hi_busy=1
+```
+
+`0x80004001` is `ALWAYS_ON | CP_NRT | GPU`, and it is the value at **every** one of the 56
+drain attempts — across the whole boot. In the same boot, 25 control draws retired `4/4`
+with `changed 4096/4096 first 0xffffffff`, i.e. the pipe rasterised 4096 dwords to
+`0xffffffff` 25 times, and `did not catch up` is **0**, i.e. the CP caught up every single
+time. **A status register that reports "GPU busy" while the GPU is demonstrably drawing
+and the CP is demonstrably caught up is not measuring what its bit is called.**
+
+This refutes b529's fix **as a predicate** — `op2_c3_wait_pipe_idle` waits for bits that
+are permanently set, so the wrap is refused for ever and the ring fills (`ring full` 1162,
+up from 640) — and it **corrects §7.35**. b528 read `st2 80004001` after `wait_idle`
+returned and concluded the wrap "commits into a busy pipe". The same value appears here
+with the pipe provably working, so st2 never showed a busy pipe at all: it showed the
+same always-on pair. **The conclusion in §7.35 that rests on st2 is withdrawn**; what
+survives from that section is the part that does not depend on the bit — the snapshots
+fired, `me` is 0 throughout, and the eight writers were cleared.
+
+**3. The ring's own accounting was right all along.** Draws 0..39 walked WPTR monotonically
+from 8501 to 15224 with `wptr == rptr` at every one, then the room check refused at
+`15375 + 1024 > 16384` — a genuinely full ring, not a broken pointer. The ring holds about
+42 draw-pairs, and the sweep is 40+, so the wrap is not an edge case: it is on the path of
+every sweep.
+
+**The obvious next move is already closed, and the source says so.** The pad is `pad`
+ZERO dwords — ~504 TYPE-0 packets, each a write of 0 to CP register 0, executed one at a
+time. b526 fixed their *parity* and never their *content*, so "make the pad one skipped
+NOP instead" looks like the untested option. It is not: `A306_D4_NOP_PAD` and
+`A306_D4_TYPE2_PAD` are both set to 0 in this file **because b457 and b458 each measured
+them**, and each wedged the CP at `rptr 80 of 138`, inside a packet, with `me=0x20000000`,
+while the zero pad at the same WPTRs stayed clean. Both encodings are closed by
+measurement, not by neglect.
+
+**b531 is therefore a different mechanism, and it is one that has never been tried: do not
+walk a pad at all — re-establish the ring.** The sequence `ringStart()` uses at init
+(`RB_CNTL`, `RB_BASE`, `WPTR = 0`) builds a working ring from nothing every boot, and
+b530 already wrote it as `op2_c3_ring_resync()`. If reprogramming `RB_BASE` resets the
+CP's internal read pointer, the wrap needs no pad, no drain predicate, and no type-3
+packet: it is the same operation as boot, applied mid-boot. b531 calls it from the wrap,
+logs RPTR on both sides, and drops the RBBM predicate — which is not a second variable but
+the precondition for testing the first, since with it in place the wrap never runs.
+
+## 7.38 b531: a null result of a new kind — the sweep never reached the ring's end
+
+b531 was built to answer whether the ring can be re-established mid-boot. It was not
+asked. **No `b531 WRAP` line was printed — and for the first time in five boots, this is
+not because the ring filled up: the whole sweep finished 5,749 dwords short of the end.**
+
+```
+b526 ring draws:         30        (15 control, 15 surface — the 144-dword draws)
+wptr at draw 0:        6333
+wptr at draw 29:      10635
+ring:                 16384
+shortfall:             5749 dwords   (~19 more draw-pairs)
+fences:                 115        (all 4/4)
+b531 WRAP:                0
+b528 WRAP DECLINED:       0
+b530 RING RESYNC:         0
+ring full:                0        (b530: 1162)
+did not catch up:         0        (b529: 320)
+panic lines:              0
+arm verdicts:          14/14       (arm 6 the only mover: 0x0000ffff)
+```
+
+**This is a measurement, not a silence.** Every instrument that would have printed on the
+wrap path is present in the image (`b531 WRAP`, `b528 WRAP DECLINED`, all four `b530 RING
+RESYNC` strings — verified with `strings -a out/b531-b1.img`), and the path each guards
+was never reached because **WPTR never got near `A306_RB_CP_DWORDS`**. The draws advanced
+≈297 dwords per pair from 6333 to 10635 and stopped when the arm sweep ended at arm 13.
+There was no wedge, no `ring full`, no missed fence: the ring has 5,749 dwords of headroom
+left and the sweep simply ran out of arms first.
+
+**Two separate instruments count draws in this boot and they do not agree, correctly.**
+`b526 ring draw` counts every ring submission (30: 15 control, 15 surface, 144 dwords
+each). The `control into the driver's own page` line is the *verdict* instrument and prints
+15, each `changed 4096/4096` — a full-surface rasterisation. The arm table's `changed
+256/4096` is a different surface (the 256-dword probe quad, not the 4096-dword control
+page), so `256/4096` and `4096/4096` in one log are not a contradiction; they are two
+different destinations. Any count quoted from this boot must name its instrument.
+
+**So four consecutive boots (b529, b530, b531) have now failed to test their own fix, for
+three different reasons**, and the reasons matter more than the fixes:
+
+- b529: the fix's precondition (`RBBM` says drain) can never be satisfied — testable, and
+  the fault was in the test.
+- b530: the ring never left range, so the recovery never ran — a genuine null result.
+- b531: **the ring never filled** — the experiment's premise (a sweep of 40+ draws always
+  crosses 16384) was inherited from b520's ring occupancy and is false in this boot, where
+  the sweep starts at 6333, not 0.
+
+The occupancy is the variable that was never held. `wptr` at the first arm is whatever the
+boot's earlier draws left behind — 6333 here — so the number of draws needed to reach the
+wrap is `(16384 - start) / 148`, not a constant. **A test whose premise is "the ring will
+fill" must measure the fill, not assume it.** The next boot must either drive the ring to
+the end deliberately (repeat a cheap draw until `wptr + 780 > 16384`, which is exactly the
+condition `op2_c3_ensure_room` already computes) or start the sweep at a known WPTR.
+
+**What b531 did confirm, unchanged from b524–b526:** the arm table is 14/14 with all
+fences 4/4, arm 6 (`CONST@128`) the only arm that changes a pixel (`0x0000ffff`), every
+other arm still reading `0xffffffff` — and arm 9's naming of `fo2` still fails to select
+its program, with `fo9` correctly REFUSED BY NAME at the end. The FS stage executes; the
+program still cannot be replaced by a draw.
+
+## 7.39 b532: construct the state, do not wait for it
+
+b531's null result was not a mechanism failure, so b532 changes no mechanism. It changes
+the *setup*: the ring is driven to its end deliberately before the sweep begins, so the
+wrap is taken by arm 0 rather than hoped for by draw 28.
+
+**The construction.** On the first `drawInto` of the boot, before anything else, the
+driver repeats the draw that is already running — same target, same program, same stream,
+same fence, only an 8×8 box instead of 64×64 — until `wptr + need > A306_RB_CP_DWORDS`.
+That is the exact condition `op2_c3_ensure_room` tests, so the loop stops one draw short
+and the *next* draw is the one that wraps. Nothing new is submitted: these are the control
+draws that have retired 4/4 in every boot since b524.
+
+Three properties make the fill honest rather than convenient:
+
+- **It uses the real draw.** A hand-built filler stream would be a new packet shape, and
+  any failure would be ambiguous between the filler and the wrap. The stream length `w`
+  does not depend on the box — `op2_c3_sysmem_stream_d` is not given one — so an 8×8 fill
+  advances the ring by exactly the same ~153 dwords a 64×64 draw does.
+- **It is one-shot** (`gOP2EdgeDone`), and it is silent in the per-draw instruments
+  (`gOP2EdgeFilling`) so sixty filler submissions do not consume the forty-line budget the
+  arm table needs. It logs its own start, every tenth draw, and — the part b531 lacked —
+  **its final wptr and headroom, whichever way it ends**.
+- **It says which way it ended.** `the NEXT draw takes the wrap` means the experiment is
+  set up; `the fill ran out before the edge` means it is not, and then the headroom in the
+  same line says by how much. A null result now names its own cause instead of needing
+  archaeology.
+
+**The guard, and why it is not the path.** A wrap *during* the fill would reset WPTR to 0
+and make the loop run for ever, so `gOP2C3Wraps` is checked after every fill draw and the
+loop breaks. It should be unreachable — the loop's own test breaks first — and the runner
+says so in those words if it fires, because "the guard fired" and "the fill did not reach
+the edge" are different findings and a boot that reported the second when the first
+happened would be b531 all over again.
+
+## 7.40 b532: the fill worked, the wrap fired, and the resync turned out to be a tautology
+
+The construction did exactly what it was built to do, and then the thing it was built to
+test failed in a way that can be named in one line of code.
+
+```
+b532 EDGE: wptr 6333 -> 15405 in 63 fill draws, headroom 979 need 1024
+           wraps 0 - the NEXT draw takes the wrap
+b532 fill: fences 4/4                         63 of 63   (every filler draw retired)
+b531 WRAP at 15405                            8         (all at the same offset)
+b530 RING RESYNC ... - TOOK, the ring resumes 8
+b530 RING RESYNC ... RB_CNTL/RB_BASE          0         <-- STEP 2 NEVER RAN
+rptr moved                                    0 of 8
+ring full                                    98
+control draws 4/4                             0 of 41
+did not catch up                             94
+panic lines                                   0
+```
+
+**1. The fill is proven and it is reusable.** 63 draws at 144 dwords each took WPTR from
+6333 to 15405, stopping 979 dwords short of the end — one draw short of the wrap, exactly
+as designed. Every filler draw retired `fences 4/4`. The premise that had been wrong for
+three boots ("the sweep will reach the wrap") is now a measurement, and the next
+experiment does not have to guess at it.
+
+**2. The wrap fired.** Eight times, all at 15405, which is the b531 gate doing its job.
+After b531's null result this is the first boot in four that actually exercised the wrap
+path.
+
+**3. `op2_c3_ring_resync()` cannot work, and the reason is its own first step.**
+
+```c
+rp   = op2_rd(gpu, AXXX_CP_RB_RPTR);
+op2_wr(gpu, AXXX_CP_RB_WPTR, rp);          /* step 1 */
+back = op2_rd(gpu, AXXX_CP_RB_WPTR);
+if (back == rp) { "TOOK, the ring resumes at rptr"; return; }   /* <-- always taken */
+... RB_CNTL, RB_BASE, WPTR = 0 ...          /* step 2 -- UNREACHABLE here */
+```
+
+**At a wrap, WPTR already equals RPTR.** That is not an accident of this boot: it has been
+true at every draw since b524 (`wptr == rptr` at each), and it is the definition of a ring
+whose work has been consumed. So step 1 writes into WPTR the value that is already in it,
+reads it back, finds them equal, reports "TOOK", and **returns before step 2**.
+
+The "TOOK" line is therefore a tautology, not a measurement. It is the same class as the
+rules this project already has — *a test that can pass without the thing it tests
+happening is not a test* — and it is the reason b530's resync never did anything either.
+
+**4. So RB_BASE is still untested, and that is the honest reading.** Zero `RB_CNTL` /
+`RB_BASE` lines appear in the whole log. Nothing in this boot says whether reprogramming
+`RB_BASE` resets the CP's read pointer; the experiment that would say so never ran its
+decisive half. The next change is one line: **at a wrap, skip step 1 and program
+RB_CNTL / RB_BASE / WPTR = 0 unconditionally**, then read RPTR back and say what it
+became. Step 1's "write RPTR back" is only meaningful when WPTR is *outside* the ring,
+which is the case it was written for in b530 — not the case at a wrap.
+
+**5. The consequence, and it is the predicted one.** WPTR stays at 15405, so
+`op2_c3_ensure_room` refuses every append for the rest of the boot: `ring full` 98,
+`did not catch up` 94, and all 41 control draws retire `0/4` with `changed 0/4096`. The
+sweep ran twice and every arm in both passes reads `0/4`. A ring that cannot wrap cannot
+recover — the same shape as b529, now with a cause instead of a mystery.
+
+**6. A correction, because the first verdict was wrong.** The runner's original decoder
+printed *"RB_BASE DOES NOT RESET THE READ POINTER"* from `rptr did not move`. That is a
+conclusion about code that never executed. The decoder now measures which resync step ran
+and refuses to draw the RB_BASE conclusion unless step 2 is present in the log; the
+corrected reading is above. The lesson is the project's own, applied to an instrument
+rather than to the driver: **an inference from an absence is only valid if the code that
+would produce the presence is known to have run.**
+
+## 7.41 b533: reach the RB_BASE step that has never run
+
+b532 closed the question of *why* the wrap fix never worked and left exactly one mechanism
+untested. b533 runs it.
+
+**What b532 established.** `op2_c3_ring_resync()` returns at its first step. Step 1 is
+`op2_wr(WPTR, RPTR)` plus a read-back; at a wrap `WPTR` already equals `RPTR`, so the write
+is a no-op, the read-back confirms it, the function prints "TOOK, the ring resumes at rptr"
+and returns **before** `RB_CNTL` and `RB_BASE`. Eight wraps in b532 produced eight "TOOK"
+lines and zero `RB_BASE` writes.
+
+**What b462 had already closed.** `CP_RB_RPTR_WR` behind `CP_RB_CNTL.RPTR_WR_EN` is
+honoured as a register write and **ignored as a pointer write**: RPTR went 136 → 144, it
+advanced rather than reset. That is why `op2_gpu_rewind()` has never rewound anything, and
+why it is not the mechanism b533 reaches for.
+
+**So one mechanism is left, and it is the one `ringStart()` uses every boot.**
+`op2_c3_ring_reprogram()` does `RB_CNTL`, `RB_BASE`, `WPTR = 0` — the same three writes
+that build a working ring from nothing at init — with no precondition and no early return,
+then polls RPTR for up to 20 ms and prints **both** the value it had before and the value it
+settles on. The wrap calls it instead of the resync. That is the single variable this boot
+changes.
+
+**The failure mode is known, and it is not silent.** If `RB_BASE` does not reset the read
+pointer, the reprogram leaves `WPTR = 0` with `RPTR` still at the old position — the b316
+hazard b463 wrote down: a gap of `(0 − RPTR) mod CP_DWORDS` of stale dwords for the CP to
+walk, which b461 measured as RPTR past the end of the ring, BUSY, no fence landed. The
+append's own guard catches it in the same boot and says so —
+`ring inconsistent: WPTR=0 < RPTR=n - appending at RPTR` — so a failed reprogram is legible
+rather than a wedge with no cause on the record. The runner counts those lines separately.
+
+**The three answers, and what each would mean:**
+
+- `RB_BASE DOES reset the read pointer`, and the draw after it retires 4/4
+  → the ring cycles. A wrap is the boot sequence applied mid-boot, and F4b-2a has a live
+  pipe for the whole sweep.
+- `RB_BASE DOES reset the read pointer`, but the draw after it retires 0/4
+  → the pointer was never the fault. What fails is the first fetch after a reset, which is
+  a different problem from the one b531 and b532 were chasing.
+- `RB_BASE does NOT reset the read pointer`
+  → **both** mechanisms for moving the read pointer are closed by measurement, and a wrap
+  on this hardware needs a second ring buffer — write the next stream into the other one
+  and flip `RB_BASE` to it — not a pointer reset.
+
+## 7.42 b533: THE WRAP IS SOLVED
+
+`RB_BASE` resets the read pointer. Eight wraps, eight resets, zero failures — and in the
+window where that path was live, **every single draw retired and the ring never filled**.
+
+```
+b533 REPROGRAM 1 (the wrap): wptr 15405 rptr 15405 ...
+b533 REPROGRAM 1: RB_CNTL 0x0800000d RB_BASE 0x91b60000 wptr 0,
+                  rptr 15405 -> 0 after 0 us - RB_BASE DOES reset the read pointer
+b531 WRAP at 15405 (979 dwords of pad NOT written):
+          re-established the ring, rptr 15405 -> 0 wptr 0 - the CP took it
+```
+
+| | while the reprogram path was live | after the 8-wrap gate |
+|---|---|---|
+| `ring full` | **0** | 128 |
+| `did not catch up` | **0** | 120 |
+| control draws | **315, all 315 at `4/4`** | 88, only 43 at `4/4` |
+| wraps | 8, every one `the CP took it` | — falls back to the pad |
+| panic | 0 | 0 |
+
+**1. `RB_BASE` DOES reset the read pointer — measured, not inferred.** Eight out of eight
+attempts took RPTR to 0, in **0 µs** — the register is honoured synchronously, not after a
+delay. This closes the last open mechanism: `CP_RB_RPTR_WR` is ignored as a pointer write
+(b462), and `RB_BASE` reprogramming resets it (b533). The wrap was never unfixable; the
+function that was supposed to fix it simply never reached the write that does it.
+
+**2. The ring cycles.** Wraps fired at 15405, 15928 and 16047, and each one re-established
+the ring and let the next stream execute. `ring full` was **zero** and `did not catch up`
+was **zero** for the entire window — 315 control draws, 315 of them `fences 4/4` with
+`changed 4096/4096`. The full arm table ran 14/14 with every fence `4/4`, arm 6
+(`CONST@128`) the only mover at `0x0000ffff`, exactly as in every unwrapped boot.
+
+**3. The only thing that broke it again was my own gate.** b531 put a counter of 8 on the
+reprogram so a runaway ring could not bury the log. When it exhausted, the code fell
+through to the pad — the path five boots measured to death — and the ring wedged within
+the same second: `ring full` 0 → 128, `did not catch up` 0 → 120, and the draws dropped to
+43 of 88. The gate was a safety device for an untested path; now that the path is measured,
+it is only a way to reintroduce the fault it was protecting against.
+
+**4. What this does NOT solve.** F4b-2a is untouched: arm 9's naming of `fo2` still reads
+`0xffffffff`, and the program still cannot be replaced by a draw. What has changed is that
+the pipe is now live for the whole boot instead of dying at the first wrap, so a sweep can
+be as long as it needs to be.
+
+**Next: remove the gate.** `b531n < 8U` should go, and the pad path with it — a wrap should
+always reprogram, and the pad should become unreachable rather than the fallback.
+
+## 7.43 b534: delete the gate and delete the pad
+
+b533 solved the wrap and then lost it again inside the same second, to a safety device of
+mine. b534 removes both the device and the thing it fell back to.
+
+**The change is a deletion, and that is the point.** `b531n < 8U` is gone: a wrap always
+reprograms. The pad path — 280 lines that had been measured to death across b456–b529 — is
+**deleted**, not left unreachable behind the `return`. A fallback that still compiles is a
+fallback somebody eventually takes, and this one has now cost six boots. Its readings are in
+§7.33–7.42, which is where they belong: a comment is not a record and dead code is not a
+comment.
+
+Three consequences follow, and each is recorded rather than tidied away:
+
+- `gOP2C3WrapParts`, `gOP2C3WrapBusy` and `gOP2C3WrapMe` are removed. They were written only
+  by the pad; leaving them would make the b476 line print `flush 0 idle 0 me 0 wptr 0 poll 0`
+  for ever — an instrument that reads as a measurement of zero instead of as a measurement
+  that no longer exists. The b476 "five parts" line goes with them; the line above it still
+  reports what the wrap cost, measured on the path that actually runs.
+- `pad`, `i`, `rp`, `busy1` and `busy4` leave `op2_c3_ring_wrap`'s declarations. The build
+  named all five as unused, which is the compiler confirming the deletion was complete.
+- The `why` label passed to the reprogram becomes `"the wrap, b534"`, so the log names the
+  build that took the path.
+
+**The preflight is now two-sided, and that is new.** Every preflight in this project has
+proved a string was *present* — which cannot distinguish a new kernel from the old one,
+because the old one has it too, and a failed build leaves the previous kernel for mkimages
+to package. b534's preflight also requires `b476 parts %u`, `b527 PIPE at %u` and
+`b529 WRAP PIPE` to be **absent**, because those strings existed only inside the deleted pad.
+Verified both ways: it passes on `b534-b1.img` and rejects `b533-b1.img` on all three.
+
+**What this boot asks.** Not "does the reprogram work" — b533 answered that eight times — but
+**"does it keep working"**: with no gate to fall through and no pad behind it, does the ring
+cycle for the whole boot and does every draw keep retiring? The counters are whole-boot
+`ring full`, `did not catch up`, `ring inconsistent`, control draws at 4/4, and arm verdicts
+at 4/4. If any of those is non-zero now, the cause is no longer the wrap mechanism.
+
+## 7.44 b534: the gate moved one level down and I followed it
+
+b534 removed the call-site gate and deleted the pad. The boot then produced the cleanest
+diagnosis of the whole investigation — of my own reasoning:
+
+```
+wraps taken:              280
+b533 REPROGRAM verdicts:    8      <-- attempts 9 onward did NO writes
+ring full:                544
+did not catch up:           0
+control draws:            360, all 360 at 4/4
+```
+
+**Every draw that ran, worked.** Not one fence failed and nothing timed out. The ring was
+not broken by the wrap mechanism; it was broken by a counter.
+
+`b531n < 8U` was gone from `ring_wrap`, but `op2_c3_ring_reprogram()` had **its own**
+`if (tries >= 8U) return;` — and b534's comment asserted it was harmless: *"it stops a ring
+that CANNOT be re-established from burying the log, and it is not on the path of a ring that
+can."* That sentence was wrong, and the boot refutes it in one line. Attempts 9–280 did no
+writes at all, while `ring_wrap` still returned 1 and still printed *"re-established the
+ring"* — a success claim from a function that had returned before doing anything.
+
+**The rule this earns: a rate limit that disables the action is not a rate limit.** The
+counter was written to protect the log from a ring that cannot be re-established. It was
+preventing the ring from being re-established. The two are different, and only one of them
+was ever the problem.
+
+**b535 moves the gate from the writes to the printing.** The three register writes and the
+RPTR poll run on **every** wrap, unconditionally; `tries` now only decides whether the line
+is printed (first eight), and a *failure* is always printed up to its own cap of eight —
+because "it worked quietly" and "it stopped working quietly" must not look the same in a
+log. The build label becomes `the wrap, b535` so the preflight can tell the two images
+apart.
+
+**Two instrument faults fixed in the same round**, both found by reading the log against
+itself rather than trusting it:
+
+- The decoder's build-label detection searched only the `REPROGRAM %u: RB_CNTL …` verdict
+  line, which carries no label, so a correct b534 image was reported as "NOT b534". The
+  label lives on the line above. It is now searched on every line.
+- The b534 reading originally said "the pad is gone and the gate is gone in THIS image",
+  which was true of the call site and false of the function. It now names the exact
+  discrepancy — *N wraps produced only M reprogram verdicts* — which is the measurement that
+  identifies the fault, rather than a summary that hides it.
+
+**b535's question.** With nothing gating the writes, does the ring cycle for the whole boot
+with `ring full` at zero? The counter to watch is no longer the verdict count — that is
+capped at 8 by design — but `ring full`, `did not catch up`, and whether the control draws
+stay at 4/4 across a boot with hundreds of wraps.
+
+### 7.45 b535 — the ring cycles for the whole boot, and the fault is closed
+
+`out/b535-run.out`, live capture 480 s, `the wrap, b535` label on all eight verdicts.
+
+```
+fill: wptr 6333 -> 15405 in 63 draws, headroom 979 need 1024 -- set up the wrap
+wraps taken:            13
+reprogram verdicts:      8        (the printing cap, by design)
+rptr resets:             8 of 8   (0 us each)
+wrap offsets: 15405, 15928, 16047, 16047 x10
+control draws:         540, of which 540 at 4/4   (ALL)
+arm verdicts:           14, of which 14 at 4/4
+ring full: 0   did not catch up: 0   ring inconsistent: 0   panic: 0
+```
+
+**This is the first boot in the whole investigation with nothing to explain.** Every
+denominator is full: 540 of 540 control draws retired 4/4, 14 of 14 arm verdicts, 13 wraps,
+zero ring-full, zero catch-up, zero panic. b533's window (315/315 over 8 wraps) and b534's
+counter-limited window (360/360 over 280 wraps with 544 refusals) are both superseded: the
+count of refusals is now **0 over a boot that wrapped 13 times**.
+
+**What is measured, and what is inferred — the distinction the printing gate forces.**
+Wraps 1–8 carry a full `REPROGRAM %u: … rptr %u -> %u after %u us` verdict. Wraps 9–13
+carry only the `b531 WRAP` line, because `tries <= 8U` now silences the print. That is by
+design, but it means **the per-wrap RPTR read is absent for the last five**, and it would be
+dishonest to quote "13 successful reprograms" as thirteen measurements. What licenses the
+claim is structural, not statistical: the three writes and the RPTR poll are unconditional
+and precede the `b531 WRAP` print on the only path that reaches it, and the **failure
+channel is instrumented past the gate** (`rpAfter >= 64U` prints even when `talk` is false,
+up to its own cap). Zero failure lines over five silent wraps therefore means five silent
+successes — the negative channel is what carries the evidence, and it is empty. A gate on a
+print is only safe when the failure it could hide is printed elsewhere.
+
+**The repeating wrap offset was checked, not assumed.** `16047` ten times looks exactly like
+the "same number in four boots" anomaly that was not evidence of a writer (b530). Here the
+sequence is 15405 → 15928 → **16047, then flat**, which is *convergence*: each cycle starts
+at wptr 0 after a reprogram, so the wrap point is a function of the stream sequence between
+two wraps; once the cycle boundary locks onto the repeating draw sequence the value stops
+moving. A ring that did **not** return to zero each cycle could not reproduce the same wrap
+point from a different starting phase — the flat tail is corroboration of the reset, not a
+substitute for it.
+
+**Why it took seven boots.** The mechanism was never missing. `op2_c3_ring_resync` contained
+the writes that work (b533 proved `RB_BASE` resets RPTR) but returned at a tautological first
+step (b532); when that was bypassed, an 8-counter at the call site re-introduced the fault
+(b534); when *that* was deleted, an identical 8-counter inside the callee did it again, under
+a comment asserting it was harmless. Three separate places, one mistake: **a counter placed
+where the action is, to protect the log from the action.** The pad was never the fault either
+— it was what the fall-through reached once the counter ran out.
+
+**The port now has a ring that wraps.** Ring capacity is no longer a design constraint on a
+submission path: a boot can append ~200 k dwords through a 16,384-dword ring and every draw
+still retires. That is the precondition F4b-2a was waiting on — the sweep can now be
+arbitrarily long, which is what the "bind in a submission with NO DRAW" route needs.
+
+## 7.46 b536: the bind in a submission with no draw — and a stop that printed nothing
+
+The change was the last untested draw-adjacent route: submit the bind as its own stream,
+with no draw in it, so the program enters the SP's store without a draw being able to
+replace it. Slot 15 of the sweep (`fsWhere = 14`, the FS page at offset 0) submits
+`op2_c3_shader_bind` plus four fences and nothing else, then draws normally.
+
+**What the boot printed.** 28 arm verdicts — arms 0..13, in **both** processes. The `fo9`
+guard printed `REFUSED BY NAME (correct)` twice. Then the submission path went silent for
+the rest of the capture:
+
+```
+control draws        30   = 2 processes x 15
+arm verdicts         28   = 2 processes x 14
+b536 BIND-ONLY lines  0
+arm 15 verdict        0
+b524 refusals         0
+panic                 0
+```
+
+**Thirty is the denominator that matters.** `drawSurface` prints its control line at the
+*end*, so a thread blocked anywhere inside it prints nothing, and fifteen controls per
+process is exactly arms 0..13 plus the non-arm control. Two processes, fifteen each, and
+then nothing — that is not "the sweep finished early", it is **both threads inside the
+kernel at the same place**: slot 15's draw.
+
+**Why this is a null with a shape and not a hang.** The kernel stayed alive throughout —
+backboardd, eMMC and the timer ticks all kept printing. `gShadedTried` is a one-shot, so
+the process that never returns from a kernel call stops sweeping forever while everything
+else keeps running. A one-shot that stops sweeping and a wedged kernel look identical from
+outside; only the tick stream separates them, and it says the kernel was fine.
+
+The one CPU-side pipe-window read in that path was the only candidate for a stop that
+swallows its own `IOLog`. b537 removed it and the same draw completed. That is a
+one-pair causal claim, not a proof — but it is the only difference between the two boots
+in that path.
+
+## 7.47 b537: the bind retires alone, the surface was the wall, and my verdict was wrong twice
+
+Three changes: the readback removed from slot 15's path, an `ENTER` trace at the top of
+`drawInto` for `gOP2FsWhere == 14`, and `STEP 1 / STEP 2 / fences` around the bind-only
+submission. A `sweep: %u slots` line at the top of the plugin's sweep names the bundle.
+
+**The bundle question is settled.** Fifteen sweeps, every one printing
+`sweep: 16 slots, guard at 14, arm 15 last`. b536's null was not a stale bundle.
+
+**The bind-only submission retires.** One measurement, and it is the first of this
+mechanism in the project:
+
+```
+STEP 1  room for 384 dwords, wptr 4594 rptr 4594
+STEP 2  submitting 101 dwords at 4594
+fences 4/4, wrap 0, rptr 4695 wptr 4695 -- the bind retired with no draw in its submission
+```
+
+A stream containing the bind and no draw is accepted by the CP and retires on its own
+fences. Ring `ring full` 0, 240 of 240 controls at 4/4, panic 0.
+
+**The verdict file said the wrong thing, and the log says why.** `out/b537-run.out` reads
+"THE TRACE STOPS AT ENTER (control): the CONTROL draw did not return." It did return —
+29 times out of 29. Every `ENTER (control)` is followed by the control readback line:
+
+```
+control: fences 4/4 ... rptr 10328 wptr 10328
+control into the driver's own page 0x91b93000: ... ARM where 14 prog 2
+b524 surface 3 (256x1 pitch 512) holds 128 dwords, too small for a 64 box (4096 dwords)
+    - the sentinel was NOT written and the draw was NOT submitted, refusing
+```
+
+The `ENTER (surface)` line never appeared because `drawInto(surface)` was never **called**:
+the b524 guard returns before it. Two independent errors produced the false verdict, and
+they are the same error twice:
+
+1. **The trace's own condition was too wide.** It fires on `gOP2FsWhere == 14`, and
+   `gOP2FsWhere` is never cleared, so every later draw in the boot prints it — including
+   the F4b path. Line 5301's `ENTER (control)` is followed by `ARM where 99 prog 0`, which
+   is proof that that one is not slot 15 at all. 29 ENTERs = 15 slot-15 controls + 14 F4b
+   controls, and I read them as 29 attempts at the bind.
+2. **Absence was attributed to the preceding event.** No `ENTER (surface)` was taken to
+   mean the control draw hung. The producing code for that line had not run, and the
+   thing that stopped it prints its own refusal two lines earlier. An inference from
+   absence is only valid if you have checked that the code that would have printed was
+   reached.
+
+**What actually happened, and it is the more useful result.** `gSurfaceId` is overwritten
+by *every* texture creation with a non-zero surface id (`op2_texture_from`), so the sweep
+draws into whatever texture was created last. Before the first swap that was the display —
+surface 2, 1242x2208, pitch 5120 — and the sweep measured **one real pass**. After the
+swap it latched onto a 256x1 helper: surface 3, then 4..16, 128 dwords each, all too small
+for a 64x64 box. Over fifteen sweeps:
+
+```
+15 verdicts with ok 1        one per arm -- the first pass only
+209 verdicts with kr         e00002bc -- refused before submission
+210 b524 refusals            15 for each of surfaces 3..16
+```
+
+**The F4b-2a table has exactly one sample per arm, not fifteen.** And that one sample says:
+arms 0..5, 7..13 and 15 all report `changed 256/4096 first 0xffffffff`; arm 6 reports
+`first 0x0000ffff` and CHANGED. So the instrument does discriminate — arm 6 moves it — and
+the bind-alone did not move arm 15 off white. A test whose answer is the same for fourteen
+of fifteen arms is not yet measuring the thing it names, but it is not blind either.
+
+**Two facts left unexplained by that one pass.** The quad is 64x64 in a surface of pitch
+5120, so a covered box would change ~3904 of the 4096 compared dwords; it changed **256**
+with `outside 0`. 256 is 64 columns by 4 rows. Whether the quad is 4 rows tall, or the box
+comparison is reading the wrong stride, is not yet separated. And `first 0xffffffff` is the
+same value the *control* target reports, which is worth remembering before calling it "the
+shader produced white".
+
+> **CORRECTED IN §7.48.** Neither fact was unexplained. `drawInto`'s own comment predicts
+> `changed 256/4096` for a 64x64 quad at a 5120-byte pitch — rows 0..3 are what a 4096-dword
+> linear window can see. 256 is the signature of a *correct* square, not of a short one.
+> The paragraph above is kept because it is what I concluded at the time; the number was
+> located in code and I did not read it.
+
+**Rule added.** A counter that latches "the last thing seen" is not a selection: `gSurfaceId`
+selects the last texture created, which is an accident of SpringBoard's allocation order and
+changed under the sweep mid-boot.
+
+## 7.48 b538: the target is chosen by size — and 256/4096 was never an anomaly
+
+**The change.** `op2_texture_from` latched `gSurfaceId` for every texture that carried a surface,
+so the sweep drew into "the last texture created". It now takes the first texture whose
+descriptor can hold the 64 box and never replaces it. The kernel's arm trace and the bind-only
+block now also require `gOP2FsArm`, so they cannot fire on a draw that is not the SHADED one.
+
+**The latch works, and it is visible in one line.**
+
+```
+b538 target: surface 2 from a 1242x2208 texture holds a 64 box -- latched once, never replaced
+b538 sweep: 16 slots, guard at 14, arm 15 last, target 2 (1242x2208, 0 rejected)
+```
+
+and the kernel's own reading of the same draw agrees: **16 surface draws, 1 distinct surface,
+surface 2, 1242x2208 pitch 5120.** The plugin's claim and the kernel's observation are two
+instruments on one fact, which is what makes the table below a measurement.
+
+**Zero refusals.** `b524 too small: 0`, `no such surface: 0`, `kr` verdicts 0. Fifteen arms drew,
+all into the same surface, in one pass. b537's defect — 210 refusals over 15 sweeps — is closed.
+
+**The table is the b537 table, reproduced under a controlled target:**
+
+```
+arms 0..5, 7..13, 15   changed 256/4096  first 0xffffffff
+arm 6                 changed 256/4096  first 0x0000ffff   CHANGED
+```
+
+Same values, same target, no refusals. Two independent passes (b537's first, b538's only) now
+agree on all sixteen arms.
+
+**I was wrong about 256/4096, and the kernel said so before I did.** §7.47 called it unexplained
+and guessed at a four-row quad. The prediction is written at the top of `drawInto` (line 18146):
+a 64x64 quad at a 5120-byte pitch puts **rows 0..3 x cols 0..63** inside a 4096-dword linear
+window — "`changed 256/4096`", and 4096 would mean the pitch was ignored while 0 would mean the
+draw wrote nothing. 256 is the signature of a *correct* full-square draw, not of a short one.
+The comment existed; I did not read it before calling the number an anomaly. That is the rule
+about never quoting an anomaly you have not located in code, met from the wrong side: the number
+was located, and it was mine that was wrong.
+
+So `changed 256/4096` is the instrument working. What it measures is the top four rows of a
+64-row quad, and `first 0xffffffff` is the quad's top-left fragment: **white**.
+
+**The sample count did not improve, and the reason is structural.** b538 ran one sweep, not
+fifteen, and the log says why:
+
+```
+plugin loaded (pid 46 backboardd)  -> target 2 (1242x2208)  -> sweep, 15 arms drew
+plugin loaded (pid 42 SpringBoard) -> target 3 (256x1) NOT latched -> "no surface id"
+plugin loaded (pid 123..135 ...)   -> target 4..16 (256x1) NOT latched -> "no surface id"
+```
+
+Seventeen loads, one sweep. **Every SpringBoard process creates a 256x1 helper as its first
+surface and never a qualifying one**, so with a size rule it latches nothing and bails out of
+the one-shot. Only backboardd holds the display, and `gShadedTried` lets it sweep once. So the
+table is still one sample per arm — but now it is one sample on a target that was chosen on
+purpose, which is strictly better than b537's one accidental sample.
+
+**A regression I introduced and did not intend.** The same `gSurfaceId` is what the F4 fill path
+uses, and a 256x1 surface was good enough for it. Every SpringBoard process now prints
+`F4: no surface id -- nothing to fill`. The fill test is disabled in sixteen processes by a
+change that was meant to affect only the arm sweep. The next round must split the two: one latch
+for "any surface" (fills, as before) and one for "a surface that can hold the box" (the sweep).
+
+> **FALSIFIED IN §7.49.** The split was made, and the bail-outs went *up* (15 → 19). The latch
+> was never the cause: those processes create a `162x162 surface=0x0` texture first, which
+> cannot set `gSurfaceId` at all, and b537 got the display texture first only because of
+> allocation order. Kept because it is what I concluded at the time.
+
+## 7.49 b539: eight passes, one target, and the same table every time
+
+**The change.** Two latches with two names (`gSurfaceId` = last surface, any size, for the fill;
+`gBoxSurfaceId` = first surface that can hold the box, for the sweep) and eight passes per
+process instead of one. The kernel did not change, and its strings stayed b538 so the preflight
+could prove it.
+
+**Every pass ran, on the same target, and the table did not move.**
+
+```
+b539 sweep 1/8 .. 8/8: 16 slots, guard at 14, arm 15 last, target 2 (1242x2208, 0 rejected)
+```
+
+```
+arm 0..5, 7..13, 15   changed 256/4096  first 0xffffffff   x8 each
+arm 6                 changed 256/4096  first 0x0000ffff   x8
+```
+
+120 `ok 1` verdicts, **0 `kr`**, **0 b524 refusals**, 121 control draws all at 4/4, `ring full` 0,
+`did not catch up` 0, 0 panics in this boot. The kernel counted 121 surface draws on **one**
+distinct surface (surface 2, 1242x2208, pitch 5120) — 120 from the sweep plus F4b-1's own.
+
+All eight bind-only submissions retired on their own fences, at eight different ring offsets
+(4594, 9145, 13696, 2866, 7417, 11968, …) across three wraps. A submission containing the bind
+and no draw is now measured, repeated, and ordinary.
+
+**The table is no longer a single sample, and the answer did not change.** Fourteen arms write
+`0xffffffff` eight times out of eight; arm 6 writes `0x0000ffff` eight times out of eight. The
+name does not select the program on any of the sixteen arms, and the bind-alone route does not
+change that. That is now a measurement with a denominator rather than one pass.
+
+**The "fill regression" I reported in §7.48 was not one, and b539 is what falsifies it.** §7.48
+said the size rule had disabled the fill in sixteen processes because the box latch took
+`gSurfaceId`. b539 removed the size rule from `gSurfaceId` — and the bail-outs *increased*, 15
+to 19. So the latch was never the cause. The log says what is:
+
+```
+b539: first texture in those processes   162x162  surface=0x0  id=0     (no IOSurface)
+b537: first texture in the same place    1242x2208 surface=0x15fd28be0 id=2
+```
+
+The fill needs `gSurfaceId != 0`, and a texture created without an IOSurface cannot set it. In
+b537 the display texture happened to be created before the first commit; in b538/b539 a
+162x162 texture with no surface came first and the display came later. **It is allocation order,
+not a latch, and it differs boot to boot.** The correct statement about the fill is: it runs
+only if some surface-bearing texture exists by the first commit, and that is a race the driver
+does not control.
+
+The rule this cost: **a count that changes when you revert the change you blamed is not evidence
+for that change.** §7.48 had a correlation across one boot pair and a mechanism that sounded
+right; the mechanism was testable and it was wrong.
+
+---
+
+## §7.50 — b540: the FS's output moved for the first time, and the movement is not the name
+
+**The boot.** One kernel change: the bind-alone submission that lived inside the sweep (gated on
+`gOP2FsArm && gOP2FsWhere == 14U`) is deleted, and the same bind — `op2_c3_shader_bind()` plus
+four fences, 101 dwords — is issued **once per process at the top of `drawInto`**, before the
+first draw that process makes. The plugin change is one label: slot 15 stops being "the bind
+alone" and becomes a plain draw judged against `0x80808080` like arms 0..5 and 7..13.
+
+**The question.** Does a bind issued BEFORE the first draw load the program — or is ordering not
+the reason either?
+
+**The boot was clean, and this time the denominators are all present.**
+
+```
+b540 sweep lines:          8        (8 passes, one process, in order)
+INIT-BIND:                 1        (once per boot: 101 dwords at wptr 6333, fences 4/4, wrap 0)
+arm lines / ok 1:        120 / 120  (16 slots x 8 passes, minus the guard)
+arm lines / kr:            0
+b524 refusals:             0
+control draws at 4/4:    144 / 144
+ring full:                 0        wraps taken: 8        panic lines: 0
+surface draws:           121        distinct surfaces: 1   (surface 2, 1242x2208, pitch 5120)
+```
+
+**The answer is that the output moved.** Every arm, all eight passes:
+
+```
+                     b539                        b540
+arms 0-5, 7-13, 15   0xffffffff  x8 each         0xffff0000  x8 each
+arm 6                0x0000ffff  x8              0x00000000  x8
+```
+
+The F4 fill is unchanged — `0xff0000ff`, `wrong 0` — so this is not a change to the render path.
+It is a change to what the fragment stage produces, and it is the first one this series has
+measured. **A bind issued before the first draw does something that a bind inside a draw does
+not.**
+
+**What moved is exactly two channels, and it moved the same way in both groups.** Written as
+RGBA bytes (the identity order the file has used since b387):
+
+```
+arm 6    0x0000ffff -> 0x00000000      (1,1,0,0) -> (0,0,0,0)
+others   0xffffffff -> 0xffff0000      (1,1,1,1) -> (0,0,1,1)
+```
+
+In both rows R and G fall from 1.0 to 0.0; B and A do not move. The two groups differ only in
+B and A, and they keep differing.
+
+**Arm 6 is what makes this a statement about the PROGRAM and not about the constants.** Arm 6
+uploads `kFsConstZero` — a block that is already zero everywhere except `c0.xy`. Its b539 output
+`(1,1,0,0)` therefore cannot be reading those two 1.0 channels out of the constant file; they
+were hard-coded by the program. In b540 those same two hard-coded channels read 0.0. A constant
+cache cannot zero an immediate. So the program that executes is not the program that executed in
+b539 — and the init bind is the only thing that changed.
+
+**The name still does not select, and that is measured, not inferred.** Arms 0..13 all name fo1
+and must produce `0x80808080` if the name selects; arms 9 and 15 name fo2 and must produce
+`0x40404040`. Neither value appears anywhere in the boot, in any of the eight passes. All
+fourteen fo1 arms and both fo2 arms draw one identical dword. So what the init bind loaded is a
+single program for the whole process, not the one each arm names.
+
+**What is NOT established, and must not be read into the above: which program.** The value
+`0xffff0000` matches none of the three programs in `kOp2FsProgs`. It is also not `kIr3MovOne`
+(`0xffffffff`, which is what the page at offset 984 held at the moment of the init bind, because
+`where 99 >= 10` selects `kIr3MovOne` — so the init bind did not load the page either). A
+program that writes R=G=0 and B=A=1 with the constant block's `c0.zw` arriving correctly is not
+one this driver has a name for yet, and guessing which existing one it is would be the same
+mistake §7.47 and §7.48 made.
+
+**The next boot's question, therefore, is not "did the bind work" — it did — but "what did it
+load", and it has to be asked with a program whose output is unique.** The cheapest form: put
+`kIr3MovQuarter` (0.25, `0x40404040`) in the page at the FS offset *before* the init bind, so
+that a bind that loads the page produces a value that exists nowhere else in the boot. If the
+arms then read `0x40404040`, the init bind loads the page and the route to F4b-2a is to have the
+*name* choose what is in the page at that moment. If they read `0xffff0000` again, the init bind
+is loading something that is not the page, and the search moves to what else carries a program
+into the SP.
+
+The rule this boot adds: **an arm whose constants are already zero is the control that
+separates "the program changed" from "the constants changed" — use it before believing either.**
+
+### §7.50a — the panel, read by the person in front of it (b540)
+
+The log's readback samples **dword 0 of the box**. The panel shows all 3904 pixels of it. This is
+what the reader reported, and it is the measurement that decides the channel order:
+
+> "white/gray horizontal line, top-left to top-right, with a red square block at the top-left
+> which has some random white pixels — at a glance they look like text/glyphs but not
+> recognisable clearly; it has both white and yellow pixels."
+
+**The red square is the b540 change, on the panel.** Its geometry is the kernel's own: the log
+says `draw id 2 ... box r0-60 c0-63`, i.e. 64 columns by 61 rows at the top-left of surface 2,
+and that is where the square is. Its colour is the arm's read-back value:
+
+```
+0xffff0000   bytes 00 00 ff ff   surface format is 'BGRA' (0x42475241)
+             B=0x00  G=0x00  R=0xff  A=0xff   =  opaque RED
+```
+
+So the arm's fragment output is **r0 = (1.0, 0.0, 0.0, 1.0)**. This is the first time a value
+this project has read back has been confirmed by a colour on the panel, and it is worth stating
+what it rules out:
+
+- it is **not** `kIr3MovOne` (1,1,1,1 — white, and invisible against a white status bar)
+- it is **not** `kIr3MovHalf` (0.5 grey) or `kIr3MovQuarter` (0.25 dark grey)
+- it is **not** `kIr3FsProbe`, whose `r0.x` and `r0.y` are both hard-coded 1.0 and cannot
+  produce G = 0
+- it is **not** `kIr3CopyConst` with either constant block: `kFsConst` is
+  (0.28125, 0.28125, 1, 1) → `0xff4848ff`, `kFsConstZero` is (0.78125, 0.78125, 0, 0) →
+  `0x00c8c800`
+- it is **not** the sampler, whose texture is white left of `A306_TEX_SPLIT` and black at or
+  right of it, and holds no red at all
+
+So §7.50's "the program that executes is not the one that executed in b539" now has a second,
+independent witness: **the executed program is not any program this driver has a name for.**
+
+**Why this boot was the one that made it visible, and b539 was not.** In b539 the box drew
+`0xffffffff` — opaque white — into the top-left corner, which is exactly where the status bar is.
+A white square on a white status bar is not a thing anyone can see. b540's red is the first value
+this series has ever drawn there that differs from what the compositor paints over it.
+
+**The white and yellow pixels inside the square are the compositor's, not ours.** They are
+glyph-shaped, they sit where the status bar's clock sits, and the surface format makes them
+`0xffffffff` (white) and `0xffffff00` (yellow: B=00 G=ff R=ff A=ff) — a white glyph with
+subpixel-antialiasing fringes. They appear *over* our red because the compositor's status bar is
+composited after the plugin's draw in the same frame. That ordering is itself a fact worth
+keeping: **our draw goes into the surface before the compositor's final pass, so anything the
+compositor repaints lands on top of us.**
+
+**The horizontal line across the top is not the fill.** The fill writes 2048 dwords of
+`0xff0000ff` (blue) at offset 0 and runs **once** per process (`gFillTried`); the line the reader
+sees is white/grey and runs the full width, which is the status bar. b497's blue line was visible
+because that boot had no compositor frame over it. This boot does. It is not a regression in the
+fill — the fill's read-back is unchanged, `wrong 0`, 2048/2048 — it is the fill being painted
+over, and the same one-shot-versus-every-frame asymmetry that makes the arm's box persist.
+
+**What the log could not have told us, and now can.** The readback reports `first` (dword 0) and
+a count of dwords that differ from the before-image. A box that is uniformly red and a box that
+is red at dword 0 and something else at pixel 3000 produce the same line. The reader's "white
+and yellow pixels" is exactly that ambiguity — resolved here by the glyph shapes, but only
+because the pattern happened to be recognisable. The next boot should close it by construction:
+**a histogram of the box's distinct dwords, printed with its counts**, so "the fragment shader
+wrote one colour" is a line in the log rather than an inference from a shape on a screen.
+
+---
+
+## §7.51 — b541: the bind does not load the page, and the box was never one colour
+
+**Two changes, one experiment and one instrument.** Before the init bind, the FS offset of the
+page is overwritten with `kIr3MovQuarter` (0.25 → `0x40404040`) and the dcache flushed, so "the
+bind loaded the page" now has a colour that exists nowhere else in the boot. And `drawInto()`
+prints a histogram of the dwords each draw changed — four buckets plus an overflow — for the
+first ten draws. Kernel only; the plugin is byte-for-byte b540's, which is why the sweep lines
+still say `b540 sweep`.
+
+The boot was clean: 8 passes, 120 arm samples, 0 `kr`, 0 refusals, 164/164 control draws at 4/4,
+ring full 0, 12 wraps, 0 panics, 121 surface draws on one surface.
+
+### The answer to the question the boot asked: the bind does not load the page
+
+```
+b541 PAGE: kIr3MovQuarter (0.25, 0x40404040) at FS offset 984 of 0x91b3b000
+fo1-named arms drew:  0xffffff00   (all 14, x8 each)
+0x40404040 anywhere in the log:  the PAGE line, and arm 9's `expect` text. Nowhere else.
+```
+
+The planted program never ran. So the init bind **does not** load the program at the address it
+names, and the block-6 `CP_LOAD_STATE` upload — the only other copy of a program in the
+submission — is the remaining candidate.
+
+### The instrument found something larger: the box is a patchwork, and it always was
+
+```
+surface histogram: 4 distinct in 256 changed dwords --
+    0xffffff00 x59   0xffff00ff x41   0xffff0000 x138   0xffffff29 x2   other 16
+control histogram: 4 distinct in 4096 changed dwords --
+    0xffffff00 x762  0xffff00ff x669  0xffff0000 x2355  0xffffff29 x8   other 302
+b532 fill histogram (an 8x8 filler draw, 64 dwords):
+    0xffffff00 x20   0xffff00ff x6    0xffff0000 x32    0xffffff29 x2   other 4
+```
+
+The same four values, in the same proportions, on **every arm and every pass** — 256 of 256
+changed dwords accounted for, and the identical counts repeated on all four surface draws that
+the gate printed. As `'BGRA'`:
+
+```
+0xffff0000  B=00 G=00 R=ff A=ff   red
+0xffffff00  B=00 G=ff R=ff A=ff   yellow
+0xffff00ff  B=ff G=00 R=ff A=ff   magenta
+0xffffff29  B=29 G=ff R=ff A=ff   yellow, a little blue
+```
+
+**Every value has R = 1.0 and A = 1.0. Only G and B move, and they move independently.** That is
+a fingerprint, and it excludes every program in this driver: `kIr3MovOne`/`Half`/`Quarter` are
+uniform; `kIr3CopyConst` moves all four channels together; `kIr3FsProbe` has `r0.y` hard-coded at
+1.0 and cannot produce G = 0; the sampler's texture is white-or-black, i.e. all four channels
+equal. Something is writing R and A from constants and G and B from a per-fragment source.
+
+### What this costs: `first` was one pixel, and it was the box's top-left edge pixel
+
+Every line in this project reports `first` = `meas[0]` — dword 0, the first pixel of the box —
+and `changed` = a count. **A box that is uniformly red and a box that is red at dword 0 and
+magenta at pixel 3000 produce the same line.** That is not a hypothetical: b539's "14 arms drew
+0xffffffff", b540's "all 120 samples moved to 0xffff0000", and every "the name does not select"
+conclusion in §7.21-7.50 were statements about ONE PIXEL of a patchwork.
+
+The conclusions that survive are the ones that compared *whole tables against each other*: the
+patchwork is identical for every arm, so the name still does not select. What does not survive is
+the arithmetic of "the FS's output is X" — the FS's output is a set.
+
+### §7.50a's reading of the panel was wrong, and the reader was right
+
+§7.50a said the white and yellow pixels inside the red square were the compositor's status-bar
+clock, on the strength of their glyph-like shape. The histogram says otherwise: the box itself
+contains yellow (`0xffffff00`) at 23% and a fourth value at 16%, and the reader described exactly
+that. **The white/yellow pixels were OUR fragments.** The shape was a misread of a dither-like
+pattern, and "it looks like text" was not evidence — it was a pattern that resembles text at a
+glance.
+
+The correction is marked in place rather than rewritten, because the error is instructive: a
+mechanism that explains an observation is not evidence that it produced it. The histogram cost
+one boot and settled what the shape could not.
+
+The compositor-ordering fact in §7.50a stands on its own (the status bar IS composited over our
+draw — that is why the square is where it is), but it was not the explanation for those pixels.
+
+**The next boot's question is now much sharper.** The executed program writes R = 1, A = 1 and
+takes G and B from a per-fragment source. The candidates are few and each has a different
+signature: a dither of a mid-grey constant would put G and B at 0 and 1 in a fixed matrix with
+`0x29`-like intermediates; a texture read would put the sample in every channel equally (it does
+not); a read of the framebuffer itself would give arbitrary bytes (close to what `0x29` suggests).
+The cheapest discriminator is to move the constant block: if the pattern's G/B split follows
+`kFsConst`, it is a constant being dithered; if it does not move at all, the source is not a
+constant.
+
+## §7.52 — b542: the constant block reaches the output, in R and in A, and nowhere near the patchwork
+
+One variable, and it is a value rather than a packet: `kFsConst`'s `c0` went from
+`(0.28125, 0.28125, 1.0, 1.0)` to `(0.25, 0.50, 0.75, 1.0)`. Four dwords, three of them new, none of
+them 0 and none of them 1, so any of the three arriving in the surface is a value that exists
+nowhere else in this driver. The boot proves the block was the one it ran with before anything
+else is read:
+
+```
+OP2 GPU8916 F4b-2a: b542 CONST c0 0x3e800000 0x3f000000 0x3f400000 0x3f800000 c1.x 0x3f800000
+```
+
+`0x3e800000` = 0.25, `0x3f000000` = 0.50, `0x3f400000` = 0.75, `0x3f800000` = 1.0.
+
+### The measurement
+
+The histogram is over the dwords that **changed**, in the same 4096-dword window, on the same
+surface, in both draws that reach it.
+
+| | b541 | b542 |
+|---|---|---|
+| surface, bucket 1 | `0xffff0000` ×138 | `0xffbf0000` ×137 |
+| surface, bucket 2 | `0xffffff00` ×59 | `0xffbfff00` ×57 |
+| surface, bucket 3 | `0xffff00ff` ×41 | `0xffbf00ff` ×43 |
+| surface, bucket 4 | `0xffffff29` ×2 | `0xffbf00a2` ×2 |
+| surface, other | 16 | 17 |
+| fill, bucket 1 | `0xffff0000` ×32 | `0xffbf0000` ×32 |
+| fill, buckets 2–4 | ×20 / ×6 / ×2 | ×20 / ×8 / ×2 |
+
+Decoded with R in byte 2 (the `BGRA` order the panel fixed in §7.50):
+
+```
+b541  B=00 G=00 R=ff A=ff    b542  B=00 G=00 R=bf A=ff
+      B=00 G=ff R=ff A=ff          B=00 G=ff R=bf A=ff
+      B=ff G=00 R=ff A=ff          B=ff G=00 R=bf A=ff
+      B=29 G=ff R=ff A=ff          B=a2 G=00 R=bf A=ff
+```
+
+**One channel moved, on every pixel of both draws: R from `ff` to `bf`.** Nothing else in the
+table moved. The counts shift by one or two, in both directions, on a pattern that is otherwise
+byte-identical; the ±2 is not attributed to anything here.
+
+### R = c0.z, on three points, one of them independent
+
+| c0.z | R | source |
+|---|---|---|
+| 1.0 | `0xff` | b541 |
+| 0.75 | `0xbf` | b542 |
+| 0.0 | `0x00` | b542, arm 6 |
+
+`0xbf` = 191, and 0.75 × 255 = 191.25. The third row is the one that makes this a line rather
+than a coincidence: arm 6 uploads `kFsConstZero`, whose `c0` is `(0.78125, 0.78125, 0, 0)` — a
+block that is already zero except for the two UV dwords — so it is the one arm in the sweep
+whose `c0.z` is 0, and it is the one arm whose R is `0x00`. It is judged on *change*
+(`kChangedOnly[6]`), so it reports a different pixel than the other arms; the match is in the
+channel value, not in the position.
+
+The three new values were also separable: `c0.x` = 0.25 would have given `0x3f` and `c0.y` = 0.50
+would have given `0x7f`. Neither appears anywhere in either boot.
+
+**So the constant block reaches the output.** The fragment stage is a program that reads `c0`, and
+that is the first control this project has had over what the FS produces.
+
+### A follows a constant too, and this boot cannot say which
+
+A stayed `ff` in b542 and was `00` in arm 6. `c0.w` was 1.0 in both b541 and b542 and 0 in
+`kFsConstZero`; `c1.x` was 1.0 in both and 0 in `kFsConstZero`. The two registers were equal in
+all three samples, so **A = c0.w and A = c1.x fit the data equally well**. That is a design
+error in this boot, not a finding: the block changed four dwords when one would have sufficed,
+and the fourth dword (`c0.w`, left at 1.0) is exactly the one that would have separated them.
+
+### The patchwork is not a constant — which is what §7.51 asked
+
+§7.51 ended with a question and a prediction: *"if the pattern's G/B split follows `kFsConst`, it
+is a constant being dithered; if it does not move at all, the source is not a constant."* G and B
+did not move. The four values keep their exact structure (`G=0,B=0` / `G=1,B=0` / `G=0,B=1` /
+the odd `B=a2`), the proportions are within two pixels of b541's, and the 8×8 window still shows
+the same four values. **The G/B split is not a dithered constant.** It is produced by something
+this boot did not touch.
+
+### Why the panel looked unchanged, and the reader was right again
+
+R fell from 100% to 75% of full scale. The box is still predominantly red, the yellow and magenta
+speckles keep their G and B, and the geometry did not move by a pixel. "Basically the same
+colours" is the correct description of a 25% drop in one channel, and it is also the description
+that would have been given if nothing had happened — which is why the histogram, not the panel,
+has to be the instrument that answers the question. The panel confirmed the *absence* of a big
+change; only the readback could see the small one.
+
+### What the moving channels say about the program
+
+Under `BGRA`, the shader's component 2 lands in R. So the measured mapping is `r0.z → R` and
+`r0.w → A`, and the program that executed writes `c0.z` to `r0.z` and something to `r0.w` that is
+1.0 in every arm except the zero-constant one. `kIr3FsProbe` — the program both the page and the
+init upload carry — is exactly:
+
+```
+mov r0.x, 1.0      mov r0.y, 1.0      mov r0.z, c0.z      mov r0.w, c1.x      end
+```
+
+The two channels that moved are the two the probe reads from the constant file, and the two that
+did not move are the two it fills with the immediate 1.0. That is a two-for-two match on the tail
+and a two-for-two miss on the head. Either the probe is executing and its two immediate moves are
+not landing (leaving `r0.x`/`r0.y` holding 0.0 and 1.0 from an earlier program — which is what
+`B`/`G` = `00`/`ff` with a rare `a2` looks like), or a program with the same tail executes and
+nothing of ours is running at all. **This boot cannot separate those, and neither can any boot
+that only moves constants.** The separation needs a program whose output is not a permutation of
+what is already in the tables.
+
+### Boot integrity
+
+8 of 8 passes, in order, one process; 16 slots; target 2 at 1242×2208 with 0 rejected; 121
+surface draws on one surface; 120 arm samples, all `ok 1`, 0 `kr`, 0 refusals; the init bind
+retired 4/4 once, at wptr 6333, 101 dwords; 3 wraps; ring full 0; 0 panic lines. The control
+draws were 121 of 121 at 4/4.
+
+### Ops — the run was killed during its capture, and the log was still complete
+
+The runner was launched in the background and the phone entered fastboot by hand. Attempt 1 of
+the system flash died at `e00002ed` after 300 s with `-S150M`; attempt 2 with `-S64M` completed,
+92 OKAY, 184 s. The progress line's chunk counter overran its own total (`chunk 46/21`, 219%) —
+cosmetic arithmetic in the runner, not a bad flash.
+
+The process was then **killed while `m2-capture.py` was still running**, by a blocking poll on the
+background task rather than by anything on the device. The runner therefore printed no analysis.
+The log it had already written nevertheless contains all 8 passes, 121 draws and 120 arm samples,
+so the round is measurable: the analysis section was extracted from the runner verbatim (lines
+295–767, `bash -n` clean) and run against `/tmp/b542-live.log` with `L` set, which is how the
+tables above were produced. **A blocking wait on a background run can kill it. Read the log file
+and run the join standalone instead.**
+
+### The next question
+
+Since the init upload and the page carry the same bytes, no constant experiment can tell which one
+the SP is executing. b543 changes **the program in both copies at once** to one that reads two
+constants the current program does not read — `r0.z ← c0.x` (0.25) and `r0.w ← c0.y` (0.50). The
+prediction is `R = 0x3f` and `A = 0x7f`, values that exist in no table in this driver. If R stays
+`0xbf`, the executing program is a third copy that has not been found, and the search moves to it.
+If R becomes `0x3f`, the program we write is the program that runs, and F4b-2a reduces to making
+the *name* decide which program is written — at init, since b519 settled that a per-draw shader
+load is inert in both transports.
+
+## §7.53 — b543: the program we write is not the program that runs, in any of three copies
+
+b543 changed **the program**, not a constant: `kIr3FsProbeXY`, whose two tail instructions read
+constants the old program does not read.
+
+```
+mov r0.z, c0.x   0x00000000 0x20244002      (was: c0.z, 0x00000002)
+mov r0.w, c0.y   0x00000001 0x20244003      (was: c1.x, 0x00000004)
+```
+
+The encoding is self-consistent and was checked against the array, not assumed: the low dword is
+`CONST << 2 | SWIZ`, so `c0.z` = 0<<2|2 = 2, `c1.x` = 1<<2|0 = 4, `c0.x` = 0, `c0.y` = 1. The
+bytes went into **all three copies at once** — the FS page (`memcpy(fShaderFsVirt, ...)`, line
+5123), the block-6 `CP_LOAD_STATE` upload (line 5276), and the shader bind's own upload (line
+7990). `kFsConst` was not touched, so the program is the only variable.
+
+Prediction: `R = 0x3f` (c0.x = 0.25) and `A = 0x7f` (c0.y = 0.50), in both draws, on every arm.
+
+### The measurement
+
+The boot ran the new kernel, and said so in the capture:
+
+```
+OP2 GPU8916 F4b-2a: b543 PROG kIr3FsProbeXY r0.z <- c0.x (0x00000000 20244002)
+                    r0.w <- c0.y (0x00000001 20244003), in page + block-6 upload + bind
+OP2 GPU8916 F4b-2a: b543 PROG kIr3FsProbe (NOT uploaded) r0.z <- c0.z (0x00000002 20244002)
+                    r0.w <- c1.x (0x00000004 20244003)
+```
+
+The arm table is unanimous, 8 samples each:
+
+| arm | program under test | first |
+|---|---|---|
+| 0 | page@984 = 0.5, upload = 1.0 | `0xffbfff00` |
+| 1 | upload = 0.5, page@984 = 1.0 | `0xffbfff00` |
+| 2 | both = 0.5 (b515 control) | `0xffbfff00` |
+| 3 | own page @0, OBJ_OFFSET 0 | `0xffbfff00` |
+| 4 | shared page offset 0 | `0xffbfff00` |
+| 5 | own page + 2-reg rebind | `0xffbfff00` |
+| **6** | **CONST@128, zero constant block** | **`0x0000ff00`** |
+| 7 | arm 5 + FS shader load | `0xffbfff00` |
+| 8 | arm 7, load by address | `0xffbfff00` |
+| 9 | arm 8, name fo2 → 0.25 | `0xffbfff00` |
+| 10–13 | HLSQ / FS_CTRL / the whole bind | `0xffbfff00` |
+| 15 | plain draw after the init bind | `0xffbfff00` |
+
+Surface histogram, both draws: `0xffbf0000 ×131`, `0xffbfff00 ×62`, `0xffbf00ff ×46`,
+`0xffbf01a2 ×2`, other 15 — 256 dwords. Fill: `×28 / ×20 / ×12 / ×2`, other 2 — 64 dwords.
+Decoded with R in byte 2: **R = `0xbf`, A = `0xff`, on every pixel of both draws.**
+
+`0xbf` is `c0.z` = 0.75. It is not `c0.x` = 0.25 (`0x3f`), and A is not `c0.y` = 0.50 (`0x7f`).
+The values are b542's values. **Nothing moved.**
+
+Arm 6 is the control that makes this readable: it uploads `kFsConstZero`, whose `c0.z` is 0, and
+it is the one arm whose R is `0x00`. So the executing program is still reading `c0.z` — the OLD
+instruction — on the boot that replaced that instruction in every copy the driver writes.
+
+### What the same table eliminates, independently of b543
+
+- **The page at +984 is not the source.** Arm 0 writes 0.5 there and draws `0xffbfff00`; if the SP
+  read that page the box would be `0x80808080`.
+- **The block-6 upload is not the source.** Arm 1 writes 0.5 there and draws `0xffbfff00`.
+- **The bind's own upload is not the source.** Arm 13 runs the whole bind, whose upload is
+  `kIr3CopyConst`; CopyConst predicts `B = c0.x = 0x3f`, `G = c0.y = 0x7f`, i.e. `0xffbf7f3f`. The
+  arm drew `0xffbfff00`.
+
+So b515's two copies, b519's indirect load, and b520's whole bind are all inert, and b543's third
+and fourth copies are inert with them.
+
+### A defect found while looking for the fourth copy
+
+The bind (`op2_c3_shader_bind`, line ~8118) hard-codes the fragment object:
+
+```c
+const uint32_t fsObjOff   = (arm 3/5/14) ? 0U : (128U - A306_INSTRLEN);   /* 124 */
+const uint32_t fsObjStart = (arm 3/5/14) ? gOP2FsPagePhys : shaderPhys;  /* the SHARED page */
+```
+
+and writes `SP_FS_OBJ_OFFSET_REG + 1 = fsObjStart`. `drawPrepare()` had already written that same
+register to `fShaderFsPhys` (line 5242), and the bind runs **later** — so the bind overwrites the
+pointer with the shared page at +984. That is why filling `fShaderFsPhys` changed nothing: it is
+not the page the bind declares.
+
+But the bind's declaration does not govern the fetch either: arm 0 changes exactly that page at
+exactly that offset and the output did not move. **So the executing program is at neither address
+this driver names, and no `CP_LOAD_STATE` of type SHADER changes it** — while the constant file
+is still re-read on every draw (§7.52). Those two facts together are the state of F4b-2a.
+
+### Three bugs in the verdict block, and what they teach
+
+The block that judges this boot was wrong three times before it was right, and each one is a rule:
+
+1. **It reported "NO b543 PROG LINE" on a log that had the line.** The regex demanded `0x` on both
+   dwords; the kernel prints the first with `0x` and the second with `%08x`, so the rendered text is
+   `(0x00000000 20244002)`. A pattern written from the format string does not match the text.
+2. **It called an unchanged table "THE OUTPUT MOVED".** The baseline was a dict of **counts**
+   (`137/57/43/2`); this boot's counts are `131/62/46/2`, because the compositor's text covers a
+   different number of the box's pixels every boot, and one bucket's G moved by one bit. A
+   baseline of counts is not a baseline of values, and it fails on every boot in the same
+   direction. The verdict now tests the **channel values**: `R = 0xbf` and `A = 0xff` everywhere is
+   the old mapping; `0x3f/0x40` in R with `0x7f/0x80` in A is the new one.
+3. **It printed a literal `%s`.** A `print` with a format placeholder and no `%` operator is a
+   verdict that cannot name what it measured.
+
+### Boot integrity
+
+8 of 8 passes, in order, one process; 16 slots per sweep; target 2 at 1242×2208, 0 rejected; 121
+surface draws on one surface; 120 arm samples, all `ok 1`, 0 `kr`, 0 refusals, 0 `no such surface`,
+0 b524; the init bind retired 4/4 exactly once at wptr 6333, 101 dwords, wrap 0; 150 control draws,
+all 150 at 4/4; 9 wraps; ring full 0; did not catch up 0; **0 panic lines**.
+
+### Ops — a partial partition, and a device check that lied
+
+Attempt 1 of the system flash died at `e00002ed`/`e00002d8` after 295 s on `-S150M`, having written
+2 of 21 chunks. The partition was then **PARTIAL**, which is the one state that must not be booted.
+Attempts 2–8 all reported **"device present, flashing immediately"** while the phone was not on the
+bus at all: `wait_fastboot` accepted any non-empty capture, and the capture held the host's
+`Brokered program policy check unavailable`, not a serial. The phone was enumerating as
+`VIV`/`0x8916` **"Generic CDC"** — present as a serial device, absent as fastboot.
+
+Both copies of `wait_fastboot` (in `flash-system-robust.sh` and in the runner) now require the mode
+word `fastboot` in the capture, and print what they rejected. Proven both ways: a real device gives
+`rc=0`; a fake `fastboot` that prints the noise gives `rc=1` and names the noise. The chunk order
+now leads with `-S64M`, which completes in 184 s, instead of `-S150M`, which has now died twice at
+295 s. The full flash then completed: **92 OKAY, total time 183.821 s**, and the capture ran 700 s.
+
+### The next question
+
+Every copy and every address this driver writes has been varied and none of them moves the output,
+while `c0.z` still reaches R on every draw. The next test must therefore **not be another copy**. It
+should vary the one piece of FS state that is not a program body and not a constant: the instruction
+count, `SP_FS_LENGTH_REG`. If the length register is live, truncating the program changes the
+output, and the executing program is bounded by a register we control — which locates it. If the
+length register is inert as well, then the fragment state this driver writes does not govern the
+fragment stage at all, and F4b-2a becomes a question about which submission actually draws the box.
+
+## §7.54 — b544: the instruction count is inert too, and only two of the four moves land
+
+b543 proved that no copy and no address we write is the program the SP executes. b544 stops writing
+programs and varies the one piece of FS state that is neither a program body nor a constant: the
+instruction count.
+
+`SP_FS_LENGTH_REG` goes from **5 to 1**, at all three sites that write it (`drawPrepare`, the bind,
+and fd3). Everything else is held still:
+
+- **`FS_CTRL0`'s own SHADERLENGTH field stays at 5.** That is what makes this a test of
+  `SP_FS_LENGTH_REG` and not of the pair.
+- **The program is b543's** `kIr3FsProbeXY`, unchanged — the capture says so.
+- **The constants are b542's**, unchanged — the capture says so.
+- **The VS length is untouched.**
+
+Why 1 and not 4: truncating only the `end` leaves all four register writes intact and would produce
+the *same* output whether the register were live or inert. A test that cannot fail is not a test.
+Length 1 removes three of the four moves, so a live register **must** change what lands.
+
+### The measurement
+
+```
+OP2 GPU8916 F4b-2a: b544 FS LEN 1 (was 5) in SP_FS_LENGTH_REG at all 3 sites;
+                    FS_CTRL0 SHADERLENGTH stays 5
+```
+
+Surface, both draws: `0xffbf0000 ×136`, `0xffbfff00 ×62`, `0xffbf00ff ×41`, `0xffbfffff ×11`,
+other 6 — 256 dwords. Fill: `×30 / ×20 / ×10 / ×2`, other 2 — 64 dwords.
+
+```
+0xffbf0000   B=00 G=00 R=bf A=ff
+0xffbfff00   B=00 G=ff R=bf A=ff
+0xffbf00ff   B=ff G=00 R=bf A=ff
+0xffbfffff   B=ff G=ff R=bf A=ff
+```
+
+**R = `0xbf` and A = `0xff` on every pixel of both draws**, with the count at 1 instead of 5. The arm
+table is b543's table exactly: 15 arms `0xffbfff00`, arm 6 `0x0000ff00`, 8 samples each.
+
+**The instruction count does not govern the fragment stage either.**
+
+### One tail bucket moved, and it is not attributed
+
+The fourth bucket went from `0xffbf01a2 ×2` (b543) to `0xffbfffff ×11`, and "other" fell from 15 to
+6. Both draws show it, so it is not the compositor's text — but "other" is by construction whatever
+is *not* in the top four, so a bucket growing from 2 to 11 pixels can push values out of the list
+without any pixel changing. **One boot cannot separate "the count did something to the box's edge"
+from "the top-four list reshuffled".** It is recorded, not explained, and the load-bearing statement
+is the one above: R and A did not move.
+
+### The precise fact this boot adds
+
+The executing program writes **r0.z from `c0.z`** and **r0.w from `c1.x`**, and never writes
+**r0.x** or **r0.y**. Under `BGRA` that is `B = 0`, `G` undefined, `R = c0.z`, `A = c1.x` — which is
+exactly instructions **2 and 3** of `kIr3FsProbe`, and *not* instructions 0 and 1 (the two
+`mov r0.x/r0.y, 1.0` immediates).
+
+That is a sharper object than "nothing we write works". Two candidates fit it, and they make
+different predictions:
+
+1. **The immediate form does not land.** `mov.f32f32 r0.x, 1.0` uses encoding `0x20444000`, the
+   constant reads use `0x20244002`. If this SP drops the immediate form for FS movs, r0.x and r0.y
+   are simply never written and keep whatever the register file holds — 0 for x, per-pixel garbage
+   for y, which is exactly the `G ∈ {00, ff}` patchwork.
+2. **The fetch starts two instructions in.** Then instructions 0 and 1 never execute at all, and
+   the same two registers are never written.
+
+These differ by a testable amount: shifting `OBJ_OFFSET` two instructions earlier makes (2) produce
+the full program — `B = ff, G = ff` — while (1) is unaffected by the address and stays `B = 00`.
+
+### What is now ruled out, and what is left
+
+| channel | varied in | result |
+|---|---|---|
+| program bytes, FS page | b543 | inert |
+| program bytes, block-6 upload | b543 | inert |
+| program bytes, bind upload | b543 | inert |
+| the page at +984 | arm 0 | inert |
+| the upload | arm 1 | inert |
+| OBJ_START / OBJ_OFFSET | arms 3, 4, 5 | inert |
+| the whole bind | arm 13 | inert |
+| indirect shader load | arms 8, 9 | inert |
+| **instruction count** | **b544** | **inert** |
+| **the FS constant file** | **b542** | **LIVE** |
+
+There is no fourth shader upload site to find: `OP2GPU8916.cpp` is the only file in the kernel that
+mentions `CP_STATE_TYPE_SHADER` or `SP_FS_*`, and the Metal plugin builds no CP packets at all — it
+submits through the KMD user client. So "a copy we have not found" now has to mean a copy that is
+not written by a `CP_LOAD_STATE` in this source tree, or a program the SP already holds.
+
+### Boot integrity
+
+8 of 8 passes, in order, one process; 16 slots; target 2 at 1242×2208, 0 rejected; 121 surface draws
+on one surface; 120 arm samples all `ok 1`; the init bind retired 4/4 exactly once at wptr 6333,
+101 dwords; 121 control draws, all 121 at 4/4; 3 wraps; ring full 0; **0 panic lines**.
+
+### Ops
+
+The system partition was fully re-flashed earlier in this session (§7.53), so this round ran
+`SKIP_ROOTFS=1` — the plugin is unchanged and the rootfs was written in full, which is the only
+condition under which skipping is allowed. Boot flash 0.27 s, capture 700 s.
+
+The verdict block was proven in all four directions before the run: a log without the b544 line
+prints **NOT JUDGED** and exits (a verdict that fires on a boot that never wrote the count would be
+about the wrong experiment); the three real branches print **INERT**, **LIVE and the first
+instruction is ours**, and **LIVE but not provably ours**. The preflight is two-sided: exit 0 on
+`out/b544-b1.img`, exit 1 on `out/b543-b1.img` with exactly one complaint, the b544 string — so the
+delta between the two images is one variable.
+
+### The next question
+
+Instructions 0 and 1 never land; 2 and 3 do. b545 should shift `OBJ_OFFSET` two instructions earlier
+and change nothing else. If the box turns `B=ff G=ff` (white), the fetch was starting two
+instructions in and the page *is* the source — which would explain every null in b543 at once. If it
+does not move, the immediate form is the explanation, and the next step is a program built only from
+constant reads, which removes immediates from the question entirely.
+
+## §7.55 — b545: the declared offset is inert too, and the "immediate form" does not explain b543
+
+b545 moved **one** number: the fragment object offset the bind declares, from 123 to 121 — two
+instructions earlier, so that a fetch starting two instructions in would land on instruction 0. The
+program stayed b543's, the constants stayed b542's, and `SP_FS_LENGTH_REG` went back to 5 so b544's
+count would not be a second variable. The *write* offset was not touched: `drawPrepare` still puts
+the program at +984.
+
+```
+OP2 GPU8916 F4b-2a: b545 FS LEN 5 (b544 ran 1) FS OFF 121 (was 123) in SP_FS_CTRL_REG0
+```
+
+Surface, both draws: `0xffbf0000 ×138`, `0xffbfff00 ×55`, `0xffbf00ff ×47`, `0xffbfffa2 ×2`,
+other 14. Fill: `×28 / ×20 / ×10 / ×2`, other 4. **R = `0xbf`, A = `0xff` on every pixel.** The arm
+table is unchanged: 15 arms `0xffbfff00`, arm 6 `0x0000ff00`, 8 samples each.
+
+**The offset is not the cause.** Moving the declaration two instructions earlier changed nothing, so
+the fragment stage is not fetching from the address this driver declares.
+
+### The tail bucket is noise, and b544 said so in advance
+
+| boot | 4th bucket | count |
+|---|---|---|
+| b543 | `0xffbf01a2` | 2 |
+| b544 (count = 1) | `0xffbfffff` | 11 |
+| b545 (count = 5, offset = 121) | `0xffbfffa2` | 2 |
+
+Three different values for the same bucket across three boots that each moved a *different* variable,
+two of which are inert. It drifts on its own. That retroactively settles §7.54's open note: the
+`0xffbf01a2 → 0xffbfffff` move was **not** the instruction count, and it was right not to attribute
+it. The load-bearing channels — R and A — have never moved.
+
+### A correction to §7.54's own conclusion
+
+§7.54 ended with "the immediate form becomes the remaining explanation". **That is wrong, and this
+boot is what makes it wrong.** The immediate form would explain only the *head* — why `r0.x` and
+`r0.y` are never written. It cannot explain the *tail*, because b543 changed a **constant read**,
+not an immediate: instruction 2 went from `c0.z` (low dword 2) to `c0.x` (low dword 0), and R did
+not follow. If the program at our address were executing, R would have become `0x3f`. It stayed
+`0xbf`.
+
+So the two observations are separate facts and must not be merged:
+
+- **the head does not land** — `B = 00`, `G` per-pixel garbage;
+- **the tail is not ours** — changing a constant-read instruction in every copy changes nothing.
+
+The second is the stronger statement, and it says the executing program is not the one we write,
+regardless of how its first two instructions are encoded.
+
+### What the three nulls together establish
+
+| what was varied | boots | result |
+|---|---|---|
+| program bytes in page, block-6 upload, bind upload | b543 | inert |
+| the page at +984 / the upload | arms 0, 1 | inert |
+| OBJ_START / OBJ_OFFSET | arms 3, 4, 5, **b545** | inert |
+| the whole bind / indirect load | arms 13, 8, 9 | inert |
+| instruction count | b544 | inert |
+| the FS constant file | b542 | **LIVE** |
+
+Every knob that would configure a *program* is inert; the one knob that feeds a *constant* is live.
+That is not a picture of "the program is somewhere we have not looked yet" — it is a picture of a
+fragment stage whose program this driver does not set, executing something that reads dword 2 and
+dword 4 of the constant file we upload.
+
+### Boot integrity
+
+8 of 8 passes, in order, one process; 16 slots; target 2 at 1242×2208; 121 surface draws on one
+surface; 120 arm samples all `ok 1`; the init bind retired 4/4 once; 129 control draws, all 129 at
+4/4; 5 wraps; ring full 0; did not catch up 0; **0 panic lines**.
+
+### Ops — an arithmetic error caught before it shipped
+
+The white-box prediction was first written as `0xffffffff`. That is wrong: with R = `c0.z` = 0.75,
+all four moves give `B=ff G=ff R=bf A=ff` = **`0xffbfffff`**. The synthetic verdict test — built to
+prove the branch fires — returned "THE OUTPUT MOVED, BUT NOT TO WHITE AND NOT TO BLACK" on a
+white-box log, which is how the error was found. The test was wrong in the same way the prediction
+was; both are fixed, and the comment in the kernel now carries the correction and its provenance.
+
+### The next question
+
+The remaining discriminator has never been run: **move the VERTEX constants.** Every colour
+experiment so far has moved `kFsConst`. If the box's colour actually comes from the vertex stage —
+which is `kIr3CopyConst` reading `kVsConst` — then changing `kVsConst` moves R and every FS-program
+null is explained by the colour never coming from the FS at all. If `kVsConst` does not move it, the
+fragment stage is painting and the program it runs is simply not ours to configure.
+
+---
+
+## 7.56 — b546: the reference names the program (and two earlier claims fall)
+
+### Why this section exists
+
+b543, b544 and b545 were designed from this driver's own behaviour: each one moved a register the
+submission already wrote and watched. All three were null. The prompt was fair — the vendored
+reference tree (`ref/fd3/`, `ref/mesa-22.3.6/a3xx.xml`, `ref/a3xx_gpu.c`) had been in the repository
+the whole time and had not been opened for four boots. It is open now, and it says four things.
+
+### 1. `SS_INDIRECT` was already tested, and it was null
+
+fd3's `emit_shader()` (`ref/fd3/fd3_program.c:100-140`) defaults to `SS_INDIRECT` — `src = SS_DIRECT`
+only under `FD_DBG_DIRECT`. Our shader upload is `SS_DIRECT` (`op2_c3_load_state`, `OP2GPU8916.cpp`
+dword0 `CP_STATE_SRC_DIRECT << 16`), and the constant path was switched to `SS_INDIRECT` in b423
+after b419/b420 measured that `SS_DIRECT` does not deliver. That asymmetry is exactly the shape of
+the deadlock — every program knob inert, the one constant knob live — and it is **already refuted**:
+b519 arms 8 and 9 emitted the FS shader load with `SS_INDIRECT` from a page holding 0.5 and again
+from one holding 0.25, and both boxes stayed `0xffffffff`. No boot needed; the hypothesis was
+measured four hundred boots ago and the code said so.
+
+### 2. §7.54 over-claimed: the count has two fields and b544 moved one
+
+`ref/mesa-22.3.6/a3xx.xml:1412-1415` documents `SP_FS_CTRL_REG0.LENGTH [31:24]` — "FS length, unit
+= 256bits". fd3 writes **both** that field (`A3XX_SP_FS_CTRL_REG0_LENGTH(fpbuffersz)`) and
+`SP_FS_LENGTH_REG.SHADERLENGTH(fp->instrlen)`. b544 moved only the second, 5 → 1, and deliberately
+left the first at 5. The result was inert, and that is consistent with *either* register being the
+one that governs. So §7.54's headline — "the instruction count is inert" — is only true of
+`SP_FS_LENGTH_REG`, and the field b544 held still is the one that could have been live. The correct
+statement is "one of these two", which is the rule the b542 design error already cost us.
+
+### 3. §7.55 moved the wrong field: placement, not entry
+
+`ref/mesa-22.3.6/a3xx.xml:1283-1292` splits `SP_*_OBJ_OFFSET_REG` into three fields:
+
+| field | bits | meaning |
+|---|---|---|
+| `FIRSTEXECINSTROFFSET` | 0:15 | **the entry point** — "start executing here" |
+| `CONSTOBJECTOFFSET` | 16:24 | constant object start, 128-bit aligned |
+| `SHADEROBJOFFSET` | 25:31 | where the object sits |
+
+b545 moved `SHADEROBJOFFSET` 123 → 121 — the *placement* — and nothing moved. A fetch that starts
+two instructions late is expressed by the first field, which this driver has written 0 to since
+b343 and has never varied. §7.55 therefore did not test the hypothesis it was built to test, and its
+conclusion ("the declared offset is inert") is a statement about placement only.
+
+### 4. The arithmetic names the program, and it is the vertex one
+
+`kIr3CopyConst` (`OP2GPU8916.cpp:2950`) is four moves and an `end`:
+
+| instr | instruction | surface channel |
+|---|---|---|
+| 0 | `r0.x <- c0.x` | B = `0x3f` |
+| 1 | `r0.y <- c0.y` | G = `0x7f` |
+| 2 | `r0.z <- c0.z` | R = `0xbf` |
+| 3 | `r0.w <- c0.w` | A = `0xff` |
+| 4 | `end` | — |
+
+Entered at **instruction 2** it writes `r0.z` and `r0.w` and nothing else: **R = 0xbf, A = 0xff,
+B = 0x00, G unwritten.** That is byte for byte what every boot since b542 has drawn (`0xffbf??00`),
+R = `c0.z` on three independent points (b541, b542, arm 6), A on a constant, B never anything but
+00, G the per-pixel 00/ff patchwork of §7.51. It is also why `0x3f` and `0x7f` appear **nowhere** in
+any histogram this project has taken: instructions 0 and 1 have never executed.
+
+And `kIr3CopyConst` is the **vertex** program — what `drawPrepare()` writes at offset 0 of the
+*shared* page. The FS can only reach that page through the defect b543 found, `op2_c3_shader_bind`
+hard-coding `fsObjStart = shaderPhys`. So the fragment stage has been executing the vertex program,
+two instructions in, and all three copies b543 rewrote were copies nobody reads. b515's arm 0 (0.5
+at page +984) and arm 1 (0.5 in the upload) are explained the same way: both are the wrong slot.
+
+`A = c0.w` or `c1.x` remains unseparated — the two have been equal in every sample — and CopyConst
+reads `c0.w`, which is consistent rather than proved.
+
+### b546 — the same shift, moved from the declaration to the bytes
+
+b545 moved the declaration and left the bytes at +984. b546 moves the **bytes** 16 further in
+(`A306_PROG_SHIFT_B546`) on both page copies and leaves every declaration, length, upload and offset
+untouched; offset 0 is written by nothing this round, on purpose. One number, and not b545's number.
+
+| outcome | what it means |
+|---|---|
+| uniform `0xffbf7f3f` | all four moves ran: the shared page is the source and the fetch starts +16 bytes past the declared start. The patchwork in G/B vanishing is the proof `r0.x`/`r0.y` are written at last. |
+| R=`0x3f`, A=`0x7f` | the FS's **own** page is the program (`kIr3FsProbeXY`'s tail reads `c0.x`/`c0.y`) — a different page, same conclusion: our bytes ran. |
+| black / `0x00000000` | the SP does read the +0 slot: the address is +0 and the "+2" is not a fetch offset. |
+| unchanged `0xffbf??00` | the shift is inert too; the +2 is not an address offset and `FIRSTEXECINSTROFFSET` is the knob. |
+
+What this boot does **not** claim: that the entry is +2. It tests the one compensation that does not
+depend on knowing the units of the entry field, and every outcome above is informative.
+
+### The three claims that fall
+
+- §7.54 "the instruction count is inert" → inert **for `SP_FS_LENGTH_REG`**; `SP_FS_CTRL_REG0.LENGTH`
+  was never moved, so the count has not been tested.
+- §7.55 "the declared offset is inert" → the **placement** field is inert; the **entry** field was
+  never varied.
+- §7.55 "the immediate form becomes the remaining explanation" → already corrected in place, and now
+  doubly wrong: the explanation that fits all four boots is that the program which runs is not the
+  one being configured, which is a statement about the address and the copy, not about the opcode.
+
+---
+
+## 7.57 — b546: the shift moved the picture, and the verdict was blind to it
+
+### What changed
+
+The program was written 16 bytes further into both pages (`A306_PROG_SHIFT_B546`) and offset 0 was
+left holding whatever was there before. Every register, length, upload and declared offset was
+untouched — this was the first boot in the series that moved the *bytes* rather than the *declaration*
+(b545 moved the declaration and left the bytes at +984).
+
+### What happened
+
+| | b545 | b546 |
+|---|---|---|
+| dword 0 (`first`) | `0xffbfff00` | `0xffbfffff` |
+| B | `00` | **`ff`** |
+| G / R / A | `ff` / `bf` / `ff` | `ff` / `bf` / `ff` |
+
+B moved on **all 120 arm samples**, and the sampled box became `4 distinct in 256 changed, other 157`
+— **identical on all 9 passes**, so the pattern is deterministic, not noise. On screen the box was
+blue, pink, green, yellow and red. All 120 arms still agree, so the **name still does not select**.
+
+### The verdict was wrong, and a human caught it
+
+The b546 verdict enumerated four values, computed R and A from those four, and printed **"THE SHIFT
+IS INERT TOO"** — while 157 of 256 sampled pixels sat in the bucket it called `other` and never
+looked at. The person looking at the phone reported blue, pink, green and yellow, and was right.
+
+This is the same failure as the count-baseline bug (§7.53) in a new dress: **a verdict may not read a
+null off the subset it happens to enumerate.** The fix, in `tools/b546-run.sh` and every runner
+derived from it:
+
+- the fraction in `other` is part of the measurement, and a large `other` is a *movement*, not a null;
+- a `partial` branch for the case where one of the two fingerprints appears;
+- `same_as_before` requires the enumerated set to be within the known old alphabet **and** `other` to
+  be small, instead of testing `Bs == [0x00]` (which b545's own table already violated: B was
+  `{00, ff, a2}`).
+
+### The confound, named before the next boot
+
+b546 left offset 0 stale. So "the box changed" cannot be separated from "we deleted the program from
+the address the SP reads". The movement is real; its cause is **not named**. §7.56's "+2
+instructions" remains the leading arithmetic, not a confirmed mechanism.
+
+### Boot integrity
+
+9 passes, 120/120 arm samples `ok 1`, fences 4/4 on every surface draw, wraps re-establishing
+normally (rptr → 0, wptr 0, "the CP took it"), **0 panic lines**.
+
+### b547 — the compensation moves from the address into the bytes
+
+Address back to 0 (b545's placement, the last known behaviour); the program gains two leading `nop`s:
+
+| instr | | surface channel |
+|---|---|---|
+| 0 | `nop` | — |
+| 1 | `nop` | — |
+| 2 | `mov r0.x <- c0.x` | B = `0x3f` |
+| 3 | `mov r0.y <- c0.y` | G = `0x7f` |
+| 4 | `end` | — |
+
+Length stays 5, so `SP_FS_LENGTH_REG`, `SP_FS_CTRL_REG0.LENGTH`, the HLSQ `INSTRLENGTH` and every
+packet length are untouched. One variable: the bytes.
+
+**Why it does not depend on knowing the offset.** Fetch at the declared start → `nop, nop, mov, mov,
+end`. Fetch two instructions in → `mov, mov, end`. **Both give B=`0x3f` and G=`0x7f`.** The boot asks
+only whether the bytes we write are the bytes that run — the question F4b-2a has been unable to answer
+for thirty-three rounds. Neither value has ever appeared in any table this project has taken.
+
+Known and accepted: the same program goes to the shared page, which is the **vertex** program, so the
+clip position becomes `(c0.x, c0.y)` = `(0.25, 0.5)` and the box may move or shrink. That is b516
+arm 4's predicted signature, and if it happens it is a second confirmation that the VS reads the same
+page.
+
+| outcome | reading |
+|---|---|
+| B=`0x3f` and G=`0x7f` | the bytes ARE the program; F4b-2a is down to the name |
+| one of the two only | one constant move executed — a first, and a different world |
+| unchanged `0xffbf??00` | the pad is inert; the FS executes none of our copies |
+| black | nothing drew, or the VS's position collapsed — read the fill table first |
+
+---
+
+## 7.58 — b548: the box comes back, and the fragment copies are dead
+
+### What changed
+
+b547's collapse showed that writing the padded program to the *shared* page destroys the vertex
+stage's clip position. b548 restored that page to its vertex program and left the pad on the three
+**fragment** copies only: the FS's own page, the block-6 upload and the bind upload. Length 5, shift
+0, no register touched.
+
+### What happened
+
+```
+surface: 4 distinct in 256 changed -- 0xffbfff00 x61  0xffbf00ff x44
+                                    0xffbf0000 x137  0xffbf0001 x2   other 12
+```
+
+Decoded: **R = `0xbf`, A = `0xff` on every pixel; B and G back to the 00/ff patchwork; no `0x3f`, no
+`0x7f` anywhere.** Byte for byte b542–b545. The box returned (256 changed dwords, `other` 12), so the
+vertex restore took, and the fragment output did not move by one value.
+
+The fill drew almost nothing: `3 distinct in 6 changed dwords` on one pass, `0 distinct in 0 changed`
+on the others. In b545 the fill painted 64 dwords. The fill path and the surface path are therefore
+not the same program, and the fill is the one that has gone quiet.
+
+### What b547 and b548 establish together
+
+| boot | what it did | what it proves |
+|---|---|---|
+| b547 | pad on the **shared** page | the vertex stage executes instructions **2 and 3** of it — the clip position became exactly `(c0.x, c0.y, undefined, undefined)` and nothing drew. **The entry is two instructions in.** |
+| b548 | pad on the **three fragment copies** | the fragment stage reads **none** of them — no value moved. |
+
+Neither statement was available from a colour experiment; the first came from geometry, the second
+from a null with a live instrument in front of it.
+
+### The remaining candidate
+
+`op2_c3_shader_bind` declares `fsObjStart = shaderPhys` with `SHADEROBJOFFSET = 123`, i.e. shared
+page **+984**, and `+984` holds `kIr3MovOne`. With the entry at +2 instructions the fragment fetch
+would land at **+1000** — an address this driver has never written. That is b549: write the padded
+program at `shared + 1000`, leave `+0` (the vertex program) and `+984` (MovOne) exactly as they are,
+so the box cannot collapse and the only variable is that one write.
+
+| outcome | reading |
+|---|---|
+| B=`0x3f`, G=`0x7f` | the FS reads the address the bind declares and the entry is +16 — F4b-2a is down to the name |
+| unchanged `0xffbf??00` | the declared address is dead too; every copy this driver can name is excluded |
+| no box | not b549 — nothing the vertex stage reads was touched |
+
+## 7.59 — b550: the register names the FS's own page, and the fragment stage executes it
+
+**The defect, fixed.** `drawPrepare()` writes `SP_FS_OBJ_START = fShaderFsPhys`. Then
+`op2_c3_shader_bind()` — which runs *after* it — overwrote that same register with `shaderPhys`,
+the **shared** page. Every boot from b343 on therefore declared the shared page to the fragment
+stage, and the FS's own page was filled and never named. b550 changes exactly two things:
+`fsObjStart = gOP2ShaderFsPhys` (published as a global because the bind is a static free function
+and cannot read the member) and `fsObjOff = 0` instead of 123.
+
+**The measurement.** `FS OBJ_START = FS PAGE 0x91b35000 (offset field 0)`, and every enumerated
+dword in both histograms has B=`0x40` and G=`0x80`:
+
+| value | count (surface, 256) | count (fill, 64) | B | G | R | A |
+|---|---|---|---|---|---|---|
+| `0x00008040` | 109 | 31 | 40 | 80 | 00 | 00 |
+| `0xff008040` | 72 | 21 | 40 | 80 | 00 | ff |
+| `0x00ff8040` | 54 | 10 | 40 | 80 | ff | 00 |
+| `0x69008040` | 2 | 2 | 40 | 80 | 00 | 69 |
+| other | 19 | 0 | — | — | — | — |
+
+B and G are `c0.x` = 0.25 and `c0.y` = 0.5, written by `kIr3FsPad2XY` **entered at instruction 2**;
+R and A are the channels the program never writes, and they take the 00/ff patchwork. This is the
+first table in the series that no earlier program can explain. The user's panel reading —
+"yellow/orange and green" — is `0x00ff8040` (R=ff) and `0x00008040` (R=00): the same two dwords,
+seen from the other end.
+
+**The prediction was a pair, and the pair resolved.** c0 = (0.25, 0.5, 0.75, 1.0); 0.25 is `0x40`
+rounded and `0x3f` truncated, 0.5 is `0x80` and `0x7f`, and 0.75 — the only value this project had
+ever seen — is `0xbf` both ways. The old pre-registration said "B=0x3f, G=0x7f" and would have
+rejected a true positive. The conversion is **round-to-nearest**. A mixture of the two rules is
+explicitly not this program and the verdict now says so.
+
+**What this re-reads.** Every null about the fragment copies was taken while the register pointed at
+the shared page:
+
+- b541 (page plant), b543 (FS page program), b544–b546 (length/placement), b548 (three copies),
+  b549 (shared +1000, the declared address) — all inert **for a register that had already been
+  overwritten**. They are not evidence that those copies are dead; they are evidence that the
+  register was.
+- b522 wrote the FS page with the name-selected program, per arm, logged 17 times with the right
+  program, and the output did not move. That was read as "the fetch is cached per address". It has
+  a simpler explanation: the register named the shared page, so the FS page was never read at all.
+  **The caching claim is not established** and has to be re-measured now that the address is live.
+
+**What did not move.** Every arm drew `0x00008040` except arm 6. The name still does not select the
+program, because the FS page's contents are a constant in `drawPrepare()` and no arm writes them.
+F4b-2a's address half is closed; the remaining half is to make the name choose what is written to
+`fShaderFsVirt`.
+
+**One unexplained datum, recorded rather than explained.** Arm 6 (zero constants, "predict BLACK")
+drew `0x0000c7c7` — B=G=`0xc7`, 8 samples of 8 — where the zero block should give B=G=0. It is the
+only arm that differs, the value is one no program in this driver writes, and it is the first lead
+the arm mechanism has produced. Do not fold it into the b550 result; it needs its own boot.
+
+Boot health: 120/120 arms drew, 0 refusals, 0 panics, 133/133 control draws at 4/4, 5 wraps.
+
+## 7.60 — b551: the name reaches the kernel, and the program is latched at the FIRST fetch
+
+**What the boot did.** `drawPrepare()` now writes `kOp2FsProgs[gOP2FsProg].prog` to the FS page
+instead of `kIr3FsPad2XY`. The kernel's own per-draw line shows the name IS selected:
+
+```
+OP2 KMD: F4b-2a fs "ca_uber_fragment_lp0_cp0_fo1" prog 1 where 0 ... -> first 0xffffffff
+OP2 KMD: F4b-2a fs "ca_uber_fragment_lp0_cp0_fo2" prog 2 where 9 ... -> first 0xffffffff
+```
+
+`prog 1` for fourteen arms and `prog 2` for where 9 and 14 — so `gOP2FsProg` follows the name.
+And **every one of the 120 arms drew `0xffffffff`**: the surface histogram is *one distinct value
+in 256 changed dwords*. Two different programs, one identical result. The panel was a completely
+white box.
+
+**Why white.** `0xffffffff` is `kIr3MovOne` — `fo0`, index 0, the value `gOP2FsProg` holds before any
+name has been selected. The FS page is written in `drawPrepare()`, which `stateProbe()` calls, and
+the *first* `stateProbe` of the boot runs before any `SUB_SHADED` has named anything. So the first
+content written to the page is `fo0`, and that is what every later draw executes. The in-draw
+re-bind was emitted 128 times (`FS re-bind ... objstart 0xb2c13000`) at an address the init bind
+never named, and it changed nothing either.
+
+**Two claims fall, and the first is the important one.**
+
+**1. THE ENTRY IS 0, NOT +2.** §7.56 made "the SP enters the program two instructions past its
+declared start" the live hypothesis, from b547's geometry and b550's colours. Both used
+`kIr3FsPad2XY`, whose first two instructions are **nops** — so entering at 0 and entering at 2
+execute the same instructions and produce the same pixels. The pad could never have distinguished
+them. b551 does: `kIr3MovOne` at +2 would write only z and w, leaving B and G the 00/ff patchwork;
+the box is *uniformly* `0xffffffff`, which needs all four channels written. The entry is 0.
+
+Consequence: `expect` in `kOp2FsProgs` (`0x80808080` for fo1) is the correct prediction after all,
+and the arm table's `MISMATCH` is a real mismatch rather than a mis-stated prediction.
+
+**2. The program is latched at the first fetch.** The page is rewritten on every draw (stateProbe
+runs per draw — 325 `C3Y: step` lines against 120 arm draws) and flushed each time, and the output
+never moves. A fresh address written in-draw (128 `FS re-bind` lines, all to `0xb2c13000`) does not
+move it either. So the SP takes the program once, from the page the INIT bind named, and neither a
+new content nor a new address afterwards reaches it.
+
+**What this means for F4b-2a.** "The name selects the program" cannot be done by rewriting the page
+per draw — the write is real and it is simply not read. The name has to be known *before the first
+fetch*, which means before the init bind. That is b552: hold the init bind until the first draw that
+carries a name, and put that name's program on the page first. The prediction is then that name's
+own colour (`0x80808080` for fo1), and the rung closes for one name per boot rather than per arm.
+
+Boot health: 120/120 arms, 0 refusals, 0 panics.
+
+## 7.61 — b552: the program is latched by the FIRST DRAW, not by the bind
+
+**The change.** The init bind refuses to run until `op2_c3_fs_select()` has succeeded, and it writes
+that name's program onto the FS page immediately before declaring it.
+
+**It waited, and it wrote the right program.** The capture carries both:
+
+```
+b552 DEFERRED BIND after 65 unnamed draws, prog 1 [ca_uber_fragment_lp0_cp0_fo1],
+                  page virt 0xfffffff002a74000 phys 0x91b3e000
+b552 FS PROG name 1 [ca_uber_fragment_lp0_cp0_fo1] instr0 3f000000 20444000 ... expect 80808080
+```
+
+Sixty-five draws reached `drawInto` before any name existed. The bind then ran once, with the page
+non-NULL (so the write ran), holding `kIr3MovHalf` — 0.5 in all four channels — and declared that
+page at offset 0.
+
+**And the box is still `0xffffffff`:** one distinct value in 256 changed dwords, 120/120 arms.
+`kIr3MovOne`, index 0, the program the page held during those sixty-five draws.
+
+**So the latch point is the FIRST DRAW, not the bind.** Those 65 draws fetched the program while the
+page still carried index 0, and the SP never looked again. Deferring the bind to draw 66 is already
+too late — the fetch it was meant to control had happened 65 draws earlier. b551's conclusion was
+right about the latch and wrong about what triggers it.
+
+**Why this cannot be fixed by scheduling the bind.** The first draw of the boot is the driver's own
+fill (130 control draws appear in this log, the first long before any `SUB_SHADED`), and QuartzCore
+names its fragment shader later. So no name exists at the moment the program is decided. The page's
+content at that first draw is whatever `gOP2FsProg` defaults to — index 0.
+
+**What is left, and it is now a design question rather than a measurement.** Two routes:
+
+1. Make a name exist before the first draw — the plugin declares its fragment name at load time,
+   ahead of `-commit`. Then the page's first content is that name's program, and the box shows its
+   colour. This demonstrates the channel end to end, for one name per boot.
+2. Prove the rule with a third colour first (b553): leave everything alone and change only the
+   *initial* `gOP2FsProg` from 0 to 2. The page then holds `kIr3MovQuarter` at the first draw and the
+   prediction is `0x40404040` — a value that has never appeared in this series. That is the missing
+   control for "the page content at the first draw is what runs", and it costs one constant.
+
+Route 2 first: it is one variable, it cannot be confused with the name plumbing, and if it fails
+then route 1 cannot work either.
+
+Boot health: 120/120 arms, 0 refusals, 0 panics.
+
+## 7.62 — b553: the page's content at the FIRST DRAW is what runs
+
+**One initialiser.** `static uint32_t gOP2FsProg = 2U;` — nothing else changed from b552.
+
+**The prediction was `0x40404040` and the box is `0x40404040`:** one distinct value in 256 changed
+dwords, 120/120 named samples. That is `kIr3MovQuarter` — 0.25 in all four channels — and it is a
+dword that appeared nowhere earlier in this series: not `0xffffffff` (index 0), not `0x00008040`
+(the pad), not `0x80808080` (fo1). On the panel it reads as dark grey, because 0x40 is a quarter of
+each channel and a quarter of alpha.
+
+The capture carries the initialiser itself, so this is not a verdict about a stale image:
+
+```
+b553 INITIAL PROG 2 [ca_uber_fragment_lp0_cp0_fo2] expect 40404040 -- the page the FIRST draw fetches
+```
+
+**And the deferred bind still ran, after 65 draws, with prog 1 — and did not take.** That is the
+second confirmation of b552 in the same log: the bind wrote `kIr3MovHalf` at draw 66 and the box
+stayed at index 2's quarter, so the fetch it was meant to control had happened 65 draws earlier.
+
+**The chain is now complete and each link is measured, not inferred:**
+
+| link | boot | how it was measured |
+|---|---|---|
+| the register names the FS's own page | b550 | pad's colour appeared; `FS OBJ_START = FS PAGE ...` |
+| the entry is instruction 0 | b551 | uniform `0xffffffff` needs all four channels written |
+| the program is taken once, by the first draw | b552 | bind at draw 66 wrote fo1; box unchanged |
+| what it takes is the page's content at that draw | b553 | index 2 → `0x40404040`, a value never seen before |
+
+**What remains is not a defect and cannot be fixed by moving the bind again.** At the first draw of
+the boot no fragment *name* exists: the first draw is the driver's own fill, and QuartzCore names its
+shader later. So the program is decided before there is anything to select it with. The next step is
+therefore a lifecycle change, not a GPU experiment — the name must exist before the first draw, which
+means the plugin declaring its fragment name at load time, ahead of `-commit`.
+
+## 7.63 — b554: the name must exist before the first draw, and §7.62 was half wrong
+
+**§7.62's last paragraph was an inference and it was wrong in its cause.** It said: *at the first draw
+of the boot no fragment name exists, because the first draw is the driver's own fill and QuartzCore
+names its shader later.* The conclusion — the name has to arrive earlier — survived; the reason did
+not, and the reason is what decides whether the fix is possible at all.
+
+b552's log, already on disk, settles it without a boot:
+
+```
+line 1354  OP2 AGX: user client opened (type=1)
+line 1354  OP2 METAL: plugin loaded (pid 46 backboardd)
+line 1473  OP2 GPU8916 C3Y: step 0 VFD_INDEX_MAX=0x00000005   <- the FIRST draw
+```
+
+Zero `C3Y: step` lines precede line 1354 — the whole file was counted, not sampled. **The plugin is
+already loaded when the first draw of the boot happens.** The 65 unnamed draws b552 counted all fall
+between those two line numbers: they are draws made after `+load` and before the first submission
+that carried a name. So the name was never missing because the plugin had not loaded; it was missing
+because **a name could only travel inside a submission that also drew**, and the first such
+submission came 65 draws too late.
+
+That distinction is the difference between "impossible" and "a lifecycle defect", and it is why b554
+is worth a boot rather than an architectural redesign.
+
+**The change, and it is one variable.** A fourth submission kind, `OP2_KMD_SUB_DECLARE` (4u), selects
+the program `fsName` names and draws nothing — no surface, no ring packet, no arm, so it is safe at
+`+load` when the plugin has no device, queue or texture. `op2_c3_fs_declare()` is
+`op2_c3_fs_select()` plus the measurement: **how many draws had already reached `drawInto` when the
+name arrived.** The plugin sends it as the first statement of `+load`, before the device class is
+built, with `ca_uber_fragment_lp0_cp0_fo1`.
+
+fo1 and not fo2, and the choice is the experiment: the kernel's initialiser is still index 2 (b553),
+so the incumbent colour is `0x40404040` and a declare that takes **must** move it. Declaring fo2
+would predict the colour already on the panel and could pass with nothing having happened.
+
+**A defect found by reading the return path, before any boot.** The tail of `op2_kmd_submit()`
+returns `kIOReturnSuccess` only when `ok || refused`. A declare sets neither — it has no fill and no
+draw result — so a *successful* declare would have returned `kIOReturnError`, and because IOKit does
+not copy the structure output back on an error return, the plugin would have read `ok 0 status 0x0`
+for a declare that worked. That is b515's trap running in the opposite direction. Fixed by setting
+`ok` from the same expression that sets `out.ok`. The verdict now also refuses to treat a non-zero
+`kr` as a refusal, for the same reason.
+
+## 7.64 — b554: the name selects the program. F4b-2a's mechanism is complete.
+
+**Predicted `0x80808080`, measured `0x80808080`, 120/120 named draws, 256/256 changed dwords.**
+The three instrument lines, in the order they matter:
+
+```
+b554 DECLARE "ca_uber_fragment_lp0_cp0_fo1" -> prog 1, 0 draw(s) before this name (named 0, initbound 0), expect 80808080
+b554: DECLARE "ca_uber_fragment_lp0_cp0_fo1" -> kr 0x0 ok 1 status 0x0
+b552 DEFERRED BIND after 0 unnamed draws, prog 1 [ca_uber_fragment_lp0_cp0_fo1], page virt 0xfffffff002a5d000
+```
+
+`0 draw(s) before this name` is the whole experiment: b552's 65 became 0, because the name is said at
+`+load` instead of inside the first submission that drew. The page's virtual address is non-NULL in
+the deferral line, so `drawPrepare()` had already run — the program on the page at the first fetch was
+the one the declare had selected, written by the ordinary per-draw path, not by the deferral.
+
+**There is no `b553 INITIAL PROG` line, and its absence is the second half of the proof.** That print
+sits inside `if (gOP2WaitN == 1U)`, i.e. in the branch that runs when *no* name exists. With a name at
+draw 0 the branch is never reached, so the initialiser — still index 2 — was never consulted. The
+absence is only evidence because the code that would have printed it was reachable on every previous
+boot and is proven present in the image by preflight.
+
+**The panel could not have decided this, and that is worth recording.** Both programs write a
+non-opaque alpha, so both composite dark over black:
+
+| boot | dword | colour × alpha | composite |
+|---|---|---|---|
+| b553 | `0x40404040` (kIr3MovQuarter) | 0.25 × 0.25 | `#101010` |
+| b554 | `0x80808080` (kIr3MovHalf) | 0.50 × 0.50 | `#404040` |
+
+The box is four times brighter than b553's and still reads as "dark grey" — the observation *"same
+box is now gray or like black"* is consistent with the change, not evidence against it. This is the
+first rung where the read-back and not the panel is the primary evidence, and it is the read-back
+that is unambiguous.
+
+**The split by name is the last link.** 104 samples selected fo1 and 16 selected fo2 — every one of
+the 16 drew `0x80808080` too. A name that arrives after the fetch cannot move a latched program, so
+the selection has to happen before the first draw and nowhere else. That is now measured twice in one
+log: once by the count (0) and once by the arms that lost.
+
+**F4b-2a is closed.** The chain, every link measured:
+
+| link | boot | how |
+|---|---|---|
+| the register names the FS's own page | b550 | the pad's colour appeared; `FS OBJ_START = FS PAGE ... (off 0)` |
+| the entry is instruction 0 | b551 | uniform `0xffffffff` needs all four channels written |
+| the program is taken once, by the first draw | b552 | the bind at draw 66 wrote fo1 and the box did not move |
+| what it takes is the page's content at that draw | b553 | index 2 → `0x40404040`, a dword never seen before |
+| **a name that exists before that draw selects it** | **b554** | **declare at `+load`: 0 draws, `0x80808080` ×120** |
+
+**The open question this raises is architectural, not a defect.** This GPU takes the fragment program
+**once per boot**. A Metal driver on it can therefore run one fragment program at a time, chosen at
+load, and nothing in a draw can change it. Whether that is a real property of the SP or an artefact of
+the address we declare is now the only question left in F4 — and it is a new rung, not a fix to this
+one.
+
+## 7.65 — b555: the address does not reach the SP. The latch is per boot.
+
+§7.64 closed F4b-2a's mechanism and left one question: the fragment program is taken once, but *once
+per what*? The two worlds were "the SP holds one program for the whole boot" and "the fetch is keyed by
+address, so a new address would be re-fetched" — and the second would make per-draw program selection
+reachable by rotating pages.
+
+**A correction first, because it changed the design and it is the kind of thing this document has to
+carry rather than quietly fix.** The first draft of b555's premise was "no boot has ever declared a
+second physical page to the fragment stage". That is false, and b554's own log says so: arms 5, 7, 8,
+9 and 10-13 each emit a two-register re-bind inside the drawing submission naming arm 3's page —
+
+    FS re-bind (arm 5) objoff 0x00800000 objstart 0xb2d10000 (page 0xb2d10000, bind_in_draw 0)
+    ... 128 such lines, eight slots × sixteen passes ...
+
+— and arm 9, whose name is fo2, put `kIr3MovQuarter` (0.25) on that page while still drawing
+`0x80808080`. So "a different page, holding a different program, declared in the drawing submission"
+had already been measured, and it did not move the output. b555 would have been a repeat if it had
+been built on the claim as first written.
+
+**What b555 actually adds.** The re-bind lands *after* `drawPrepare()` has written `OBJ_START = page A`
+in the same submission, so a fetch latched at the state block's commit would never see it; and an
+in-draw bind is the shape b520 found wedges this CP. Two instruments were therefore still untested:
+
+- a bind in a submission **of its own** naming a *different* page — b552's named the same page A, and
+  it retired 4/4;
+- the eight self-re-binding slots carrying that new page, rather than arm 3's.
+
+b555 issues both, at a known arm draw, so the comparison is **paired inside one boot**: every arm has
+four samples on each side, and no boot-to-boot variation can explain a difference.
+
+**The instrument.** `kIr3MovEighth` = 0.125 → `0x20202020` under the rounding rule b550 measured
+(`0x1f1f1f1f` if the rule is truncation); neither value has appeared in any table since b514. A second
+4 KB page holds it, written **once** and never rewritten, so a change in the read-back cannot be the
+bytes. `op2_c3_fs_arm_tick()` counts SUB_SHADED submissions from `OP2AGX` — not from `drawInto()`,
+because the b532 fill draws are nested inside an arm's own `drawInto` with the arm flag still set, and a
+counter there would count up to 160 draws for one arm — and flips at **arm draw 61**, the boundary
+between pass 4 and pass 5 of the 8×15 sweep. 60 arm draws is exactly four complete passes.
+
+**Measured.**
+
+    b555 PAGE B 0x91b32000 holds kIr3MovEighth 0.125 (dwords 3e000000 20444000), page A 0x91b31000
+    b555 FLIP at arm draw 61 (after 60): FS OBJ_START 0x91b31000 -> 0x91b32000
+    b555 FLIP BIND at arm draw 61: OBJ_START 0x91b32000, 101 dwords at 2714, fences 4/4, wrap 0
+
+    before the flip  64 re-bind lines, objstart 0x999f8000  (page C)
+    after  the flip  64 re-bind lines, objstart 0x91b32000  (page B)
+
+    paired table: every arm, before and after, drew 0x80808080 ×4
+    120/120 samples, 0 after-samples that failed to draw or to write
+
+So after arm 61 page B was in force for **every** draw: the eight re-binding slots declared it
+themselves, and the seven that write no `OBJ_START` of their own inherited the flip bind. All sixty
+still drew `0x80808080` — the program that the first fetch took.
+
+**One instrument did not fire, and the verdict was rewritten because of it.** `stateProbe()`'s
+`OBJ_START` write was made flip-aware too, and its `DECL page B` line never printed. The reason is
+structural, not a failure: `stateProbe()` is the F4b-1 probe and it is **not in the path the sweep
+draws through** — the only writers of `SP_FS_OBJ_START` in a drawing submission are
+`op2_c3_shader_bind()` and the eight slots' re-bind (three sites in the whole file, checked by grep).
+The first version of the verdict said "declared by the drawing submission from arm draw 61", which
+would have been a claim about a writer that never wrote; it now names the bind and the re-bind, and
+says plainly why the probe line cannot appear.
+
+**The conclusion, and its strength.** Three distinct physical addresses have now been put in force
+after the first fetch — page A (the same address, new bytes: b551/b552/b553), page C with fo2's program
+(b554's arms 5-13), and page B with 0.125 (b555) — and the read-back has not moved by one dword. The
+address does not reach the SP once the program has been taken, so the one-program-per-boot latch is a
+property of the part and not an artefact of the experiments having rewritten one page.
+
+**What is left is structural, not another register.** A second pipe or context, or a re-init of this
+one, are the only shapes that could give a second program in one boot. Until one of them is measured,
+a Metal driver on this part must design around one fragment program per boot: a single program that
+serves every draw, with the per-draw difference carried by constants (which *are* re-read per draw —
+b519's arm 6 and b420) rather than by the program.
+
+## 7.66 — b556: the latch is the instruction cache, and §7.65 is withdrawn
+
+**The objection §7.65 could not answer.** b555 ended with "the one-program-per-boot latch is a
+property of the part". A property of the part has to survive the reference implementation, and it does
+not: fd3 emits a full program state per draw and changes fragment programs inside one frame as a
+matter of course (`fd3_program_emit`, one `SP_FS_OBJ_START` reloc per program). If real a3xx silicon
+can do that, then what b550–b555 measured was a property of *the state this port writes*, and the
+question becomes which field of that state holds the fetch.
+
+**The field, from the register database rather than from a hypothesis.** `a3xx.xml`,
+`SP_FS_CTRL_REG0` (dword 0x22e0): bit 1 = `INSTRBUFFERMODE`, bit 2 = `CACHEINVALID`. And
+`adreno_common.xml`, enum `a3xx_instrbuffermode`:
+
+    BUFFER => execute out of state memory
+    CACHE  => use available state memory as local cache
+    NOTE that when CACHE mode, also set CACHEINVALID flag!
+
+This file has written bit 1 set and bit 2 clear since b343 — BUFFER, never invalidated. b405's CACHE
+arm cleared bit 1 and left bit 2 clear, which is exactly the half of the pair the note warns about,
+and it could not have detected a refetch anyway: both copies held the same bytes, so "the page
+program ran" was the answer under either mechanism. So "the fetch is cached and nothing clears it"
+had only ever been measured in a configuration where nothing asked for it to be cleared.
+
+**The boot.** One variable against b555, which is its own control: the flip at arm draw 61 still
+declares page B (0.125), and from that arm on every write of `SP_FS_CTRL_REG0` — the bind's, and
+`stateProbe()`'s — carries CACHE (bit 1 clear) + CACHEINVALID (bit 2 set). Page A's bytes, the offset,
+the length, the constants, the arms and the CMDLINE are untouched.
+
+**Which writer was reached, measured and not assumed.** The arm sweep does not draw through
+`stateProbe()` — its `b555 DECL page B` line has never printed, in b555 or in b556 — and
+`drawPrepare()` does not write `SP_FS_CTRL_REG0` at all. So the only writer in the sweep's path is
+the flip bind, and its read-back (`0x05340414`) is the proof that the pair reached the SP. The mode a
+draw executes under is whatever the last bind left, which is why one bind at the flip governs every
+later arm. An earlier draft of this section said "`drawPrepare()`'s per-draw block", which would have
+been a claim about a writer that never wrote; the kernel comments were corrected the same way after
+the run, and the image that produced these numbers predates the correction by comments only.
+
+**Measured.**
+
+    b555 PAGE B 0x91b33000 holds 3e000000 20444000 (0.125), page A 0x91b31000
+    b555 FLIP at arm draw 61 (after 60): FS OBJ_START 0x91b31000 -> 0x91b33000
+    b556 MODE CACHE|CACHEINVALID from this arm on: FS_CTRL0 bit1=0 bit2=1
+    b555 FLIP BIND at arm draw 61: 101 dwords at 2714, fences 4/4, wrap 0
+    b556 CTRL0 readback 0x05340414: instrbuffer CACHE (bit1=0) cacheinvalid bit2=1 -- the pair LANDED
+
+    before the flip  60 samples, 0x80808080 (all 15 arms, 4 each)
+    after  the flip  60 samples, 0x20202020 (all 15 arms, 4 each)
+    after-samples that did not draw or did not write: 0
+    control draws 121/121 at 4/4, wraps 3, ring full 0, kernel panic 0
+
+The register read-back is what makes the null falsifiable and it is the reason this boot is not
+another b555: `0x05340414` is the written value, bit for bit, read out of the block after the bind
+retired. So the mode reached the SP, and the colour that changed is a statement about the fetch.
+
+**What it establishes.** The fragment program is fetched into an instruction buffer and cached; a
+declared address is not looked at again while that copy is valid; and `CACHEINVALID` is the field that
+drops it. Three addresses in b551–b555 were invisible because nothing invalidated the copy — not
+because the address cannot reach the SP. b555's structural conclusion is therefore **withdrawn**, and
+so is the driver rule that followed from it: a Metal driver on this part does *not* have to run one
+fragment program per boot. Per-draw program selection is available, by declaring the address and
+invalidating in the same submission.
+
+**What it does not say.** Two bits moved together, as the reference says they must, so this boot does
+not separate "the mode switch made the SP fetch" from "the invalidation did". b405's CACHE-only arm is
+not a separation either — it could not have seen a refetch. The clean follow-up is one bit: CACHE with
+`CACHEINVALID` clear (bit1=0, bit2=0) against page B, same flip, same table; if that also draws
+`0x20202020`, the mode is the trigger and the invalidation is redundant for a declared address, and if
+it draws `0x80808080` the invalidation is load-bearing and must be written with every program change.
+
+**One writer was again not reached, and the verdict does not claim it.** `drawPrepare()`'s FS block
+prints `b555 DECL page B` once when it first declares the new address, and that line did not appear —
+in b556 or in b555. The sweep's drawing submissions do not pass through that block; the writers that
+matter are the bind and the eight self-re-binding slots, and the 64 post-flip re-bind lines name
+`0x91b33000`. The mode that landed is the bind's. The per-draw write in `drawPrepare()` is correct
+code on a path this sweep does not take, and it is kept for the path that does.
+
+## 7.67 — what b556 re-opens, and what it leaves standing
+
+b556 changed what "the output did not move" means. Every null taken **after the first fetch** was
+taken against a cached instruction copy that nothing invalidated, so it is evidence about the cache
+and not about the field it was attributed to. Every null taken **at init**, before any draw, is
+untouched: there was nothing cached to answer for it.
+
+The classification is mechanical, and it is the only thing that decides it:
+
+| claim | section | when the write happened | status after b556 |
+|---|---|---|---|
+| a fresh page declared in-draw → no change | §7.21–7.22 (b517) | after the first fetch, new address | **RE-OPENED** — a new address *is* fetched once the cache is invalidated |
+| the executing page rewritten in-draw with 0.25 → no change | §7.22 (b519) | after the first fetch, same address | **RE-OPENED** — cached copy, nothing invalidated |
+| the bind's declarations do not reload (arms 10–12) | §7.27 (b520) | after the first fetch | **RE-OPENED, and now explained** — the declaration was `SP_FS_CTRL_REG0` with BUFFER and CACHEINVALID clear; b556 is that register with the bit set, and it reloads |
+| a bind inside a drawing submission wedges the CP | §7.27–7.28 (b520/b521) | structural | **STANDS** — a wedge is not a colour, and no cache state produces fences 0/4 |
+| the executing page cannot be rewritten | §7.29 (b522) | after the first fetch, same address | **RE-OPENED** — "cannot be rewritten" was "was not invalidated" |
+| the bind does not load the page | §7.51 (b541) | at init | **STANDS** — the page, not the bind's upload, is what runs |
+| which copy runs: ProbeXY, CopyConst, the arithmetic | §7.53–7.57 (b543–b546) | at init | **STANDS** |
+| the entry is two instructions in (geometry moved) | §7.55 (b547) | at init | **STANDS** |
+| the fragment stage reads none of the three copies | §7.58 (b548) | every draw — the FS page memcpy is in `drawPrepare()` | **RE-OPENED** — cached, and b556 shows the declared page is read on a refetch |
+| three addresses, not one dword moved | §7.59–7.65 (b550–b555) | after the first fetch | **SUPERSEDED** by b556 |
+
+"Re-opened" is precise and it is not "the opposite is true". b522 did not show the page is rewritable;
+it showed that a rewrite without an invalidation is invisible. b548 did not show the fragment copies
+are dead; it showed the same. The opposite has to be measured, and the cheapest measurement is now
+obvious and it is not a new register:
+
+**one page, rewritten in place, plus CACHEINVALID.** If the SP refetches from the address it is
+already executing when the copy is invalidated, then a driver never has to rotate pages at all — it
+writes the program it wants into the page the stage already names and drops the cache. That is
+strictly simpler than the two-page scheme §7.66 proposed, and it is one boot: the b556 kernel with the
+flip replaced by a page-A rewrite of `kIr3MovEighth` plus the same mode pair.
+
+What is *not* on this list, and must not be quietly folded into it: b520/b521's wedge, and every
+init-time result. A cache explanation that also swallowed a CP deadlock would be the same mistake in
+the other direction.
+
+## 7.68 — b557: the cache is keyed by the address, and a second writer turns out to be inert
+
+**The question b556 left open.** b556 moved two things at the flip — the declared address (page A →
+page B) and the mode pair — and the stage refetched. Which of the two did it is the driver's memory
+model: if an invalidation is enough, one page rewritten in place serves every program; if the address
+has to move, the driver keeps N pages and rotates them. b522 had asked half of this and got "no", but
+it invalidated nothing, so its null was about the cache and not about the write.
+
+**The boot.** b556's kernel with the address left alone: at arm draw 61 the FS page is rewritten in
+place with `kIr3MovEighth` and flushed, `gOP2FsAltOn` is never set, and the flip bind declares **page
+A** with the same CACHE + CACHEINVALID pair. One variable against b556, which is the control: b556
+proved the pair makes the stage refetch, so a null here cannot be "the invalidation does not work".
+
+**Measured.**
+
+    b557 FLIP at arm draw 61 (after 60): page A 0x91b33000 REWRITTEN IN PLACE with 0.125
+         (address UNCHANGED, bytes 3e000000 20444000)
+    b555 FLIP BIND at arm draw 61: OBJ_START 0x91b33000, 101 dwords at 2714, fences 4/4, wrap 0
+    b556 CTRL0 readback 0x05340414: instrbuffer CACHE (bit1=0) cacheinvalid bit2=1 -- the pair LANDED
+
+    before the flip  60 samples, 0x80808080
+    after  the flip  60 samples, 0x20202020   (all 15 arms, 4 each, 0 that failed to draw or write)
+    control draws 121/121 at 4/4, wraps 3, ring full 0, panic 0
+
+**So the cache is keyed by the ADDRESS, not by the bytes.** An invalidation refreshes the copy under
+the name the stage already uses. b522's null is fully explained by the missing invalidation, and the
+two-page rotation §7.66 proposed is unnecessary: a driver writes the program where the stage is
+already looking, drops the copy, and draws. That is cheaper than rotating pages and it is one page of
+memory per stage.
+
+**The unplanned finding, and it corrects §7.65.** The eight self-re-binding slots still declared arm
+3's page — `objstart 0xb2fb0000`, 64 lines before the flip and 64 after, byte-identical — and that page
+holds the *selected* program, 0.5 for most arms and 0.25 for arm 9. Every one of those arms, arm 9
+included, drew `0x20202020` — page A's 0.125. So the address that governs the fetch is the **bind's**,
+and the per-draw re-bind's `OBJ_START` is inert.
+
+That matters for how §7.65 reads. It described the flip as issued "by a bind of its own … and by the
+eight self-re-binding slots", i.e. as two independent instruments naming the same page. They did name
+the same page, but only one of them was ever capable of mattering — and b555's own numbers said so
+without being read that way: page B was declared twice, by both writers, and the stage drew page A's
+0.5. Two writers naming the same address are not two instruments.
+
+**What this does not say.** The mode pair is written once, at the flip, and arm 13's own fd3-order bind
+still writes BUFFER with no invalidation. Arm 13 drew 0.125 like the rest, which is consistent with
+"the copy stays until something invalidates it" and does not show that a later BUFFER write re-fetches
+anything. Whether an invalidation is needed per program change or only when the mode is entered is not
+separated here; the safe rule for the driver is the one b556 measured — write the pair with the bind
+that names the new program.
+
+**For the driver, three rules now stand on measurement:** change a fragment program by writing it into
+the page the stage already names and declaring that page from a **standalone bind submission** carrying
+CACHE + CACHEINVALID (b556, b557); never emit the bind inside a drawing submission (b520/b521's wedge);
+and expect the per-draw `OBJ_START` write to change nothing (b557).
+
+## 7.69 — b558 (pre-registered): the vertex stage is asked the same question
+
+§7.66–7.68 are all about the **fragment** stage. The port has never changed the vertex program of a
+running process, and fd3 does it per draw. The reference gives the vertex stage the same field:
+`SP_VS_CTRL_REG0` (0x22c4) carries the identical pair — bit 1 `INSTRBUFFERMODE`, bit 2
+`CACHEINVALID` — with the same `a3xx_instrbuffermode` enum and the same note. That is the hypothesis,
+and it has never been measured on this part.
+
+**One variable: the vertex program.** From arm draw 61 `drawPrepare()` writes `kIr3CopyConst` instead
+of `kIr3FetchVertex` at `fShaderVirt + 0` — the shared page's offset 0, which is the program
+`VS_OBJ_START = fShaderPhys` names. **No address moves** (b557: the bind's address governs), and
+`gOP2FsCacheInv` stays false, so the FS page is untouched and `FS_CTRL0` keeps BUFFER. The fragment
+program is therefore not part of this experiment, and the colour must not move.
+
+Every live bind goes through `op2_c3_shader_bind`, whose `vs[3]` is built from
+`op2_vs_ctrl0_mode()`; after the flip every bind submission carries CACHE + CACHEINVALID.
+(`op2_c3_shader_bind_fd3` writes a hard-coded BUFFER but has **no callers** — it is dead code, and a
+reader who finds it should not mistake it for the per-draw path.)
+
+**The prediction is a measured signature, not a colour.** b547 and b548 both ran `kIr3CopyConst` on
+this page by accident and both recorded `changed 0/4096` with `first 0xa5a5a5a5` on every arm: the clip
+position collapses to one point, nothing rasterises, the box vanishes. So:
+
+| after the flip | reading |
+|---|---|
+| `changed 0/4096`, `first 0xa5a5a5a5`, every after-sample | **the vertex stage refetched** — the pair does for the VS what it does for the FS; F4b-2b closes, F5's geometry test unblocks |
+| identical to before, VS readback shows bit1=0 bit2=1 | **the vertex stage did not refetch despite the pair** — a real asymmetry between the stages; a driver must re-bind or re-issue, not rewrite |
+| identical to before, VS readback does *not* show the pair | **not judged** — the mode never reached the SP |
+| neither | a third value; name it arm by arm before concluding |
+
+The VS readback is printed beside b556's FS readback precisely so a null cannot be ambiguous — the
+mistake b555 made, and the one that cost it a boot.
+
+## 7.70 — b558: the vertex stage refetches, and F4b-2b closes
+
+Booted 2026-12-02 16:43 image, 720 s capture (`/tmp/b558-live.log`, 878847 B). The flip is issued at
+the **start of pass 5**, arm draw 61, before that pass's first draw — so pass 5 arm 0 is already a
+post-flip sample and the split is 60 before / 60 after.
+
+| | samples | `changed` | `first` |
+|---|---|---|---|
+| before | 60/60 | 256/4096 | `0x80808080` |
+| after | 59 parsed (+1 unreadable) | **0/4096** | **`0xa5a5a5a5`** |
+
+Every post-flip sample changed **no dword** in the sampled window and read the untouched sentinel.
+**That does not mean the box vanished, and the panel said so** — see the correction below. What it
+means is narrower and still conclusive: the draw stopped writing the top of the target, while every
+other field in the submission stayed fixed. Since the only variable was the vertex program (the FS
+readback proves the fragment stage never moved), the vertex stage refetched.
+
+### CORRECTION — the box did not vanish, and the instrument cannot see it
+
+The user, watching the panel, reported **"box did not disappear"**. That observation is the falsifier
+and it is right; the first version of this section read the null as "nothing rasterised" and was wrong.
+
+The cause is in the instrument, not in the stage. `drawSurface()` writes the sentinel into
+`box * box` = **4096 dwords** (16384 bytes, `A306_DRAW_TGT_BYTES`) from the target's base. That is a
+64×64 window *only if the target is 64 pixels wide*. The arm sweep's target is the plugin's surface,
+**1242×2208 with pitch 5120** — 1280 dwords per row. So the sentinel covers **3.2 rows**, and the
+sampling window sees the box's **top 4 rows and nothing else**:
+
+| | |
+|---|---|
+| sentinel region | 4096 dwords = 3.20 rows of a 5120-byte pitch |
+| the box | 64 rows × 64 px |
+| rows the instrument can see | 0–3.2 |
+| box pixels never re-sentineled | **3904 (61 rows)** |
+
+So `changed 256` before the flip is the box's top four rows, and `changed 0` after it is those same
+four rows going unwritten. The box's other 61 rows were **never cleared**, so they still hold the grey
+from a pre-flip frame — which is exactly the box the panel is showing. The panel and the surface never
+disagreed; I was reading a 4-row slit and calling it the whole screen.
+
+**What survives, and what does not.** The conclusion "the vertex stage refetched" survives: with the
+same box, same address, same mode pair and an unmoved FS, the draw's coverage of the target changed,
+and the only variable was the VS program. What does not survive is the phrase "the box vanished", and
+with it the b547/b548 reading of `changed 0` as "no pixels at all" — those boots were read through the
+same 4-row window, and nothing in them established that the rest of the box was empty.
+
+**This must be fixed before F5.** F5 measures where an edge lands (`+64.00` → ≈24.7 px). Measuring an
+edge through a 4-row window at the top of the screen would be the same mistake in a new place: the
+sentinel has to cover the box's real footprint — 64 rows × the surface pitch — not `box * box` dwords
+assumed to be a square.
+
+**What the panel should show now, and it is a prediction:** the sentinel `0xa5a5a5a5` is a *light* grey,
+and it spans the full 1280-pixel row width for 3.2 rows. So the top ~3 rows of the screen should carry
+a light horizontal band above the surviving 61 rows of box. If that band is there, the correction is
+confirmed on the panel as well as in the arithmetic.
+
+**The instrument held.** Flip bind: 101 dwords at 2714, `OBJ_START 0x91b43000` (the shared page), fences
+4/4. `b558 VSCTRL0 readback 0x05200414` — CACHE, bit1=0, bit2=1, the pair landed. `b556 CTRL0 readback
+0x05340412` — BUFFER, bit1=1, bit2=0: the fragment stage stayed exactly where it was all boot, so the
+colour was never a variable here. The eight re-bind slots wrote `0xb337a000` 64 times before and 64
+times after, byte-identical, and it changed nothing — b557's "the bind's address governs" holds under a
+second, independent experiment.
+
+**One line is not a lost draw.** 120 arm lines exist (8 passes × 15) but 119 parse: pass 5's arm 4
+arrived with another console line printed through it (`arm 4 [shOre2 S BpMaSgGe…`). The draw retired;
+the sample is unrecoverable. Its neighbours bracket it — pass 5 arm 3 and arm 5 both read
+`changed 0/4096 first 0xa5a5a5a5` — so nothing rests on the missing one.
+
+**The rest of the boot.** 121/121 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps, 0
+panic. The console went silent at t=400 s, earlier than b556 (580 s) and b557 (700 s), with no panic
+and no fault line — the last output is a routine watchdog marker after an `lsd` SIGSEGV. That crash is
+pre-existing and not b558's (351 occurrences in b556, 425 in b557, 220 here); the early silence is
+**not explained and is not attributed** to this change. Watch it in b559.
+
+**F4b-2b closes.** `SP_VS_CTRL_REG0`'s pair does for the vertex stage what `SP_FS_CTRL_REG0`'s does for
+the fragment stage, and the driver rule is now measured on both: write the program where the stage is
+already looking, declare that page from a standalone bind carrying CACHE + CACHEINVALID, draw. One page
+per stage. F5's geometry test — move one vertex component by `+64.00` and watch the drawn edge move —
+is unblocked **once the sentinel window covers the box's real footprint** (see the correction above);
+until then the instrument cannot see the edge it is meant to measure.
+
+## 7.71 — b559: the same flip through a window that can see the box, and the panel agrees
+
+Booted 2026-12-02 17:15 image. The flip is unchanged from b558; the **instrument** is the variable.
+The boot states its own window before it measures anything:
+
+```
+b559 WINDOW 64x64 at stride 1280 = 80704 dwords from the base;
+     b515 read 4096 LINEARLY = 3.20 rows here
+```
+
+| | samples | `changed` | `first` |
+|---|---|---|---|
+| before | 60/60 | **4096/4096** | `0x80808080` |
+| after | 60/60 | **0/4096** | `0xa5a5a5a5` |
+
+**4096, not 256.** That is the whole 64×64 box written, against b558's four-row window — so the strided
+sentinel did what it was built to do, and the old number is now the anomaly rather than the baseline.
+After the flip the entire footprint reads unwritten, 60/60, with no unparseable line this time.
+
+**The panel agrees, for the first time in this series.** The user reported a **light grey box with a
+blue horizontal line**. Both are predicted:
+
+- the **light grey box** is the sentinel `0xa5a5a5a5` over the full 64×64 footprint. The draw no longer
+  covers it, so the sentinel is what the panel shows — which is exactly what the old 3.2-row window
+  could never have produced, because it never wrote the other 61 rows.
+- the **blue horizontal line** is the F4a fill from b497: eight 256-word chunks of `0xff0000ff` into
+  surface id 2, 2048 words = 8192 bytes = 1.6 rows of a 5120-byte pitch. It has been there since the
+  first GPU-produced pixel in this port and is not part of this experiment.
+
+So surface and panel finally describe the same object. b558's conclusion is confirmed by an instrument
+that can see the box it is talking about.
+
+**The rest of the boot.** Flip bind 101 dwords at 2714, `OBJ_START 0x91b3c000`, fences 4/4. VS readback
+`0x05200414` — CACHE, bit1=0, bit2=1: the pair landed. FS readback `0x05340412` — BUFFER, bit1=1,
+bit2=0: the control never moved, so the colour was never a variable. 121/121 control draws at 4/4,
+0 ring full, 0 did not catch up, 3 wraps, 0 panic.
+
+**F4b-2b is closed on a measurement that could have failed.** The strided window is now the instrument
+F5 test 1 needs: an edge that moves 24.7 px is visible to it, where the old window would have shown a
+four-row sliver of the shift.
+
+## 7.72 — b560 (pre-registered): F5 test 1, the vertex DATA through a fresh address
+
+F4b closed the question *which program* the vertex stage runs. F5 asks the other half of a vertex
+pipeline: **does the geometry a draw produces come from the vertex bytes the stream points the VFD
+at, and can that address move mid-run?** No boot in this project has ever moved it.
+
+### The design is forced by a measurement, not chosen
+
+The obvious test — rewrite the same page with different vertices — was already run, in b435:
+
+> b435 rewrote the page in place and got twelve draws of the same block, so this boot stops reusing
+> an address (the `A306_D4_FRAMES` block in `OP2GPU8916.cpp`).
+
+Twelve submissions 400 ms apart, each after refilling the page at the same address, produced **one**
+block: the probe at frame 0's position read 400, the probe at frame 11's read 0. b436 changed only
+the address (`base + k*64`) and the loop drew twelve blocks at twelve positions. So the VFD fetch is
+keyed by **address**, exactly as b436 measured instruction fetches to be, and a same-address rewrite
+is a test that cannot pass.
+
+**b560 therefore moves the address.** Page B is a separate page, allocated once, written once, never
+rewritten: the same six vertices, the same quad, with the right edge at **x=32** instead of x=64.
+From arm draw 61 the stream's `VFD_FETCH(0)` names page B.
+
+### The scale is read from the code, not assumed
+
+`GRAS_CL_VPORT` is written by this file's own stream builder as `XOFFSET 0.0, XSCALE 1.0,
+YOFFSET 0.0, YSCALE 1.0` (`vpOne` in `op2_c3_sysmem_stream_d`), so a vertex coordinate **is** a window
+coordinate. b431's bar agrees: twelve slots at x=27..452 measured as columns 27..452.
+
+> **Correction to §7.71's last line.** "An edge that moves 24.7 px" came from a 480/1242 ratio that
+> does not apply: the viewport scale for this geometry is 1.0, so a vertex moved by 64 moves the edge
+> by 64 px. The prediction below is in pixels with no conversion, and (E)'s extents are the check.
+
+### What changes — one variable
+
+| | before arm 61 | after arm 61 |
+|---|---|---|
+| `VFD_FETCH(0)` address | page A (`gOP2C3VbPhys`) | **page B** (`gOP2VsAltPhys`) |
+| page B's vertices | — | right edge **x=32**, left edge x=0 |
+| vertex program | `kIr3FetchVertex` | `kIr3FetchVertex` (unchanged) |
+| `SP_VS_CTRL_REG0` | BUFFER | BUFFER (unchanged) |
+| fragment program / mode | untouched | untouched |
+
+Nothing rewrites page B, so no invalidation question arises; the page is fetched once, as b436's
+frames were. The left edge stays at x=0 **on purpose**: dword 0 of the window is what the plugin's
+per-arm `MATCH` tests, so keeping it written keeps the colour a control instead of turning every
+post-flip sample into a `MISMATCH` on top of a geometry result.
+
+### The prediction
+
+| | `changed` | box |
+|---|---|---|
+| before (page A, x=64) | 4096/4096 | r0-63 c0-63 |
+| after (page B, x=32) | **2048/4096** | **r0-63 c0-31** |
+
+2048 = 32 columns × 64 rows, exactly. An off-by-one at the fill rule would read 1984, not 4096 —
+the two readings are 2048 dwords apart.
+
+| reading | meaning |
+|---|---|
+| after = 2048, box c0-31 | **the data path is live**; the geometry follows the bytes at the address the stream named |
+| after = 4096, box c0-63 | the address did not move the geometry — contradicts b436; (D) says whether the stream carried page B |
+| after = 0 | the fetch from page B returned nothing usable (the b547/b548 signature), not a pass |
+| after = 1024 | a right edge at x=16 — the wrong page or the wrong constant |
+
+**Panel:** the last frame is the sentinel's light grey over the 64×64 window with a white box on its
+**left half only**, and b497's stale blue line visible from column 64 rightwards. The box should look
+half as wide as it did in b559.
+
+### A finding that is about the build, not the GPU
+
+`gOP2VsFlip` and `gOP2FsFlipPending` no longer have writers. `clang -O2` proves both always false and
+**deletes** what depended on them: the `if (gOP2FsFlipPending)` bind block in `drawInto()` and its
+`IOLog` strings, and `kIr3CopyConst` itself (the ternary in `drawPrepare()` folds).
+
+So the b560 image is **missing strings every preflight from b556 to b559 required**, and that absence
+is correct. The b560 preflight states the same fact positively — `kIr3FetchVertex` present **without**
+`kIr3CopyConst`, and the b558/b556 bind strings required **absent**. **A flag with no writer is not a
+mechanism, and dead code is not an instrument.**
+
+## 7.73 — b560: F5 test 1 passes — the geometry follows the vertex data at a fresh address
+
+Booted 2026-12-02 17:34, image `out/b560-b1.img` sha `31e01245`. One variable: from arm draw 61 the
+stream's `VFD_FETCH(0)` names **page B** — a second vertex page, written once, holding the same six
+vertices with the right edge at x=32 instead of x=64. Program, mode pair and fragment stage untouched.
+
+| | samples | `changed` | box | `first` |
+|---|---|---|---|---|
+| before (page A, x=64) | 60/60 | **4096/4096** | **r0-63 c0-63** | `0x80808080` |
+| after (page B, x=32) | 60/60 | **2048/4096** | **r0-63 c0-31** | `0x80808080` |
+
+**Both instruments agree, and the arithmetic is exact.** 2048 = 32 columns × 64 rows. The extent lost
+its **right** columns and kept c0 and every row, so the change is the right edge and nothing else —
+a translation would have moved c0, a vertical change would have moved the rows. `first` is
+`0x80808080` on every arm on both sides, which is the colour control: the pixel the plugin tests was
+written with the same value while the extent halved.
+
+**The colour "mismatch" is a property of arm 9, not of this boot.** 4 samples mismatched after the
+move and **4 did before it, on the same arm** (arm 9, `fo2 -> 0.25`, expects `0x40404040`, measures
+`0x80808080`). My first verdict counted after-samples only and printed "THE COLOUR MOVED ON 4 OF 60";
+the comparison is before-against-after, and on that comparison the colour did not move at all. Fixed
+in the runner, and the fixed verdict was re-run on this capture rather than re-flashed.
+
+**The panel agrees, and it corrected my wording.** The user reported **"dark gray and light gray
+making up a square and a blue horizontal line"**. That is the box's `0x80808080` on the left half and
+the sentinel's `0xa5a5a5a5` on the right half — two greys, one square, exactly the footprint the
+extent measures — plus b497's stale blue line. The runner header had said "white box"; the box in
+this sweep has always been `0x80808080`, as §7.71's own table says, so the header was wrong and is
+corrected.
+
+**The rest of the boot.** 120/120 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps,
+0 panic. Page A `0x91b8e000`, page B `0x91b3f000` — different addresses, as required.
+
+### What F5 test 1 establishes
+
+The vertex data path is live and its **address** can move mid-run. Combined with F4b, a driver can
+now change, without re-initialising the pipe:
+
+- the **program** — write it where the stage looks, declare CACHE + CACHEINVALID, draw (§7.66-71);
+- the **geometry** — write the vertices to a page the stage has not fetched yet and point
+  `VFD_FETCH` at it (this section).
+
+And one thing a driver **cannot** do: rewrite vertices at an address the stage has already fetched.
+b435 measured that null, and b560's positive is the same fact from the other side.
+
+**Next: F5 tests 2-4** — change one texel (the whole TPL1 path), overlap two quads so the result is a
+blend rather than the last quad, and two names in one commit. Each is its own boot.
+
+## 7.74 — b561 (pre-registered): F5 test 2a, the fragment stage samples for the first time
+
+Written while `out/b561-run.out` was still capturing, before any line of it was read. The prediction
+below is the one frozen in the image's own `IOLog` and in the runner's header.
+
+### Why test 2 could not be asked
+
+F5 test 2 is "change one texel and that pixel changes". It could not be asked, and the reason is a
+fact about **this port**, not about the GPU: **the fragment stage has never sampled anything.**
+
+`kIr3SamTex` has been in the file since b472, and so have `op2_c3_tex_fill()`, `op2_c3_tex_state()`,
+`A306_TEXSAMP0/1` and `A306_TEXCONST0..3`. Every one of them had **no caller**. `gOP2TexVirt` was
+never allocated, the three tables were never written, and no stream ever carried the bind — so
+`TPL1_TP_FS_TEX_OFFSET` (0x2342) had never been written by a drawing submission either. Every
+fragment this port has produced is a `mov` of an immediate.
+
+A texel cannot be changed in a stage that has never read one.
+
+### What b561 adds
+
+One page and three tables, allocated in `drawPrepare()` and written once:
+
+| block | where (byte offset in the constant page) | dwords |
+|---|---|---|
+| sampler `A3XX_TEX_SAMP` | 256 | 2 |
+| descriptor `A3XX_TEX_CONST` | 264 | 4 |
+| mip address table | 280 | 14 |
+
+The mip table is a list of **raw addresses**, one `OUT_RELOC` per level in `fd3_emit.c` with the
+remaining entries zero, so entry 0 is the texture page and entries 1-13 are `0`. `op2_c3_tex_state()`
+loads all three (`ST_SHADER` 2-dword units for the sampler, `ST_CONSTANTS` 4- and 1-dword units for
+the descriptor and the table) and then writes 0x2342 with SAMPLEROFFSET 16, MEMOBJOFFSET 16 and
+BASETABLEPTR 14 × 16 = 224 — the table's base and the offset it is loaded at written from **one
+expression** so they cannot disagree.
+
+The texture is 16 × 16 RGBA8, 64-byte rows, **white for x < 8 and black from x = 8**, NEAREST on both
+filters, CLAMP_TO_EDGE on all three axes, one mip level.
+
+### The one variable
+
+From arm draw 61 the ten dwords at the FS slot are `kIr3SamTex` instead of `kIr3MovHalf`:
+
+```
+mov.f32f32 r1.x, c0.x
+mov.f32f32 r1.y, c0.y
+sam.f32    r0.xyzw, r1.xy, s#0, t#0
+end
+nop
+```
+
+Same length, same offsets, same program count — so `SP_FS_LENGTH_REG`, the OBJ_OFFSET, the HLSQ
+footprint and every packet length in the submission are untouched. The swap mechanism is **b557's,
+already measured**: the same address with new bytes, plus `CACHE` + `CACHEINVALID` from a bind of its
+own, which is why this sets `gOP2FsRewrite` and arms `gOP2FsFlipPending`.
+
+The vertex page from b560 is **gone** — nothing fetches it any more, and a line claiming otherwise
+would have been false. The geometry is therefore not a variable, and the footprint **must not move**.
+
+### The UV, corrected before the result was read
+
+The comments said `kFsConst`'s `c0.xy` is `0.28125`, the centre of texel 4. **It is not.**
+`kFsConst`'s first dword is `0x3e800000` = **0.25**, and `0.28125` is `A306_TEX_UV_WHITE_X`, a macro
+with **no user at all**. And `c0.y` is `0x3f000000` = 0.5, which is row 8, not row 4.
+
+So the sampler reads u = 0.25, v = 0.5. `0.25 × 16 = 4.0` and `0.5 × 16 = 8.0` are texel
+**boundaries**, not centres: whether NEAREST rounds them to texel 3 or 4 is a centering convention
+this boot does not control. It does not need to. The white half is **8 texels wide**, so 3 and 4 are
+both deep inside it and no rounding can reach black. The prediction survives; the *reason* printed
+for it had to be corrected, and a premise quoted from a comment turned out not to be a measurement.
+
+### The prediction, paired
+
+| | FS slot | expected `first` | expected footprint |
+|---|---|---|---|
+| arms 0-60 | `kIr3MovHalf` | **`0x80808080`** | r0-63 c0-63, 4096 changed |
+| arms 61-120 | `kIr3SamTex` | **`0xffffffff`** | r0-63 c0-63, 4096 changed |
+
+**The before side is what makes this a result.** `kIr3MovOne` also produces `0xffffffff`, so an
+after value of white on its own could be the old program still running. The *pair* — 0.5 before,
+white after — cannot be produced by one program.
+
+The falsifiers, in the order they should be read:
+
+- **`0x00000000` after** — it sampled BLACK. A black texel is a texel, so TPL1 is returning data; the
+  descriptor chain or the coordinate is wrong. First suspect already written down at `kIr3SamTex`:
+  `end` is a consumer of a cat5 producer with **no `(sy)` bit**, the one convention the reference
+  states only as "as far as we know". Second: a descriptor WIDTH read as something other than 16,
+  which would put u = 0.25 at texel 16 and clamp to black.
+- **`0x80808080` after** — the swap failed, not TPL1. Read the FS `CTRL0` readback: `0x05340414`
+  means `CACHE + CACHEINVALID` landed and the SP refetched, in which case the bytes it refetched are
+  not the sampler.
+- **a third value** — name it before concluding; on only some arms it is a partial fetch.
+- **the footprint moving** — the geometry is not a variable in this boot, so a footprint change means
+  something else moved with the fragment program and the colour cannot be attributed to the sampler.
+
+## 7.75 — b561: a null, and it is not yet attributable
+
+Booted 2026-12-02 18:21, image `out/b561-b1.img` sha `729db211`. One variable: from arm draw 61 the
+ten dwords at the FS slot (`fShaderVirt + 984`, the address the bind declares) become `kIr3SamTex`
+instead of `kIr3MovHalf`. The texture page and its three tables are a precondition, present from
+`drawPrepare()`'s first call.
+
+| | samples | `changed` | box | `first` |
+|---|---|---|---|---|
+| before | 60/60 | **4096/4096** | **r0-63 c0-63** | `0x80808080` |
+| after | 60/60 | **4096/4096** | **r0-63 c0-63** | `0x80808080` |
+
+**The precondition is up.** Every part of it reported, and each one is a separate instrument:
+
+- `b561 TEX page 0x91b3e000, 16x16 RGBA8 pitch 64, left half white (x<8) right half black;
+  mip[0] 0x91b3e000; sampler/descriptor at const+256/+264, mip at +280` — and **`mip[0]` is the page**,
+  so the chain sampler → descriptor INDX 0 → mip[0] is consistent with the bytes that were filled.
+- the flip bind: `101 dwords at 2714, OBJ_START 0x91b3f000, fences 4/4, wrap 0`, **retired 4/4**.
+- the FS mode pair: readback **`0x05340414`** — `CACHE`, bit1=0 bit2=1, **the pair landed**.
+- the VS control: readback **`0x05200412`** — `BUFFER`, bit1=1 bit2=0, **the pair did not land**, as
+  intended; the vertex stage is not a variable.
+- 121/121 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps, 0 panic.
+
+**And the colour did not move.** Both sides `0x80808080`, the footprint identical on both sides, so
+the geometry is excluded and the null is about the fragment stage.
+
+### Why this is not attributable yet
+
+Two readings survive, and this boot cannot separate them:
+
+1. **the slot write / refetch did not happen**, so the sampler was never asked — a null about b557's
+   mechanism in *this* boot, not about TPL1;
+2. **the slot write happened and `kIr3SamTex` executed**, and the sample did not reach `r0` — the ROP
+   then kept the previous fragment colour, which is `0x80808080` because that is what the previous
+   program wrote.
+
+The distinguishing fact is that **b557 moved this same slot `0x80808080 → 0x20202020` at the same
+address with the same pair**, so the mechanism *has* worked in this port. What b561 did not carry is a
+**known-good program in the same boot as the sampler**. A boot with one program and no control cannot
+say which of the two failed — the same defect as an arm with zero constants, moved into time.
+
+### Three defects the log exposed, all in the reading rather than the boot
+
+- **The verdict printed "NO TEXTURE LINE" while the texture line was in the log.** The regex expected
+  `const+256+264`; the code prints `const+256/+264`. A verdict greps *rendered* text — this is the
+  same rule as §7.72's, and it caught a correct image reporting a missing precondition. Fixed, and
+  the corrected analysis was re-run on this capture rather than re-flashed.
+- **Section (D) still described b560**: "the FS mode must not have moved". b561 moves it on purpose.
+  Corrected to require `CACHE + CACHEINVALID` on the FS and `BUFFER` on the VS.
+- **The UV premise was wrong.** The comments — and the image's own `IOLog` — said `c0.xy` is `0.28125`
+  = the centre of texel 4. `kFsConst`'s first dword is `0x3e800000` = **0.25**, and `0.28125` is
+  `A306_TEX_UV_WHITE_X`, a macro with **no user**. `c0.y` is 0.5, which is row 8, not row 4. So
+  `0.25 × 16 = 4.0` and `0.5 × 16 = 8.0` are texel **boundaries**. The prediction survives because the
+  white half is 8 texels wide and no rounding can reach black — but **a premise quoted from a comment
+  is not a measurement**, and this one had been copied forward through three sections.
+
+### The next boot
+
+Put a known-good program in the same slot in the same boot: `kIr3MovEighth` (0.125, measured
+`0x20202020` in b557) from arm draw 61, and `kIr3SamTex` from a later threshold. Three populations in
+one submission stream:
+
+| arms | slot holds | if the mechanism works | if it does not |
+|---|---|---|---|
+| 0-60 | `kIr3MovHalf` | `0x80808080` | `0x80808080` |
+| 61-90 | `kIr3MovEighth` | **`0x20202020`** | `0x80808080` |
+| 91-120 | `kIr3SamTex` | `0xffffffff`, or `0x20202020` if the sampler itself returns nothing | `0x80808080` |
+
+The middle row is the whole point: it re-measures b557's mechanism **inside this image**, so the third
+row can be read. `0x20202020 → 0xffffffff` is a working sampler; `0x20202020 → 0x20202020` is a
+working swap with a sampler that does not write `r0`; anything ending `0x80808080` means the mechanism
+broke and the sampler was never asked.
+
+## 7.76 — b562 (pre-registered): the known-good control and the sampler in one stream
+
+Written while `out/b562-run.out` was still capturing, before any line of it was read. Image
+`out/b562-b1.img` sha `4f3b6c25`, cmdline 247 bytes, preflight RC=0 on b562 and **RC=1 on b561 with
+five specific rejections** (three b562 strings missing, two b561 strings still present).
+
+Two transitions, one submission stream, and **one variable each**:
+
+| arm draw | FS slot | what it is |
+|---|---|---|
+| 0-60 | `kIr3MovHalf` | the baseline, 0.5 |
+| 61 | ← `kIr3MovEighth` (0.125) | **the control** — b557 measured `0x20202020` from this slot at this address |
+| 91 | ← `kIr3SamTex` | **the sampler** |
+
+Both transitions use b557's mechanism unchanged: the bytes under the address the stage already
+declares, plus `CACHE + CACHEINVALID` from a bind of its own. The texture page and its three tables
+are a precondition present since `drawPrepare()`'s first call — unchanged from b561, where they all
+reported.
+
+### The prediction, and the four outcomes that separate the readings
+
+| rung | expected | if the mechanism works |
+|---|---|---|
+| 0-60 | `0x80808080` | — |
+| 61-90 | **`0x20202020`** | the write and the refetch are live **in this boot** |
+| 91-120 | **`0xffffffff`** | a texel fetched through TPL1 |
+
+- **`0x80808080` at the control** → the mechanism failed in this boot. The sampler was never asked,
+  and b561's null was never a test of TPL1. The `sam` encoding is not implicated at all.
+- **`0x20202020` at the control, `0x20202020` at the sampler** → the swap works and the SP executed
+  `kIr3SamTex`, but the sample did not reach `r0`. The first suspect is already written at
+  `kIr3SamTex`: `end` consumes a cat5 producer with **no `(sy)` bit**.
+- **`0x20202020` → `0xffffffff`** → the sampler works, F5 test 2a passes, and "change one texel"
+  becomes askable.
+- **`0x20202020` → `0x00000000`** → it sampled black: the descriptor chain or the coordinate, not the
+  swap.
+
+### The control that must not move
+
+No vertex and no fetch address changes, so **every rung must read `changed 4096` and
+`box r0-63 c0-63`**. The verdict refuses the colour if any rung's `changed` is not 4096, because a
+rung that stopped drawing is not a rung that sampled.
+
+### The runner was proved before the flash
+
+Nine branches, each on a synthetic log built to reach it: pass, control-null, sample-not-in-r0,
+black, third value, mixed, footprint-short, sampler-never-fired, and refusal-after-control. The old
+b561 capture is **refused** (`THE CONTROL NEVER FIRED`), which is the negative control that says the
+new verdict cannot pass on an old log.
+
+## 7.77 — b562: the control did not move, and the reason is that b561/b562 wrote a DEAD slot
+
+Booted 2026-12-02 18:42, image `out/b562-b1.img` sha `4f3b6c25`. Two transitions, one stream:
+`kIr3MovEighth` from arm draw 61, `kIr3SamTex` from arm draw 91.
+
+| rung | samples | `changed` | `first` |
+|---|---|---|---|
+| 0-60 `kIr3MovHalf` | 60 | 4096 | `0x80808080` |
+| 61-90 `kIr3MovEighth` | 30 | 4096 | **`0x80808080`** |
+| 91-120 `kIr3SamTex` | 30 | 4096 | **`0x80808080`** |
+
+Every instrument reported: flip bind `101 dwords at 2714, OBJ_START 0x91b78000`, retired 4/4; FS
+readback `0x05340414` (the pair landed); VS `0x05200412` (BUFFER, the control); footprint 4096 at all
+three rungs; 121/121 control draws at 4/4, 3 wraps, 0 panic. And **the control, whose colour b557 had
+already measured, did not move.**
+
+That is the answer to the question b562 was built to ask, and it is not about TPL1 at all.
+
+### The cause, and it is mine
+
+**The fragment stage has had its own page since b396.** `fShaderFsPhys` holds the program at offset
+**0** and the bind declares it with `SHADEROBJOFFSET 0`. The shared page's `+984` slot — which b549's
+comment calls "the address the bind declares" — has been **dead for the fragment stage since b396**,
+and that comment is stale.
+
+b561 and b562 wrote `fShaderVirt + 984`. The bind names `fShaderFsPhys`. Two different pages, so no
+write could ever have moved that colour.
+
+The log states it without my having to infer it:
+
+- `b550 FS OBJ_START = FS PAGE 0x91b78000 (off 0), FS page 0x91b78000`
+- `b562 CONTROL ... ` flip bind `OBJ_START 0x91b78000`
+
+One page, named twice, and the bytes went somewhere else.
+
+**And nothing else writes the FS page during the sweep.** `stateProbe()` writes it from
+`kOp2FsProgs` — and `stateProbe` never draws in this sweep (§7.65's finding, which is why b555's
+instrument was silent). The deferred init bind writes it once, at the first named draw. So from arm
+draw 1 to arm draw 120 the FS page holds whatever that one write left: `kIr3MovHalf`, 0.5. That is
+the `0x80808080` on **every arm of every boot since b514**, and it is why the per-arm selection has
+never changed the colour — the arms' own `sel` was written into the same dead slot.
+
+### What this re-reads, and what it does not
+
+- **b556 and b557 stand.** Both rewrote *page A* — `fShaderFsPhys`, the FS's own page — and their
+  colour moved. They were writing the right page; that is why they worked.
+- **b552/b554 stand.** Their "the name selects the program" result came through the deferred bind,
+  which writes the FS page, and §7.62's "the SP takes the program once, from the page at the first
+  draw" is the same fact.
+- **b561 and b562 do not stand as tests of TPL1.** Neither asked the sampler anything. They are two
+  nulls about a write that never reached the stage.
+
+### The next boot
+
+`op2_c3_fs_arm_tick()` now writes the page the bind declares — `gOP2ShaderFsVirt` — and prints that
+page's physical address so the log can be compared with the bind's `OBJ_START` instead of assuming
+they agree. Same two rungs: control (`kIr3MovEighth`) at 61, sampler (`kIr3SamTex`) at 91.
+
+Prediction, unchanged in shape and now aimed at a live page:
+
+| rung | expected |
+|---|---|
+| 0-60 | `0x80808080` |
+| 61-90 | **`0x20202020`** |
+| 91-120 | **`0xffffffff`** |
+
+If the control still does not move, the page is not the whole story and the next instrument is a
+readback of `fShaderFsVirt`'s first two dwords from the kernel, not another colour.
+
+## 7.78 — b563: the mechanism works on the page the bind declares, and the third rung is isolated
+
+Booted 2026-12-02 19:00, image `out/b563-b1.img` sha `30beb878`. Same two rungs as b562; the only
+change is that both transitions write `gOP2ShaderFsVirt` — **the page the bind declares** — and flush
+the dcache.
+
+| rung | samples | `changed` | `first` |
+|---|---|---|---|
+| 0-60 `kIr3MovHalf` | 60 | 4096 | `0x80808080` |
+| 61-90 `kIr3MovEighth` | 30 | 4096 | **`0x20202020`** |
+| 91-120 `kIr3SamTex` | 30 | 4096 | `0x20202020` |
+
+**The control moved.** `0x80808080 → 0x20202020` at arm draw 61, on the same page the bind names —
+and this time the log proves the two are the same page rather than assuming it:
+
+```
+arm draw 61: page 0x91b4c000 <- kIr3MovEighth 0.125 -- THE CONTROL
+THE PAGE IT WROTE vs THE PAGE THE BIND DECLARES:
+  wrote 0x91b4c000   bind OBJ_START 0x91b4c000   SAME PAGE
+```
+
+That closes §7.77: the null in b561/b562 was the dead shared-page slot, and nothing else. The
+fragment stage reads what the driver writes when the driver writes the page the bind declares.
+
+### The third rung, and why it is still two readings
+
+The sampler rung sat exactly at the control's `0x20202020`. Two explanations survive:
+
+1. **the second write was never invalidated.** `gOP2FsFlipPending` is set `false` where the bind is
+   emitted (`OP2GPU8916.cpp:19285`), so the pair was declared **once**, at draw 61. At draw 91 the
+   page changed and no bind declared `CACHE + CACHEINVALID` afterwards, so the SP kept the program it
+   had cached — `kIr3MovEighth` — and `kIr3SamTex` was never fetched.
+2. **the sampler ran and its result never reached `r0`** — the `(sy)` finding written at
+   `kIr3SamTex`.
+
+Reading 1 is a property of **my** code and is cheaper; reading 2 is a property of the encoding. b563
+cannot separate them, and the `(sy)` bit is only the answer to reading 2. So the next boot re-arms the
+bind at the second transition — one line — and the log's second `FLIP BIND` line is the instrument
+that says whether the invalidation was declared.
+
+### What b563 establishes
+
+The write path is now measured end to end on the live page: **write the bytes where the bind points,
+flush, declare `CACHE + CACHEINVALID`, draw** — and the colour follows. That is b557's rule,
+re-established on the page it was always about, with the address comparison that b557 lacked.
+
+## 7.79 — b564: F5 test 2a PASSES — the fragment stage samples, and the sampler is coordinate-sensitive
+
+Booted 2026-12-02 19:13, image `out/b564-b1.img` sha `2c4391b9`. One change from b563: the bind is
+**re-armed** at the second transition, so `CACHE + CACHEINVALID` is declared again after the page
+changes.
+
+| rung | samples | `changed` | `first` |
+|---|---|---|---|
+| 0-60 `kIr3MovHalf` | 60 | 4096 | `0x80808080` |
+| 61-90 `kIr3MovEighth` | 30 | 4096 | **`0x20202020`** |
+| 91-120 `kIr3SamTex` | 29 | 4096 | **`0xffffffff`** (27) + **`0x00000000`** (2) |
+
+**Two binds, same page, both retired:** `bind 1 at arm draw 61, OBJ_START 0x91b3f000` and
+`bind 2 at arm draw 91, OBJ_START 0x91b3f000`. That is the instrument that separates §7.78's two
+readings, and it says the second write *was* invalidated — so the third rung is a real measurement,
+not a cached program. The `(sy)` question is answered by not arising.
+
+### The black samples are the strongest part of the result
+
+The two `0x00000000` samples are **arm 6**, and arm 6 is the arm labelled `CONST@128 predict BLACK`
+in the table this project has carried since b515. It reads its constants from `kFsConstZero` at
+offset 128, whose `c0.x` is **0.78125 = texel 12** — the black half of the same 16×16 texture. Every
+other arm reads `c0.x = 0.25` (texel 3/4, the white half) and drew `0xffffffff`.
+
+So the same program, on the same page, in the same sweep, returned **white for the arms whose constant
+points at the white half and black for the one whose constant points at the black half**. That is not
+a colour test any more — it is the sampler reading the coordinate the constant file supplies and
+returning the texel at that coordinate. A `mov` cannot do that, and neither can a sampler ignoring its
+input.
+
+### The verdict had to be per-arm, and that is a correction to my own reading
+
+My first pass called this "a third value" because it compared the **set** of colours. The prediction
+was never a set: it is per arm, and arm 6's black is its predicted value. The verdict now checks each
+arm against its own prediction (`BLACK_ARMS = {6}`), which is the rule this project already had —
+classify by arm — applied to a colour instead of a count. The set-based branch is kept as a fallback
+and now names the arms that disagree.
+
+### What F5 test 2a establishes
+
+The TPL1 path this port has carried since b472 without a caller is live:
+
+- the texture page, the sampler, the descriptor and the mip table are wired consistently
+  (`mip[0]` = the page, `sampler/descriptor at const+256/+264, mip at +280`);
+- a `sam` instruction executes in a fragment program and writes `r0`;
+- the UV comes from the fragment constant file, so the sampled texel follows the constants;
+- the mechanism for changing the fragment program mid-run is **write the page the bind declares,
+  flush, re-arm the bind, draw** — one invalidation per change.
+
+### The rest of the boot
+
+121/121 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps, 0 panic. One arm draw is
+missing from the sweep (119 of 120; arm 12 has 7 samples instead of 8) and the verdict does not depend
+on it — noted rather than explained.
+
+**Next: F5 test 2b** — change ONE TEXEL and require that pixel to change. That is now askable, and it
+needs the same discipline: a new texel value at a fresh address (b435's rule), the control in the same
+boot, and the per-arm expectation written down before the flash.
+
+## 7.80 — b565: F5 test 2b, pre-registered before the flash
+
+### The question, and why it is four texels
+
+b564 closed "does the fragment stage sample". b565 asks the next question and only that one: **does the
+colour follow the TEXTURE DATA, at an address the part has not read before?**
+
+The coordinate is `kFsConst` `c0.xy` = `0x3e800000` / `0x3f000000` = **0.25 / 0.5**. On a 16-wide image
+those are texel *boundaries* — `0.25 × 16 = 4.0` and `0.5 × 16 = 8.0` — so the texel actually read is
+one of four: **(3,7), (4,7), (3,8), (4,8)**. The centering convention (round-down vs round-nearest) is a
+property of the sampler this port does not set.
+
+Changing one texel would therefore be a test with three ways to look like a null. So page B changes all
+four, and each gets a different colour, which turns the ambiguity into an instrument — the colour that
+comes back **names** the texel:
+
+| texel | value | colour |
+|---|---|---|
+| (3,7) | `0xff0000ff` | RED |
+| (4,7) | `0xff00ff00` | GREEN |
+| (3,8) | `0xffff0000` | BLUE |
+| (4,8) | `0xffff00ff` | MAGENTA |
+
+Page B is a **separate allocation**, not an offset in page A, because b435 measured that a rewrite at an
+address the part has already read is a null — the fetch is keyed by ADDRESS.
+
+### The two transitions, one variable each
+
+| arm draw | what changes | how it is carried |
+|---|---|---|
+| 61 | FS page ← `kIr3SamTex`, `mip[0]` = page A | program change: write, flush, **re-arm the bind** |
+| 91 | `mip[0]` → page B | **no** program change: the descriptor and mip table, reloaded by `op2_c3_tex_state()` every draw |
+
+The second transition is deliberately *not* re-armed: an invalidation is owed for a program change, and
+there is none. If the colour fails to move at 91, that is a fact about the descriptor or the table, not
+about the SP's cache — and the two addresses in section (D) are the first thing to read.
+
+### The per-arm prediction, written before the flash
+
+| arms | expected |
+|---|---|
+| 0–60 | `0x80808080` — `kIr3MovHalf`, nothing sampled |
+| 61–90 | `0xffffffff` — page A, the white half |
+| 91–120 | **one** of the four colours — page B |
+| **arm 6, both rungs** | **`0x00000000`** — `kFsConstZero`, `c0.x` 0.78125 = texel 12, the black half, which neither page touches |
+
+Arm 6 black at both rungs is the control that says the program is a sampler and not `kIr3MovOne`: a
+constant program gives the same colour on every arm, and b564 already measured that split.
+
+### What each outcome means
+
+- **one of the four, arm 6 black** → the texel change reached the sampler. F5 test 2b passes, and the
+  colour names the centering convention.
+- **`0xffffffff` unchanged** → the mip change did not reach the stage; read the two addresses in (D).
+- **`0x00000000` on arms other than 6** → the table points at a page that is black where page A was white.
+- **arm 6 not black** → the sampler stopped reading its coordinate, and the boot is not about texel data.
+- **a fifth value** → name it before it is interpreted.
+
+The footprint must not move: no vertex and no fetch address changes, so `changed` stays 4096 and the box
+stays r0–63 / c0–63.
+
+### A defect the fixtures found in the verdict itself
+
+Two bugs in my own verdict were caught by synthetic logs before the flash, and both are the same shape —
+a set compared where a membership was meant:
+
+- the per-arm table read `seg[i][a]` on a `defaultdict`, which **materialises an empty arm** for every
+  arm present in another rung; those empty arms were then reported as "not the prediction". Fixed to
+  `.get(a)` plus an explicit skip of empty row lists.
+- the page-B check demanded every arm show **all four** colours. Each arm draws **one**. Fixed to
+  `len(_got) == 1 and _got <= set(TEXELS)`.
+
+Eleven branches now fire on synthetic logs, and b564's own capture is refused with the right reason
+("this log is from a build without it"). The real b564 log also re-parses: 119 samples, arm 6
+`0x00000000`, every other arm `0xffffffff` — the parser reproduces b564's finding from the raw capture.
+
+### The stale premise, corrected before the flash
+
+The b561 texture line printed `c0.xy = 0.28125 = texel (4,4) = WHITE`. `kFsConst[0..1]` are
+`0x3e800000`/`0x3f000000`, i.e. 0.25/0.5, since b542 — so the line asserted a premise the boot does not
+have, in the one capture I was about to read to decide a texel question. Corrected in the print and in
+the two comments that carried it, and rebuilt. The verdict never read that string; the *reader* would
+have.
+
+## 7.81 — b565: F5 test 2b PASSES — the colour follows the TEXELS, and the colour names the texel
+
+Image `out/b565-b1.img`, md5 `f8b0f04bf4319586f4862829c64f88fd`, capture `/tmp/b565-live.log`
+(1,238,271 B), runner output `out/b565-run.out`.
+
+### The result, per arm
+
+| arms | no sampler | sampler, page A | sampler, page B |
+|---|---|---|---|
+| every arm except 6 | `0x80808080` ×4 | `0xffffffff` ×2 | **`0xffff00ff`** ×2 |
+| **6** (`CONST@128 predict BLACK`) | `0x80808080` ×4 | **`0x00000000`** ×2 | **`0x00000000`** ×2 |
+
+`changed` 4096 in all three rungs; 60 / 30 / 30 samples; box `r0-63 c0-63` on both sides.
+
+**The box drew `0xffff00ff` — MAGENTA — which is texel (4,8).** On the panel that is a pink square,
+which is what the screen showed.
+
+### What the colour names
+
+`c0.xy` = 0.25 / 0.5, and 0.25 × 16 = 4.0, 0.5 × 16 = 8.0 are exact texel boundaries. The sampler read
+**(4,8)**, not (3,7): at an exact boundary this sampler takes the **higher** index in both axes. That is
+`floor(u·W + 0.5)` / round-nearest-with-ties-up, and it is now a measured property rather than an
+assumption — so the next boot can change exactly one texel, at (4,8).
+
+### Why this is not a coincidence of the descriptor
+
+The only thing that changed at arm draw 91 is `mip[0]`, from page A `0x91b73000` to page B `0x91b74000`:
+
+- **two distinct addresses**, which is what b435 requires — a rewrite at an address the part has already
+  read is a null, so page B is a separate allocation;
+- the program did **not** change at 91, and the bind was **not** re-armed — one `FLIP BIND` line in the
+  whole boot, at draw 61, `page written 0x91b78000  bind OBJ_START 0x91b78000  SAME PAGE`;
+- the geometry did not move (`changed` 4096 ×89 before, ×30 after, same box), so a colour that moved
+  while the extent did not can only be the fragment stage's doing;
+- **arm 6 stayed black at both rungs** — it reads `kFsConstZero`, texel 12, which neither page touched. A
+  sampler that had stopped reading its coordinate would have gone white with the others.
+
+### The `expect` field in the log is stale, by design
+
+The arm lines carry `expect 0x80808080 … MISMATCH` on the sampler rungs. That field is the plugin's own
+before/after expectation from the `0x80808080` era and is **not** a verdict: 28 of the 30 page-B draws
+read MISMATCH and every one of them is correct. Classify by `first`, never by `expect`.
+
+### The rest of the boot
+
+121/121 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps, 0 panic, 8/8 sweeps in order on
+target 2 (1242×2208). **The console did not go silent**: 14,768 lines, live output to the last line — so
+the b556–b559 silence trend is not reproduced by this boot.
+
+### F5 is now closed on its first two tests
+
+1. **geometry follows the vertex DATA at a new address** — b560.
+2. **the fragment stage samples** — b564.
+3. **the colour follows the TEXEL DATA at a new address** — b565, and the colour names the texel.
+
+**Next: F5 test 3** — overlap two quads and require a blend rather than the last quad, with the texel at
+(4,8) now known.
+
+## 7.82 — b566: F5 test 3a, pre-registered — does the RB read the destination?
+
+### Why this is 3a and not test 3
+
+F5's composite test is "overlap two quads and the overlap is a blend, not the last quad". Its
+prerequisite has never been established in this port: **that the RB reads the destination at all.**
+`RB_MRT[0].BLEND_CONTROL` (0x20c7) has been `0` — "no blend" — since docs/08 wrote the register map, so
+every draw this driver has submitted has been a plain write. Asking "do two quads mix" before "does the
+RB read what is already there" would confound the overlap with the blend path, so the split is the same
+one test 2 took: 3a is the mechanism, 3b is the overlap.
+
+### The test needs one draw, one variable
+
+`drawSurface()` writes `0xa5a5a5a5` over the whole box **immediately before every arm draw** (b524), so
+the destination is **constructed, not inherited** — that is what makes this one variable and one draw:
+no second quad, no second page, no geometry change, no bind.
+
+| arms | program | blend | prediction |
+|---|---|---|---|
+| 0–60 | `kIr3MovHalf` (0.5 in every channel) | off | `0x80808080` |
+| 61–90 | `kIr3MovHalf` | **on** | **0x92..0x93 in every channel** |
+| 91–120 | `kIr3MovOne` (alpha 1.0) | on | `0xffffffff` |
+
+The middle rung is the test: `0.5 × 0x80 + 0.5 × 0xa5 = 0x92.5`, a value **strictly between** the
+fragment's colour and the destination's. No single-writer path can produce it. The third rung is the
+control: the same blend with a source whose alpha is 1.0 must give back the source exactly, so the mix
+is driven by the fragment's **alpha** and not by a constant the RB invents.
+
+### The registers, and why they are not a reconstruction
+
+From `ref/mesa-22.3.6/a3xx.xml`, `RB_MRT` is an array at **0x20c4, stride 4**:
+
+| word | fields |
+|---|---|
+| `RB_MRT[0].CONTROL` 0x20c4 | `READ_DEST_ENABLE`(3) `BLEND`(4) `BLEND2`(5) `ROP_CODE`(8..11) `COMPONENT_ENABLE`(24..27) |
+| `RB_MRT[0].BLEND_CONTROL` 0x20c7 | `RGB_SRC_FACTOR`(0..4) `RGB_OPCODE`(5..7) `RGB_DEST_FACTOR`(8..12) `ALPHA_SRC`(16..20) `ALPHA_OPCODE`(21..23) `ALPHA_DEST`(24..28) `CLAMP_ENABLE`(29) |
+
+`SRC_ALPHA` = 6, `ONE_MINUS_SRC_ALPHA` = 7, `ADD` = 0 (adreno_common.xml), so
+`MRT0.BLEND_CONTROL` = `0x27060706` and `MRT0.CONTROL` = `0x0f000c38` (the old word plus `0x38`). The
+a3xx.xml comment on `BLEND`/`BLEND2` — "both these bits seem to get set when enabling GL_BLEND" — is why
+both are set rather than the one the name suggests.
+
+### What each outcome means
+
+- **0x92..0x93, then 0xffffffff** → the RB blended: the destination is readable, both factors are
+  applied, and the result follows the source's alpha. F5 test 3a passes.
+- **0x80808080 unchanged** → the two fields did nothing: either 0x20c4/0x20c7 are not the registers the
+  RB reads, or the bits are not where the map puts them.
+- **0xa5a5a5a5** → the destination was read and the source was not added: a source factor of **zero**,
+  so the enable works and the factor encoding is wrong.
+- **between, but not 0x92..0x93** → it blended with different arithmetic. Name the value first.
+- **the alpha rung is not 0xffffffff** → the mix is not alpha-driven, so the middle rung is not
+  attributable and the boot is not a pass.
+
+The footprint must not move: `changed` 4096 in all three rungs, box `r0-63 c0-63` both sides.
+
+### Two defects the fixtures found before the flash
+
+- **The pass headline printed before the alpha control was checked**, so a fixture whose control had
+  failed still read "F5 TEST 3a PASSES". The headline now depends on both the value and the control.
+- **(D) compared the control word with itself** (`want_mix` printed twice), which is exactly the "a
+  comparison that cannot fail" shape. It now compares the word the kernel logged against the predicted
+  one and says so in the verdict.
+
+Also: the b566 image legitimately does **not** contain `kIr3SamTex` — nothing references it this boot, so
+`-O2` does not emit it. The inherited preflight required it, which would have rejected a correct image
+(the b560/b565 lesson, in the other direction). The check now requires `kIr3MovHalf` **and**
+`kIr3MovOne`, and requires `kIr3SamTex` to be **absent**.
+
+## 7.83 — b566: F5 test 3a PASSES — the RB reads the destination and blends
+
+Image `out/b566-b1.img`, md5 `3c7231ea6ce81d24178c8f581a1781fd`. Capture `/tmp/b566-live.log`
+(531,711 B — the run was stopped after the sweep, so it is the first ~2 minutes of the boot; all 120
+arm draws, both transitions and 121 control draws are in it, which is everything the verdict reads).
+
+### The result
+
+| arms | blend off | blend **on** | alpha 1.0 |
+|---|---|---|---|
+| all 15 variants | `0x80808080` ×4 | **`0x92929292`** ×2 | `0xffffffff` ×2 |
+
+`changed` 4096 in all three rungs; 60 / 30 / 30 samples; box `r0-63 c0-63` on both sides of the
+transition (61 draws before, 60 after, every one `changed 4096`).
+
+**`0x92929292` is the predicted mix, exactly.** `0.5 × 0x80 + 0.5 × 0xa5 = 146.5 → 0x92` in every
+channel, which is a value strictly between the fragment's colour and the destination's — nothing a
+single-writer path can produce. And the alpha rung returned `0xffffffff` exactly, so the mix is driven
+by the fragment's **alpha**, not by a constant the RB invents.
+
+### What it establishes
+
+- `RB_MRT[0].CONTROL` 0x20c4 and `RB_MRT[0].BLEND_CONTROL` 0x20c7 **are** the registers the RB reads,
+  and the a3xx.xml field layout is right: `MRT0.CONTROL` went `0x0f000c00 → 0x0f000c38`
+  (`READ_DEST_ENABLE|BLEND|BLEND2`), `BLEND_CONTROL` `0 → 0x27060706`
+  (`SRC_ALPHA / ADD / ONE_MINUS_SRC_ALPHA`, alpha pair included, `CLAMP_ENABLE`).
+- The RB **reads the destination** — the prerequisite for any composite.
+- Both factors are applied as GL's `src*a + dst*(1-a)` with no extra scaling (the value is the exact
+  prediction, not merely inside the interval).
+- The blend needs **no bind and no invalidation**: it is two dwords in the 0x20c0 packet, which the
+  stream rewrites on every draw. One `FLIP BIND` in the whole boot, at the alpha transition.
+- The footprint did not move, so a colour that moved while the extent did not can only be the fragment
+  stage's doing.
+
+### Two defects found and fixed after the flash, on the same capture
+
+- **My prediction of the blend-control word was wrong by one field**: I wrote `0x27000706` and the
+  kernel wrote `0x27060706` — I had dropped `ALPHA_SRC` (6 << 16). The kernel was right; (D) caught the
+  disagreement because it *prints the comparison*. Corrected in the runner and here.
+- **Section (E) still split on b565's TEXEL B line**, so it reported "no before and no after" — true of
+  the marker, false of the boot. It now splits on the blend transition and reads 61 / 60 draws.
+
+Neither changes the result: both were re-sliced on the same capture, with no re-flash.
+
+### Boot health
+
+121/121 control draws at 4/4, 0 ring full, 0 did not catch up, 3 wraps, 0 panic.
+
+**Next: F5 test 3b** — the overlap itself. Two quads, one offset so they overlap, and the overlap must
+be the mix rather than the last quad. Every mechanism it needs is now measured: the geometry path
+(b560), the texture selection by `mip[0]` (b565), and the blend (b566).
+
+## 7.84 — b567 (pre-registered): F5 test 3b, the overlap
+
+§7.83 closed the *prerequisite*: the RB reads the destination and applies both factors. It left the
+composite itself untested, and the composite is what F5 actually asks for — two quads whose overlap
+is a blend and not the last quad. b567 asks it in one frame with three regions that must disagree.
+
+### The three rungs
+
+| arm draws | what is drawn | left half | right half |
+|---|---|---|---|
+| 1–60 | one draw, page B (magenta, α=1.0) | `0xffff00ff` | `0xffff00ff` |
+| 61–90 | **two** draws, blend **off** | `0x8000ff00` | `0xffff00ff` |
+| 91–120 | **two** draws, blend **on** | `0x??7f807f` | `0xffff00ff` |
+
+Draw 1 is page B over the whole box. Draw 2 is page A, whose `(4,8)` texel is green at alpha `0x80`,
+clipped to `x < 32` by `GRAS_SC_SCREEN_SCISSOR` — which the stream already writes from
+`gOP2C3ScissorW` on every draw, so the clip is **one global** and no vertex moves. The colour
+difference between the two draws is **one dword** in the mip table (`mip[0]`), which
+`drawPrepare()` writes from `gOP2TexB` — b565's mechanism, unchanged.
+
+Neither mechanism needs a bind: `gOP2Overlap` and `gOP2BlendOn` are flags read where the stream is
+built, not pages that have to be declared.
+
+### The prediction, per channel
+
+The second draw's fragment is `(R,G,B,A) = (0, 1, 0, 0.5)`; the destination is draw 1's magenta
+`(1, 0, 1, 1)`:
+
+```
+R = 0*(128/255) + 255*(127/255) = 127   0x7f
+G = 255*(128/255) + 0*(127/255) = 128   0x80
+B = 0*(128/255) + 255*(127/255) = 127   0x7f
+```
+
+Both RGB products are exact, so the RGB of the mix **cannot depend on the RB's rounding**; the alpha
+product is not (`128²/255²` does not land on an 8-bit boundary), so the verdict masks byte 3.
+
+Averaging the packed dwords instead — `0.5*0x8000ff00 + 0.5*0xffff00ff = 0xbf7f807f` — happens to
+agree here, and that is a coincidence of this pair: it is *not* the arithmetic, and it would have
+been `0xc0ff80ff` for a different pair. A dword is four channels, not a number.
+
+### The independent instrument
+
+`drawSurface()` pre-fills the box with `0xa5a5a5a5` before every arm draw, and `changed` counts dwords
+that differ from that pre-draw image. From arm 61 each arm issues **two** `drawInto()` calls, so:
+
+- draw 1 changes **4096** of 4096 (the whole box),
+- draw 2 changes **2048** of 4096 — exactly half, because it is clipped to 32 of 64 columns.
+
+That number is a second, unrelated witness to the clip: a capture whose colours look right but whose
+`changed` is 4096 on both draws means draw 2 covered the whole box and the right half is a coincidence
+of the two draws having the same colour.
+
+### The failure branches, and what each one would mean
+
+| observation | meaning |
+|---|---|
+| rung 2 left = `0xffff00ff` | draw 2 never landed: the scissor clipped everything, or `mip[0]` did not return to page A and draw 2 rewrote draw 1's colour |
+| rung 2 right = `0x8000ff00` | **the scissor did not clip** — the screen scissor is not the register that clips in bypass mode, or the split is not in the target's coordinate space |
+| rung 3 left = `0x8000ff00` | **the second quad replaced the first** — the exact thing the test exists to exclude; the destination is a draw's output here, so the difference from b566 is the source alpha |
+| rung 3 left = `0xffff00ff` | draw 2 vanished on the blend rung only, so the two blend dwords are implicated rather than the draw |
+| rung 3 left = anything else | the overlap is a value; name it before building on it |
+
+The right half is the load-bearing probe. It is the only region where "draw 2 covered everything"
+is visible, and it must read `0xffff00ff` in **both** rungs.
+
+### Two defects in the instrument, found before the flash
+
+- **The `first` field was parsed one group early** — `outside` and `first` are adjacent captures in
+  the draw line, and the verdict read `outside` (always 0) as the colour. Every "rung 1 first-dword"
+  would have been `0x00000000` and the arm-6 control would have looked like 60 black arms. A fixture
+  with 59 magenta and one black draw is what caught it.
+- **The first `REGIONS` line is printed *after* arm 61's own two draws**, so "the draws before it"
+  is 62 in a 60-arm rung, not 60. The verdict now peels the pair off by its shape (4096 then 2048)
+  and reports the rung as 60.
+
+Both were found by running the verdict against synthetic captures before the device was touched, and
+against b566's capture — which it refuses, as it must.
+
+### What a pass would establish
+
+Not "the blend works" — §7.83 established that. It would establish that a **GPU-written destination**
+can be the destination, that a clipped second draw lands where the scissor says, and that the two
+compose. That is the whole of F5's composite, measured in one frame with the single-draw region
+still visible beside the overlap.
