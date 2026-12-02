@@ -6853,7 +6853,7 @@ can be the destination, that a clipped second draw lands where the scissor says,
 compose. That is the whole of F5's composite, measured in one frame with the single-draw region
 still visible beside the overlap.
 
-### The first attempt died before XNU, and it is not a kernel result
+### The first attempt produced a 126-byte capture, and it cannot be attributed
 
 The flash was clean (`sending 'boot' (10544 KB)... OKAY`, `writing 'boot'... OKAY`) and the capture
 opened 30 s later, but it holds **126 bytes**:
@@ -6870,15 +6870,32 @@ and then nothing for the full 480 s. A healthy boot prints one more line at that
 [SHIM] live USB console up; XNU appends to it after handoff
 ```
 
-— so this boot stopped **inside the shim**, before the XNU payload was handed control. The driver
-never ran, `b567`'s lines could not have printed, and the phone left the USB bus entirely (no
-fastboot, no `/dev/cu.usbmodem*`) afterwards. Nothing in this boot is a measurement of the overlap;
-the only thing it establishes is that the shim's USB bring-up can stall between the second bus reset
-and console-up, which needs a power cycle to clear.
+— and this boot printed neither that line **nor its other branch**,
 
-That is a different shape from the silence recorded in §7.67 (b556–b559), where the console came up
-and then stopped *during* the run. Here it never came up, so the earlier entry should not be read as
-covering this case.
+```
+[SHIM] live USB console NOT configured; boot 1 will be silent
+```
+
+The second absence is what makes this unreadable, and I wrote the first version of this section as
+though only the first one existed. `ramoops_putc()` writes the RAM ring **unconditionally** and
+mirrors to USB only when `shim_usb_echo` is set — and it is set from the first byte of `shim_main()`.
+So both branches write the ring; the difference between them is only whether the bytes reach the
+*host*. The capture reads the host side, so it sees the same 126 bytes in two very different worlds:
+
+1. the shim hung inside `usb_console_init()` between the second bus reset and console-up, or
+2. the shim ran to the handoff, found the gadget not configured, said so into the ring, and XNU
+   booted **silently** — which is precisely what the string promises.
+
+The shim's own waits are bounded (`6 s` for ready, then `1.5 s`), so (1) requires a hang inside
+`usb_console_init()` itself; (2) requires only that the host never opened the port. The capture
+cannot tell them apart, and an absence is not a cause unless the printing code was **reached** —
+here the same absence is produced by a boot that never reached it and by one that reached it and
+wrote into a channel nobody was reading.
+
+The arbiter is the ring, not the capture: boot 2 replays it (`VIVO_DUMP_PREV_RAMOOPS`). If the ring
+holds the shim's handoff lines and b567's `REGIONS` lines, this boot **measured the overlap** and
+only the console was lost. That is the first thing to do on the next power cycle, before re-flashing
+anything — and it is why "126 bytes" must not be recorded as "the boot did not run".
 
 ### A third instrument defect, and it refused a correct build
 
