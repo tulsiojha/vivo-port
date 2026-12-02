@@ -6852,3 +6852,44 @@ Not "the blend works" — §7.83 established that. It would establish that a **G
 can be the destination, that a clipped second draw lands where the scissor says, and that the two
 compose. That is the whole of F5's composite, measured in one frame with the single-draw region
 still visible beside the overlap.
+
+### The first attempt died before XNU, and it is not a kernel result
+
+The flash was clean (`sending 'boot' (10544 KB)... OKAY`, `writing 'boot'... OKAY`) and the capture
+opened 30 s later, but it holds **126 bytes**:
+
+```
+[USB] core-only console initialized
+[USB] bus reset
+[USB] bus reset
+```
+
+and then nothing for the full 480 s. A healthy boot prints one more line at that exact point —
+
+```
+[SHIM] live USB console up; XNU appends to it after handoff
+```
+
+— so this boot stopped **inside the shim**, before the XNU payload was handed control. The driver
+never ran, `b567`'s lines could not have printed, and the phone left the USB bus entirely (no
+fastboot, no `/dev/cu.usbmodem*`) afterwards. Nothing in this boot is a measurement of the overlap;
+the only thing it establishes is that the shim's USB bring-up can stall between the second bus reset
+and console-up, which needs a power cycle to clear.
+
+That is a different shape from the silence recorded in §7.67 (b556–b559), where the console came up
+and then stopped *during* the run. Here it never came up, so the earlier entry should not be read as
+covering this case.
+
+### A third instrument defect, and it refused a correct build
+
+The first version of the preflight demanded the four bytes `0x8000ff00` in the image. They are not
+there: the texel is a **store of an immediate**, so the value is a `MOVZ`/`MOVK` pair in the code and
+never four contiguous bytes. The preflight therefore rejected a correct build — the same failure as
+§7.80's inherited string, in a different form: a check that names a property of the *source* and
+tests it against the *binary*.
+
+The fix is better than the check: `op2_c3_tex_fill()` now **reads the dword back out of the page**
+after storing it and prints it once, and the preflight requires that line. It is a measurement of the
+writer rather than of the reader — the reader is the colour — but the whole mix depends on that one
+dword, and a line that says `= 0xffffffff` names the failure in one glance instead of leaving it to
+be inferred from a wrong colour.
