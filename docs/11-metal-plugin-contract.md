@@ -6910,3 +6910,79 @@ after storing it and prints it once, and the preflight requires that line. It is
 writer rather than of the reader — the reader is the colour — but the whole mix depends on that one
 dword, and a line that says `= 0xffffffff` names the failure in one glance instead of leaving it to
 be inferred from a wrong colour.
+
+## 7.85 — b567: the overlap is a null with two candidates, and the capture cannot choose
+
+Capture 992,511 B (`/tmp/b567-live.log`), 121 arm draws, **121/121 at fences 4/4**, 4 ring wraps, no
+kernel panic. All three transitions fired where they were supposed to — `FS SAMPLER` at arm 1,
+`OVERLAP ON` at 61, `BLEND ON` at 91 — and the texel read-back printed `dword 132 (x=4 y=8) =
+0x8000ff00`, so the second draw's source colour was the one the prediction uses.
+
+The rung before the overlap is healthy, and its shape is worth recording because it is not what the
+runner assumed: 56 magenta, **four** black and one grey.
+
+| first dword | count | what it is |
+|---|---|---|
+| `0xffff00ff` | 56 | page B sampled at (4,8) — the sampler working |
+| `0x00000000` | 4 | the `CONST@128` control, which the sweep repeats **every 15th arm** (6, 21, 36, 51) |
+| `0x80808080` | 1 | arm 0, the draw *before* the tick installed the sampler |
+
+So "one black arm" was an assumption about the sweep, not a property of it.
+
+### The null
+
+All 60 `REGIONS` lines report **magenta in every probe**, and all 60 post-overlap draws report
+`changed 0/4096`. Draw 2 changed nothing, in every arm, in both rungs.
+
+That is exactly two mechanisms:
+
+1. the screen scissor discarded every fragment of draw 2, or
+2. `mip[0]` never moved back to page A, so draw 2 wrote draw 1's colour again.
+
+**And the capture cannot separate them**, because both produce the same two numbers. `changed 0`
+means "the box after draw 2 equals the box before it" — true when draw 2 wrote nothing and true when
+it wrote the colour that was already there. The colour is magenta either way. The verdict said so
+("either the scissor clipped everything away, or `mip[0]` did not move back"), which is honest and
+useless: b567 is a null with two candidates, not a measurement.
+
+Two arms out of 60 ended at the pre-fill `0xa5a5a5a5`, i.e. *neither* draw wrote that arm. Both are
+inside the overlap rungs and both coincide with a ring wrap, so they are recorded as an open anomaly
+rather than folded into the null.
+
+### Three instrument defects, found after the run
+
+- **The health counter counted `com.apple.panicreport` as a panic** and reported five. Those are BSR
+  service entries from userland, not kernel panics. The count now excludes them and reports 0.
+- **The `(C)` table printed the value sets in decimal** (`[0, 4294902015]`), which is unreadable for
+  a dword that is four channels. It prints hex.
+- **The "peel the overlap's own pair off" logic was for a line that is printed once per DRAW.** The
+  `F4b: draw id` line is emitted at the end of `drawSurface()`, so it is **once per arm**, not once
+  per `drawInto()` — 121 lines for 121 arms. The peel was dead code in this capture and would have
+  mis-split a future one; it is gone.
+
+## 7.86 — b568 (pre-registered): the separator
+
+One rung, one variable removed. For arms 61–75 the second draw is **not clipped**, so it differs from
+draw 1 by `mip[0]` alone:
+
+| arm draws | second draw | whole box | left / right |
+|---|---|---|---|
+| 1–60 | none | `0xffff00ff` | — |
+| 61–75 | **unclipped**, page A | `0x8000ff00` | — |
+| 76–90 | clipped `x<32`, page A | — | `0x8000ff00` / `0xffff00ff` |
+| 91–120 | clipped, blend on | — | `0x??7f807f` / `0xffff00ff` |
+
+The first rung is the answer to §7.85:
+
+- **whole box `0x8000ff00`** — the page switch works and the scissor was the killer;
+- **whole box `0xffff00ff`** — the page switch never reaches the second draw, and the scissor is
+  innocent.
+
+And the frame now carries the two variables it is made of. Every `REGIONS` line ends with
+`scissor %u mip0 0x%08x` — the width draw 2 was given, and the address the CPU left in the mip table
+after it. If `mip0` still names page B, the table is the answer and no colour needs interpreting; if
+it names page A and the box is still magenta, the SP did not re-read a table whose content changed
+in place, which is b435/b557's address-keyed fetch applied to the mip table rather than the program.
+
+The verdict names which of those two it is, by comparing `mip0` against the addresses the boot
+printed for the two pages — not by inference from a colour.
