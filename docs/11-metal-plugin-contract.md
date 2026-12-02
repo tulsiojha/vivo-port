@@ -6986,3 +6986,87 @@ in place, which is b435/b557's address-keyed fetch applied to the mip table rath
 
 The verdict names which of those two it is, by comparing `mip0` against the addresses the boot
 printed for the two pages — not by inference from a colour.
+
+## 7.87 — b568: the separator answers b567, and exposes a sharper question
+
+Capture 1,011,967 B, 121 arm draws, **121/121 at 4/4**, 0 kernel panic, 4 wraps. The three transitions
+fired at 1 / 61 / 91 and the texel read back `0x8000ff00`.
+
+The frame fell into exactly the three predicted groups — and the extra arms are the sweep's own
+structure, not noise:
+
+| group | arms | what it shows |
+|---|---|---|
+| `scissor 0 / blend 0` | 14 + 1 black | the unclipped second draw |
+| `scissor 32 / blend 0` | 14 + 1 black | the clipped second draw |
+| `scissor 32 / blend 1` | 28 + 2 pre-fill | the blend |
+
+The black arms are the `CONST@128` control, which the sweep repeats every 15th arm; the pre-fill arms
+are arms where **neither** draw wrote. Neither is a failure of the mechanism under test.
+
+### The answer
+
+Every one of the 60 `REGIONS` lines printed
+
+```
+scissor 0 or 32   mip0 0x91b78000
+```
+
+`0x91b78000` is **page A** — the page the second draw was told to use. So:
+
+- **draw 1 read page B** (its table said B, and it painted magenta — page B's colour), which proves
+  the table *does* follow the flag between arms;
+- **draw 2 read page B** with a table that said **A**;
+- and `0x8000ff00` appears **nowhere** in the capture — not in one probe, not in one arm.
+
+The scissor is exonerated: rung A was unclipped and the box still did not change. What is left is
+that the mip table's new content did not reach the SP even though the CPU had written it and the
+read-back proves it was there.
+
+### What this boot still cannot say
+
+"Draw 2 wrote page B" and "draw 2 wrote nothing" produce the **same colour**, because draw 1 has
+already painted the whole box magenta. Removing the scissor did not remove that confound, and no
+texture-based variation can: the only thing that would distinguish "landed with the wrong page" from
+"did not land" is a colour that is neither page B's nor the destination's, and the colour is the
+variable under suspicion.
+
+That is a limit of the *design*, not of the instrument, and it is why b569 does not try to settle it
+by colour. It changes the one thing this boot proved wrong — the load packet — and reads the colour
+as the answer to that question only.
+
+### A fourth instrument defect
+
+The verdict reported **"THE UNCLIPPED SECOND DRAW WROTE SOMETHING ELSE"**, because the rung's value
+set was `{0x00000000, 0xffff00ff}` — the `CONST@128` control arm contributed a black value and the
+check demanded a uniform magenta. The control arms are a *legitimate minority* of every rung (one in
+fifteen), so a uniformity test over a rung is the wrong test; the separator's signal is the
+**presence of green**, and its absence is what the verdict should branch on.
+
+Corrected in the verdict before b569 is read: a rung is judged by whether `0x8000ff00` appears, and
+black/pre-fill arms are reported as counts beside it rather than as failures. b568's capture is
+re-sliced with the fix — no re-flash, since the capture did not change.
+
+## 7.88 — b569 (pre-registered): two mip tables
+
+The load is `CP_LOAD_STATE` with `SS_INDIRECT`: the packet names a **source address** and a
+destination in the SP's state store. b568 sent the same address, the same offset and the same count
+for both draws of an arm, and only the *content* behind that address changed — which is precisely
+the case b435/b557 measured as a null, one level up. There the part was the SP reading a program;
+here it is the CP reading a state block.
+
+So the table gets a second address (`const+280` and `const+336`). Both hold the **selected** page, so
+a load that arrives always delivers the right value; what differs between the two draws is the
+packet's source address.
+
+| rung A (unclipped, page A) | meaning |
+|---|---|
+| turns `0x8000ff00` | the source address was the variable; the load had been dropped, and the fix is one line |
+| stays `0xffff00ff` | the packet is not the variable, and the second draw is not rasterising at all |
+
+If it is the second, the next witness must not be a colour: `outside` counts dwords changed
+**outside** the box, so a second draw moved off the box reports itself whatever page it reads.
+
+Every `REGIONS` line now also prints `mipb`, the second table. If `mip0` and `mipb` disagree then
+"one expression, two copies" is false and the selection is being written twice with different values
+— which would be a different defect, visible in the same line.
