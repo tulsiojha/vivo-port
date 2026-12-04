@@ -7070,3 +7070,2668 @@ If it is the second, the next witness must not be a colour: `outside` counts dwo
 Every `REGIONS` line now also prints `mipb`, the second table. If `mip0` and `mipb` disagree then
 "one expression, two copies" is false and the selection is being written twice with different values
 — which would be a different defect, visible in the same line.
+
+## 7.89 — b570 (pre-registered): three colours instead of two
+
+b568 and b569 both ended with the left half at `0xffff00ff`, and both were unreadable. The defect is
+in the **frame**, not in the instrument: draw 1 painted the whole box magenta before draw 2 ran, so
+
+* "draw 2 landed and sampled page B", and
+* "draw 2 produced no fragments at all"
+
+are the same dword. A test whose two answers are one colour is not a test, however many lines it
+prints. §7.87 named the sharper question and then built a frame that could not answer it.
+
+b570 moves the pre-fill into view. For arms 61–75 **draw 1 keeps only `x >= 32`**, so the left half
+still holds the `0xa5a5a5a5` that `drawSurface()` wrote before either draw. Draw 2's own clip is
+`x < 32` in every rung, so the left half now has three distinguishable values:
+
+| left half | meaning |
+|---|---|
+| `0x8000ff00` | draw 2 landed and sampled page A — the mechanism works, b567–b569's null was elsewhere |
+| `0xffff00ff` | draw 2 landed and sampled page B — the table is ignored although it reads back page A |
+| `0xa5a5a5a5` | draw 2 produced no fragments — the colour is exonerated, the stream is the subject |
+
+The rungs are then:
+
+| group (`scissor`, `blend`) | arms | draw 1 | draw 2 | prediction |
+|---|---|---|---|---|
+| `(32, 0)` | 61–75 | right half only | left half, page A | left one of the three above |
+| `(0, 0)` | 76–90 | whole box | left half, page A | left `0x8000ff00`, right `0xffff00ff` |
+| `(0, 1)` | 91–120 | whole box | left half, page A, blend on | left `0x??7f807f`, right `0xffff00ff` |
+
+### The field that had to change with the design
+
+b568 printed the scissor **draw 2 used**. That was the variable then; in b570 it is the constant 32 in
+every rung, and printing it would put all 120 arms in one group — a line identical in every rung is
+not a description of the rung, and the verdict groups on exactly that number. The `REGIONS` line now
+prints **draw 1's X**, captured where it is set (`sc1x`), and `scB` is deleted rather than kept
+alongside: a second capture of a constant is how a stale field survives a redesign, still parsing and
+still meaning nothing.
+
+### What the blend rung predicts, computed channel by channel
+
+Draw 1 leaves `0xffff00ff` (alpha 1.0) under the left half; draw 2 writes `0x8000ff00` (alpha
+`0x80` = 128/255) with `SRC_ALPHA / ONE_MINUS_SRC_ALPHA`:
+
+```
+R =   0*(128/255) + 255*(127/255) = 127 = 0x7f
+G = 255*(128/255) +   0*(127/255) = 128 = 0x80
+B =   0*(128/255) + 255*(127/255) = 127 = 0x7f
+A = 128*(128/255) + 255*(127/255) = 191.25  -> 0xbf or 0xc0, not exact
+```
+
+so the verdict compares `v & 0x00ffffff == 0x007f807f` and masks alpha. Averaging the packed dwords
+instead (`0.5*0x8000ff00 + 0.5*0xffff00ff = 0xbf7f807f`) would have been arithmetic on four channels
+at once and would have predicted a wrong `0xc0ff80ff`.
+
+### Falsifiers
+
+* If the left half is `0xa5a5a5a5` in the first rung, the colour is not the question at all: a second
+  submission in the same arm is fine (draw 1 landed), so what separates draw 2 from draw 1 is the
+  stream it is built from.
+* If it is `0xffff00ff`, the SP samples page B with a table that reads back page A, and a second
+  *source* address does not change it (b569). The next variable is then the load's **destination** in
+  the SP's state store: `BASETABLEPTR = 14*16` is the same for both draws, and a load into an address
+  already holding a table may be dropped for the same reason a program rewrite is (b435/b557).
+* If rung B is not green while rung A is, the difference between the rungs is what draw 2 writes
+  **over**, not its scissor — which would move the question from the draw to the RB's handling of a
+  second pass over a live destination.
+
+## 7.90 — b570: the three-colour frame answers it — draw 2 lands and samples PAGE B
+
+b570 ran the full sweep (121 draws, all `fences 4/4`, no panic). The first rung is the one that
+matters, and it read **magenta** in 14 of its 15 frames:
+
+```
+b570 REGIONS box 64 r0 c0=0xffff00ff c31=0xffff00ff c32=0xffff00ff c63=0xffff00ff
+   | blend 0 overlap 1 scissor 32 mip0 0x91b78000 mipb 0x91b78000
+```
+
+`mip0` is page A (`0x91b78000`, the same value the `b561 TEX page` line names), yet the left half —
+the half **draw 1 never touched** — is page B's `0xffff00ff`. So the pre-registered middle outcome is
+the answer: **draw 2 lands, and samples page B.**
+
+### The number that proves draw 1 was clipped
+
+The frame alone could not have said this: magenta on the left is also what "draw 1 ignored its
+scissor and painted the whole box" looks like. The discriminator is the draw-2 measurement, which is
+taken against draw 2's **before image** — the state draw 1 left behind:
+
+```
+draw id 2 ... changed 2048/4096 box r0-63 c0-31 outside 0 first 0xffff00ff
+```
+
+2048 dwords changed, and every one of them in `c0-31`. Had draw 1 painted the left half, draw 2
+writing the same magenta there would have changed **zero**; instead it changed all 2048. So the left
+half was still the `0xa5a5a5a5` pre-fill when draw 2 ran, and draw 1 was confined to `x >= 32`.
+
+That is also the first measurement in this series of a scissor with a **non-zero X origin**: b567 and
+b568 only ever clipped at `x < 32` from an origin of 0. The `sc1x` field (`scissor 32`) and the
+`changed` footprint agree, which is what a two-sided reading of one fact looks like.
+
+### What it means
+
+Draw 2's fragments reach the target. They carry the texel of the page the **first** load of the arm
+put there, not the page the table names at the moment draw 2 runs. b569 moved the load's *source*
+address and nothing changed; b568 moved the *content* behind one address and nothing changed. The
+load is therefore not being re-read into the SP's state store — the store still holds what the arm's
+first load wrote.
+
+Four of the sixty frames are not magenta and are named here so that "the rung is magenta" is a
+statement about 56 frames: two all-zero (`0x00000000` at all five probes) and two all-prefill
+(`0xa5a5a5a5`), each adjacent to the arm-6 control draw that runs into the driver's own page. They
+are neither a pass nor a mix, and the verdict reads the dominant value rather than assuming
+uniformity.
+
+### Next: the destination, not the source
+
+`op2_c3_tex_state()` loads three blocks per draw, and two of them have had the same source and the
+same destination since b420:
+
+| block | destination | source | varied so far |
+|---|---|---|---|
+| samplers (2 dwords) | 16 | `const+256` | never |
+| descriptor (4 dwords) | 16 | `const+264` | never |
+| mip table (14 dwords) | **224** | `const+280` / `+336` | source only (b569) |
+
+`A306_TPL1_FS_TEX_OFFSET` names that 224 in its high half, so the table's base and the load's
+destination are one expression seen from two sides. b571 gives each page its **own** destination —
+224 for page A, 238 for page B — and makes the register name the same one. One expression, two
+values, exactly the shape that closed the program-rewrite question (b533-35): a load into an address
+the SP has already been given is a null, so a second page needs a second address.
+
+| outcome | meaning |
+|---|---|
+| left half turns `0x8000ff00` | the destination was the cache key; the fix is one expression and F5's mechanism is complete |
+| stays `0xffff00ff` | the fragment state is cached as a **block**, not per destination, and the next variable is a per-draw program (the b558 route) rather than a state address |
+
+## 7.91 — b571: the destination moved the READ, and the load did not follow
+
+b571 gave each page its own slice of the state store — page A at 224, page B at 238 — and derived
+`BASETABLEPTR` from the same expression. The result is not a colour at all:
+
+```
+control histogram: 1 distinct in 4096 changed dwords -- 0xaa1303e0 x4096
+b571 REGIONS ... c0=0xffff00ff c31=0xffff00ff c32=0xaa1303e0 c63=0xaa1303e0
+   | blend 0 overlap 1 scissor 32 mip0 0x91b48000 mipb 0x91b48000 mipdst 224/238
+```
+
+Every page-B draw in the boot — the control draw at arm 0, the 60 single-draw arms, and draw 1 of
+every overlap arm — returns **one dword replicated over all 4096 pixels**: `0xaa1303e0` (or one of
+three siblings: `0x39009260`, `0xa84439cc`, `0x8d80a196`). A uniform fill from a constant `c0.xy` is
+what a sampler returns when it fetches a texel from a **bogus address**: the same coordinate, the same
+junk dword, everywhere.
+
+### Two facts, and they are both two-sided
+
+1. **The register is honoured.** Had the sampler still read 224, the page-B draws would have returned
+   page B's `0xffff00ff` — the value b568-b570 measured. They return junk instead, so the read moved
+   with `BASETABLEPTR`. The register was never the problem, and now that is measured rather than
+   assumed.
+2. **The load did not arrive.** The table at 238 is junk, so nothing wrote it. And 224 still returns
+   page B's texel to draw 2 (which loaded page A there), so that load did not arrive either.
+
+So b570's null was never "the SP ignores the table". It is "the load lands only at 224", and b571
+moved the read away from the only address the load accepts. That is why the frame got *worse* and the
+measurement got *better*.
+
+### Why 238 and not 240
+
+The reference keeps `BASETABLEPTR` at 224 for every texture and selects a texture with
+`TEX_CONST_2.INDX = 14 * i`, loading all of them from one packet at 224 with `NUM_UNIT = 14 * n`. Its
+second table therefore sits at **238** — exactly where b571 put page B's — and on this part the load
+at 238 was dropped.
+
+The difference between 224 and 238 that the part can see is **alignment**: 224 = 16 × 14, 238 = 16 ×
+14 + 14. If the table base must be a multiple of 16 dwords, the next legal slot is 240, and
+`240 + 14 = 254` still fits below the 256-dword const block.
+
+## 7.92 — b572 (pre-registered): 240 instead of 238
+
+One number changes: `A306_TEX_MIP_DST_B = A306_TEX_MIP_DST_A + 16`. Everything else — the one
+expression for the register, the frame, the rungs — is b571's, which is b570's.
+
+| observation | meaning |
+|---|---|
+| single-draw arms turn `0xffff00ff`, overlap left turns `0x8000ff00` | the base must be 16-dword aligned; the destination is a real key, and 224 is free for page A because nothing wrote it first |
+| single-draw arms stay junk | alignment is not the constraint; the load only accepts 224, and the next variable is `TEX_CONST_2.INDX` (the reference's own selector) with `BASETABLEPTR` fixed |
+
+The second prediction is the one that matters even if the first fails: it says the load's destination
+is a **fixed address** on this part, which would make the state store a one-shot resource and push
+the whole question onto the descriptor's index — a different mechanism with a different fix.
+
+## 7.93 — b572: 240 is junk too — the load accepts 224 and nothing else
+
+Same frame, one number moved, and the answer is the same shape as b571's:
+
+```
+control histogram: 1 distinct in 4096 changed dwords -- 0xdeadbeef x4096
+b572 REGIONS ... c0=0xffff00ff c31=0xffff00ff c32=0xdeadbeef c63=0xdeadbeef
+   | blend 0 overlap 1 scissor 32 mip0 0x91b36000 mipb 0x91b36000 mipdst 224/240
+```
+
+`0xdeadbeef` is `A306_FILL` — the driver's own fill pattern, not a texel. So the page-B draws still
+sample a place that holds no table, and the value differs from b571's `0xaa1303e0` because the
+address differs. That is the second confirmation of the same pair of facts:
+
+* the **register** moved the read (a different base, a different junk dword);
+* the **load** did not land at 240 either.
+
+Alignment is therefore not the constraint: 224 and 240 are both multiples of 16, 238 was not, and all
+three behave identically — 224 works, everything else is empty.
+
+### What that leaves
+
+The load's destination is a **fixed address on this part**, and the only selector left is the one the
+reference actually uses. fd3 does not move `BASETABLEPTR` per texture: it keeps it at
+`BASETABLE_SZ * FRAG_TEX_OFF` and puts every texture's table in **one packet** at that address
+(`NUM_UNIT = BASETABLE_SZ * num_textures`), then selects with `TEX_CONST_2.INDX = BASETABLE_SZ * i`.
+Our descriptor has `INDX = 0` and always has.
+
+## 7.94 — b573 (pre-registered): both tables in one packet, INDX selects
+
+Three changes, and they are one mechanism seen from three sides:
+
+| change | from | to |
+|---|---|---|
+| the mip load | 14 units from `const+280` or `+336` | **28 units from `const+280`**, always |
+| the register | `BASETABLEPTR` 224 or 240 | **224**, always |
+| the descriptor | `TEX_CONST_2.INDX = 0` | **14 when page B**, else 0 |
+| the two tables | both hold the *selected* page | **slot 0 = page A, slot 14 = page B**, fixed |
+
+The content is now **invariant**: the packet carries both pages' tables on every draw, so a load that
+is accepted once and dropped afterwards is harmless — the store holds the same 28 dwords either way.
+The selection moves to `INDX`, which is a field of the *descriptor*, and the descriptor is a
+different block at a different destination (16).
+
+| observation | meaning |
+|---|---|
+| page-B draws `0xffff00ff`, overlap left `0x8000ff00` | `INDX` is the selector; F5's mechanism is complete |
+| **single-draw arms turn `0x8000ff00`** | `INDX` was ignored, so both draws read slot 0 (page A). The descriptor load is then the first-wins suspect, and the next variable is its destination |
+| junk again | the 28-unit packet was refused; the store only accepts 14 units at 224, and the two tables have to come from two *draws*, not two slots |
+
+The middle row is the one that makes this boot worth running even if it fails: it is a colour the
+single-draw arms have never shown in this series, so it cannot be confused with a null.
+
+## 7.95 — b573: both tables landed, and the second draw still read the first draw's slot
+
+b573 put both tables in one 28-unit packet at 224 (slot 0 = page A, slot 14 = page B), fixed
+`BASETABLEPTR` at 224 and selected with `TEX_CONST_2.INDX`. The junk is gone — every draw returns a
+real colour again — and the frame says something new:
+
+```
+b573 REGIONS ... c0=0xffff00ff c31=0xffff00ff c32=0xffff00ff c63=0xffff00ff
+   | blend 0 overlap 1 scissor 32 mip0 0x91b3f000 mipb 0x91b78000 mipindx 0/14
+```
+
+`mip0` and `mipb` now hold **different** pages (`0x91b3f000` and `0x91b78000`), which is the point of
+the change: the block carries page A in slot 0 and page B in slot 14. All 121 draws return page B,
+including the ones whose descriptor says `INDX 0`.
+
+So the selector did not apply to the second draw. Both draws read **slot 14** — draw 1's value — even
+though draw 2's own stream carries a descriptor with `INDX = 0`. The 28-unit packet was accepted
+(no junk), so the store holds both tables; what did not happen is a *re-read* of the descriptor for
+draw 2.
+
+That is the same freeze the b568-b572 series kept hitting from the other side, and it is now stated
+precisely: **within one arm the texture state is read once, at the first draw, and the second draw's
+loads change nothing.** Across arms it does update — b565 changed `mip[0]` per arm and the colour
+followed — so the freeze is per arm, not per boot.
+
+## 7.96 — b574 (pre-registered): re-arm the bind before the second draw
+
+The port already owns the mechanism for "make the SP re-read what it has cached": the bind with
+`CACHE | CACHEINVALID` in `SP_FS_CTRL0` (b556), which is what a mid-run program change uses
+(b533-35). b574 sets `gOP2FsFlipPending` immediately before draw 2, so draw 2's submission opens
+with the same bind the flip issues — the one b558 measured retiring 4/4 at eight ring offsets.
+
+Nothing else moves: the frame, the rungs, the two tables, `INDX 0/14`, `BASETABLEPTR` 224.
+
+| observation | meaning |
+|---|---|
+| left `0x8000ff00`, right `0xffff00ff` | the freeze was the program fetch: re-arming is the fix, and F5's mechanism is complete |
+| left stays `0xffff00ff` | the freeze is in the state store itself, not the fetch; the next variable is a second constant page for the second draw (b565's "a SECOND allocation" trick, applied to the state's source) |
+| the `b558 FLIP BIND` line fires twice per arm | the instrument that says the re-arm actually happened — without it a null is unreadable |
+
+## 7.97 — b574: the re-armed bind retired 61 times and the read never moved
+
+b574 armed `gOP2FsFlipPending` immediately before draw 2, so draw 2's submission opens with the
+`CACHE | CACHEINVALID` bind that b556 measured as the port's way of forcing the SP to re-read a
+program it has cached.
+
+**The instrument fired.** `grep -c "b558 FLIP BIND"` = **61** — the flip's own bind plus one per
+overlap arm (60). The re-arm ran on every arm, at 101 dwords, `fences 4/4`, `wrap 0`, exactly the
+shape b537/b539/b552 measured retiring. So the null is not "the packet never went out".
+
+**The frame did not move.** All 60 arms, read back from the target:
+
+```
+b574 REGIONS box 64 r0 c0=0xffff00ff c31=0xffff00ff c32=0xffff00ff c63=0xffff00ff
+   r63 c0=0xffff00ff | blend 1 overlap 1 scissor 0 mip0 0x91b39000 mipb 0x91b3c000 mipindx 0/14
+```
+
+and grouped over the whole capture: 60 lines, every one of them `0xffff00ff` at `c0`, `c31`, `c32`,
+`c63` and `r63 c0`. (`blend` 1 in 30, `blend` 0 in 30; `scissor` 32 in 15, 0 in 45 — the rungs
+b570 introduced, unchanged.)
+
+**The draw-2 landing is not the question any more, and this boot settles it with a reader.** The
+per-draw line for the arm draws — a different line from the 121 the plugin's own draws emit — reads
+
+```
+draw id 2 ... changed 2048/4096 box r0-63 c0-31 outside 0 first 0xffff00ff
+```
+
+in **16** draws. 2048 dwords is the left half, `c0-31` is the left half, and `first` is dword 0 of
+the box, which is *in* the left half. So draw 2 changed the left half from the `0xa5a5a5a5` pre-fill
+to `0xffff00ff`: it produced fragments, and the colour it produced is page B's.
+
+That closes the last alternative reading of b573. "Both draws read page B" is not "draw 1 painted
+everything and draw 2 did nothing" — draw 1 is clipped to `x >= 32` in 15 arms and the left half is
+still magenta in those arms, so the magenta on the left was written by draw 2.
+
+**What this rules out.** The freeze is not the program fetch. The bind that re-reads the program
+ran, retired, and left the texture read exactly where it was. `SP_FS_CTRL0`'s cache invalidation
+reaches the instruction store; it does not reach whatever holds the texture descriptor.
+
+## 7.98 — b575 (pre-registered): does *any* descriptor field reach the second draw?
+
+b573 varied `TEX_CONST_2.INDX` and b574 re-bound the program. Both nulls. There are two shapes left,
+and they predict different next mechanisms, so b575 separates them with one field:
+
+* **the descriptor load is one-shot** — the second draw's `SB_FRAG_TEX` / `ST_CONSTANTS` load is
+  accepted and ignored, and no field of it can ever differ between two draws;
+* **`INDX` specifically is not the selector** — the descriptor *does* reach the second draw, and the
+  field b573 moved simply is not the one that picks the mip table slot.
+
+The probe is `TEX_CONST_0.SWIZ_X = A3XX_TEX_ZERO (4)`. It is a descriptor field, it is in the same
+four dwords as `INDX`, and it changes the sampled colour without touching the mip table, the
+`BASETABLEPTR` or the page:
+
+| | draw 1 | draw 2 |
+|---|---|---|
+| page | B (`0xffff00ff`) | **B** — the same page |
+| `INDX` | 14 | **14** — the same slot |
+| `SWIZ_X` | identity (0) | **ZERO (4)** |
+| scissor | `x >= 32` | `x < 32` |
+
+Both draws sample the *same texel*, so the mip table is not a variable at all. The two halves of one
+frame are therefore the same draw differing by one descriptor field, and the right half is the
+control: it must stay `0xffff00ff`.
+
+The prediction is computed from the byte order this project measured, not typed. Page B's texel is
+`0xffff00ff`, i.e. byte 0 = `ff` (B), byte 1 = `00` (G), byte 2 = `ff` (R), byte 3 = `ff` (A)
+(`0xffff0000` is RED because byte 2 is). Zeroing the first output channel removes one of the two
+`ff` bytes:
+
+| observation | meaning |
+|---|---|
+| left `0xffff0000` | `SWIZ_X` names byte 0 (B): the descriptor reaches draw 2, so `INDX` is simply not the selector and the next variable is the field that is |
+| left `0xff0000ff` | `SWIZ_X` names byte 2 (R): same conclusion, different channel mapping |
+| left still `0xffff00ff` | the `SB_FRAG_TEX`/`ST_CONSTANTS` load is one-shot: no descriptor field can differ between two draws, and the next variable is the transport (the reference's `SS_DIRECT` for this block, the one substitution this port made) |
+
+Both positive rows are one conclusion, so the verdict accepts the set `{0xffff0000, 0xff0000ff}` and
+prints whatever it got — a four-value prediction is a set of allowed values, not four at once.
+
+Two other things move, and both are instruments rather than variables:
+
+* the flip re-arm of b574 is **removed**, so `b558 FLIP BIND` must appear exactly **once** — the
+  preflight asserts the count, which is how a removed mechanism is proved removed;
+* the blend rung is off for the whole run (`A306_BLEND_ARM` past the last arm), because a zeroed
+  swizzle may zero alpha and an alpha-dependent mix would make the left half depend on two things.
+
+## 7.99 — b575: the descriptor load is ONE-SHOT
+
+b575 asked the first of the two remaining questions on its own: **does a descriptor written for draw
+2 reach the fetch that draw 2 performs?** Both draws sample page B at `INDX 14`, so the mip table,
+the `BASETABLEPTR` and the page are not variables; the only difference between the two halves of a
+frame is `TEX_CONST_0.SWIZ_X = A3XX_TEX_ZERO` on draw 2. Draw 1 is clipped to `x >= 32`, so the left
+half is draw 2's output and the right half is the control.
+
+```
+b575 REGIONS box 64 c0=0xffff00ff c31=0xffff00ff c32=0xffff00ff
+   desc 0x4cc068c0 SWIZ-PAGE mip0 0x91b39000 mipb 0x91b3a000 indx 14      x56
+b575 REGIONS box 64 c0=0x00000000 c31=0x00000000 c32=0x00000000
+   desc 0x4cc068c0 SWIZ-PAGE mip0 0x91b39000 mipb 0x91b3a000 indx 14      x4
+```
+
+**The writer is proved.** `desc` is the dword read back out of the constant page at `const+264`
+after draw 2's `drawPrepare`, and `want` is `TEX_CONST_0` recomputed field by field from a3xx.xml
+with `SWIZ_X = A3XX_TEX_ZERO`:
+
+```
+TILE_MODE 0 | SRGB 0 | SWIZ_X 4<<4 | SWIZ_Y 1<<7 | SWIZ_Z 2<<10 | SWIZ_W 3<<13
+| MIPLVLS 0 | MSAATEX 0 | FMT 0x33<<22 | NOCONVERT 0 | TYPE 2D 1<<30  =  0x4cc068c0
+```
+
+All 60 lines read `0x4cc068c0` and all 60 are flagged `SWIZ-PAGE`. So the probe was in the page, the
+page was flushed (`op2_flush_dcache` at the end of `drawPrepare`), and the submission that drew
+carried a `CP_LOAD_STATE` naming it.
+
+**The reader did not move.** 56 of 60 frames are `0xffff00ff` at `c0`, `c31`, `c32` — the left half
+and the right half are the same colour. The other 4 are `0x00000000` on both halves: those are arms
+where draw 1 did not land either, so they are blank frames and not a statement about the descriptor.
+The verdict's control (right half `0xffff00ff` in every frame that drew) holds, so the left half is
+draw 2's own output and it is the unswizzled texel.
+
+Draw 2 also landed: `changed 2048/4096 box r0-63 c0-31 first 0xffff00ff` on the overlap arms, i.e.
+2048 dwords of the left half rewritten from the pre-fill to page B's magenta.
+
+**So `SB_FRAG_TEX` / `ST_CONSTANTS` is loaded once and never re-read inside an arm.** b573 moved
+`INDX`, b574 re-bound the program, b575 moved `SWIZ_X` — three different fields and one whole
+re-fetch mechanism, and the second draw's fetch is the first draw's state every time. The block is
+not merely refusing `INDX`; it is refusing the block.
+
+Two things this rules out that were still live:
+
+* it is not the *field* — b575's field changes the colour through the sampler's own channel mapping
+  and touches nothing the mip table owns;
+* it is not the *writer* — the page is proved to hold the probe, so a null here is about the part.
+
+The remaining difference from the reference is the **transport**. `fd3_emit.c:171-228` emits this
+exact block with `SS_DIRECT` — the descriptors ride in the ring — and it works on this silicon.
+This port substitutes `SS_INDIRECT` for every one of the three texture loads, on b420's measurement
+that `SS_DIRECT` does not deliver in the submission that draws. b420 measured that for the FS
+*constants* block; nobody has measured it for `SB_FRAG_TEX`.
+
+## 7.100 — b576 (pre-registered): the transport, as a rung, not as a leap
+
+b575's null is about the block, so the next variable is how the block is delivered. b576 keeps
+b575's frame exactly — both draws page B at `INDX 14`, draw 2 with `SWIZ_X = ZERO`, draw 1 clipped to
+`x >= 32` — and moves only the transport of the sampler and descriptor loads:
+
+| arms | sampler + descriptor | mip table |
+|---|---|---|
+| 61..90 | `SS_INDIRECT` (b575's own, the control) | `SS_INDIRECT` |
+| 91..120 | **`SS_DIRECT`** — the four descriptor dwords ride in the ring | `SS_INDIRECT` |
+
+The mip table stays indirect in both rungs: it is the one load whose content is invariant across
+draws, so it is not a variable, and changing it would make a null unreadable.
+
+A rung rather than a whole boot because the failure modes are not all the same colour, and the
+control is inside the frame:
+
+| right half (draw 1) | left half (draw 2) | meaning |
+|---|---|---|
+| `0xffff00ff` | `0xffff0000` / `0xff0000ff` | **`SS_DIRECT` DELIVERS PER DRAW.** The freeze was the transport, and F5's mechanism is complete: the descriptor is what carries the page |
+| `0xffff00ff` | `0xffff00ff` | `SS_DIRECT` delivers and is still one-shot, so the latch is downstream of the CP's own load — the state store itself, and the next variable is the `TPL1_TP_FS_TEX_OFFSET` write that this port issues on every draw and fd3 issues once |
+| **not magenta** | `0xffff00ff` | `SS_DIRECT` is **one draw late**: draw 1 of arm N used arm N-1's draw-2 descriptor, which is the swizzled one. Readable precisely because the probe is in the *draw-2* descriptor |
+| junk on both | junk on both | `SS_DIRECT` does not deliver for this block either, and the transport is dead on this part |
+
+The third row is why the probe is on draw 2 rather than on draw 1: a one-draw-late transport is
+invisible to a test whose two draws differ only in a field that is the same in both.
+
+`arm %u` is added to the REGIONS line. b575's four blank frames cannot be named from the capture --
+the line carries no arm number, and correlating 60 lines with 60 `ARM where` lines by position is an
+assumption about interleaving that the serial log does not support. A frame the verdict has to
+discard must be a frame the log can identify.
+
+## 7.101 — b576 run 1: inconclusive, and the runner said so itself
+
+The first b576 boot produced no measurement. Recording it as its own section rather than folding it
+into 7.101's result, because a boot that never armed the probe is not a null and must not be read as
+one.
+
+**What happened.** Flashed 19:04 (`Sending 'boot' OKAY`, `Writing 'boot' OKAY`, 11.602 s), 600 s
+capture. `/tmp/b576-live.log` stopped at 89,727 bytes and 1347 lines and froze at 19:05:13.
+
+**The last line is cut mid-token.** The file ends:
+
+```
+OP2 RPM: Sending msg 17 (set=0, rsc=0x616f6
+```
+
+`IOLog` emits whole formatted lines, so a kernel that *stopped printing* leaves a newline at the end.
+A cut inside a token means the byte stream was severed abruptly. That is all it means — see the
+correction below, because I first read it as proof of a host-side fault and it is not.
+
+**CORRECTION — the mid-token cut does not name the side that cut it.** My first reading was "bytes
+lost between device and host, so the capture dropped and the kernel kept running". The capture's own
+bookkeeping refutes it, and `m2-capture.py` had been printing the answer all along:
+
+- `m2-capture.py:93` breaks a session after 90 s of silence once it has seen bytes, then reopens the
+  port and writes a second `##### SESSION n #####` marker (`:70`).
+- Run 1's log contains **exactly one** `##### SESSION` marker, at 19:04:44. The good b575 log also
+  contains exactly one — because it never went silent. So run 1 broke at ~19:06:43 and then found
+  **no port to reopen** for the remaining ~7.5 minutes.
+- The runner printed `    /tmp/b576-live.log: 89727 bytes` *after* the capture returned, so
+  `m2-capture` ran its full 600 s and exited normally. The reader did not die.
+- At 19:19 there is no `/dev/cu.usbmodem*` and `system_profiler SPUSBDataType` lists no USB device.
+
+So the device **left the USB bus** at 19:05:13 and never re-enumerated. That is a device-side event,
+not a host-side one. Whether the kernel panicked without printing, was reset by the watchdog, or
+powered off, this log cannot say — and it does not need to, because no b576 code had run.
+
+**The rule this replaces.** "A truncated last line is evidence about the transport, not about the
+device" is wrong as stated: an abrupt reset truncates mid-token exactly as a dropped reader does. The
+two are separated by *bookkeeping*, not by the shape of the tail — the SESSION markers say whether
+the reader reopened, and the USB enumeration says whether the device is still there. Use those; the
+tail shape alone decides nothing.
+
+Supporting facts, all consistent:
+
+- one `Cmdline:` and one `boot-args` line — no panic-reboot; `panic|Debugger called` matches 0;
+- line 352 is `stage A complete, service published as OP2GPU` in **both** b575 and b576, so the boot
+  reached the same point on the same path;
+- b576 stalled at line 1347; b575's first arm-loop marker is line 1916. The loop had not started.
+
+**Nothing b576 changed had run.** Zero `b576` markers of any kind: `FS SAMPLER`, `OVERLAP ON`,
+`TRANSPORT` and `REGIONS` all never fired. `gOP2C3DescSwiz` is initialised to 0, so
+`drawPrepare`'s `d[0] = A306_TEXCONST0 | gOP2C3DescSwiz` is byte-identical to b575 until the overlap
+arms begin; and the `SS_DIRECT` branch is only reachable from arm 91. This boot cannot have been
+broken by the b576 change, and it cannot be cited against it.
+
+**The runner refused it, which is the point.** This is the b575 defect (four blank arms folded into
+the control set) fixed and then exercised on a real capture:
+
+```
+!! the overlap never armed -- every frame is one draw and the
+   probe was never run. NOTHING below is a result.
+!! the transport never switched: both rungs used the same
+   transport and this boot cannot separate them.
+```
+
+`(A)` reported all three transitions NEVER FIRED, `(B)` the flip bind 0, `(C)` 0 REGIONS lines
+parsed, `(D)` no frames. A silent boot produced a refusal, not an H1.
+
+**Same family as b556 (580 s), b557 (700 s), b558 (400 s), b559 (40 s)** — intermittent console
+silence, no panic. b570–b575 and b565/b566 did not hit it, so it is not a regression introduced by
+this round.
+
+**Re-run.** `tools/b576-run.sh:259` does `rm -f /tmp/${TAG}-live.log`, so run 1 was copied to
+`/tmp/b576-live-run1.log` before run 2 was launched with `TAG=b576r2`. No grep in the runner reads
+`TAG` (only the three log-path lines do), so the tag separates the files without touching the
+verdict. The image is unchanged — `sha256 e114c816…`, 10,799,104 bytes — so the re-run is a
+capture, not a rebuild.
+
+## 7.102 — b576: the transport is NOT the difference, and the freeze is in the state store
+
+Run 2 (run 1 is §7.101 — inconclusive). Image `out/b576-b1.img`, `sha256 e114c816…`, capture
+`/tmp/b576r2-live.log` (519,678 B), 0 panic, 0 `abort()`.
+
+### The rungs fired, and the boot is internally sound
+
+```
+(A) FS SAMPLER fired at arm draw 1 | OVERLAP ON at arm draw 61 | TRANSPORT SS_DIRECT at arm draw 91
+(B) b558 FLIP BIND fired 1 time(s) at arm draws [1]  -- the re-arm is GONE
+(C) 60 REGIONS parsed, desc 0x4cc068c0 == want, SWIZ-PAGE on 60/60, indx 14
+    rung split: 30 lines tr 0, 30 lines tr 1
+(E) c0 == c31 in 56/56 drawn frames
+```
+
+Blank frames 67, 82 (rung 0) and 97, 112 (rung 1) — **two per rung**, so the blanks are not a
+transport artifact. 56 drawn frames = 28 + 28.
+
+**Draw 2 provably landed on the left half**: `changed 2048/4096 box r0-63 c0-31` on 120 lines (60
+two-draw arms × 2 log lines each), `outside 0`. The test is not vacuous in the "nothing drew" sense.
+
+### The answer, and it is branch 2 of four
+
+| rung | arms | frames | left | right |
+|---|---|---|---|---|
+| 0 — `SS_INDIRECT` (control) | 61–90 | 28 | `0xffff00ff` | `0xffff00ff` |
+| 1 — `SS_DIRECT` | 91–120 | 28 | `0xffff00ff` | `0xffff00ff` |
+
+**`SS_DIRECT` delivers and is still one-shot.** Rung 0 reproduces b575's null exactly, so the control
+is inside this boot; rung 1 moves the transport and nothing moves with it. The reference's transport
+is therefore *not* why fd3 works, and b420's "SS_DIRECT does not deliver" is irrelevant here — this
+block is refused in both forms. The latch is downstream of the CP's own load: the state store itself.
+
+### The caveat that decides how much this boot is worth
+
+**`SWIZ_X`'s effect on the sampled colour has never been measured in this project.** §7.98 introduced
+it as "the probe" and §7.98's table lists the expected colours as *predictions*. So strictly, b576's
+two rungs are both magenta and cannot separate "the descriptor does not reach draw 2" from "`SWIZ_X`
+is an inert field" — if it is inert, both rungs would be magenta whatever the transport did.
+
+b576 is not alone in this, and that is what saves the conclusion: **b573's probe was `INDX`**, a field
+whose effect *is* established — it selected slot 14 for draw 1 in that same boot (all 121 draws read
+page B, not page A at slot 0). Draw 2's `INDX = 0` still read slot 14. That null does not depend on a
+predicted field, so the "the descriptor is not re-read" conclusion stands on b573; b576 adds that the
+transport is not the reason.
+
+### The asymmetry this boot exposed, which reframes the whole wall
+
+b565 changed `mip[0]` from page A to page B **mid-boot**, at draw 91, with no program change and no
+bind re-arm, and the colour followed white → magenta. So a texture-related field **does** reach a
+later draw. Why does that one work and `INDX`/`SWIZ_X` not?
+
+- the **mip table** is a *memory structure* the TPL1 reads through `BASETABLEPTR` — content written
+  into the constant page is seen on the next fetch, which is exactly b565;
+- the **`TEX_CONST` descriptor** is a *latched register file* — loaded once and not re-latched by
+  anything this port issues.
+
+And "per submission" cannot explain it: `drawInto()` builds the stream with `op2_c3_sysmem_stream_d`
+and then kicks it through `op2_c3_sysmem_run` with four fences, so **draw 1 and draw 2 are already
+two separate submissions**, each with its own `op2_c3_tex_state()` load. The latch is not the
+submission boundary.
+
+### What follows
+
+Stop fighting the latch. The page can be carried on the path b565 measured as live — the **mip
+table** — and F5 test 3b does not need the descriptor to refresh at all. §7.103.
+
+## 7.103 — b577 (pre-registered): carry the page on the path that is measured live
+
+### What b576 left
+
+The descriptor is a latched register file. `INDX` (b573), `SWIZ_X` (b575) and the transport (b576)
+all fail to reach a second draw, and `drawInto()` kicks and waits per draw, so the latch is not the
+submission boundary. Meanwhile b565 moved `mip[0]` from page A to page B at draw 91 of the same boot
+and the colour followed white → magenta. **A memory structure is live; a latched register is not.**
+
+So b577 stops trying to refresh the descriptor. It moves the page onto the mip table and pins the
+descriptor so that it cannot be a variable.
+
+### One change, and the descriptor is deliberately frozen
+
+| | b576 | b577 |
+|---|---|---|
+| `TEX_CONST_2.INDX` | 0 on draw 2, 14 on draw 1 | **14 on both draws** |
+| `TEX_CONST_0.SWIZ_X` | ZERO on draw 2 | **identity on both draws** |
+| slot 14's `mip[0]` | page B on both draws | **page B on draw 1, page A on draw 2** |
+| transport | indirect → direct at 91 | indirect, always |
+
+The descriptor is now **byte-identical on both draws of every arm**, which is the point: if the left
+half changes colour, the only thing that can have changed it is the table content. The `SWIZ_X` probe
+is removed rather than kept — b576 could not separate "does not reach" from "inert", and an unmeasured
+field in a boot that needs one variable is a liability.
+
+### The frame, and why draw 1 now paints the whole box
+
+`b570`–`b576` clipped draw 1 to `x >= 32`. That was right while the question was "does the descriptor
+reach draw 2", and wrong for this one: F5 test 3b needs draw 2 to composite **over draw 1**, so the
+destination under draw 2 must be draw 1's output and not the `0xa5a5a5a5` pre-fill. Draw 1 therefore
+paints the whole box; draw 2 still paints `x < 32` only, so the right half remains draw 1's own
+output — the frame carries its own control.
+
+### The rungs and the predictions
+
+| rung | arms | draw 1 | draw 2 | right half | left half |
+|---|---|---|---|---|---|
+| 0 | 1–60 | page B, whole box | — | `0xffff00ff` | `0xffff00ff` |
+| 1 | 61–90 | page B, whole box | page A, `x<32`, **no blend** | `0xffff00ff` | `0x8000ff00` |
+| 2 | 91–120 | page B, whole box | page A, `x<32`, **blend** | `0xffff00ff` | `0x??7f807f` |
+
+Page A's (4,8) texel is `0x8000ff00` — green at alpha `0x80` — and page B's is `0xffff00ff`, opaque
+magenta, both measured in b565. The blend is computed per channel, not typed: with `src_alpha =
+128/255` over magenta, `R = B = 255·(127/255) = 127 = 0x7f` and `G = 255·(128/255) = 128 = 0x80`, and
+both terms are exact because 255 divides, so the RGB cannot depend on the RB's rounding. Alpha is not
+exact (`128²/255²` does not land on an 8-bit boundary) and the verdict masks it.
+
+### The four outcomes
+
+| right | left rung 1 | left rung 2 | meaning |
+|---|---|---|---|
+| magenta | `0x8000ff00` | `0x7f807f` | **THE TABLE IS LIVE AND F5 TEST 3b PASSES** — the overlap is the mix, not the last quad. The freeze is a descriptor problem, not a texture-state problem, and it is now a *rendering-correctness* issue rather than a blocker |
+| magenta | `0x8000ff00` | `0x8000ff00` | the table is live and the blend did not take in this frame — which b566's `0x92929292` says is not what the RB does, so this would point at the frame rather than the part |
+| magenta | `0xffff00ff` | `0xffff00ff` | the table is **also** latched within an arm: the whole texture state is per-arm, not per-field, and the next variable is what an arm boundary does that a draw boundary does not |
+| **green** | — | — | the table is **one draw late**: draw 1 of arm N used arm N−1's draw-2 table. Readable only because the control is draw 1's |
+
+The fourth row is why the right half is printed: a table that lags one draw leaves the *control*
+green, and a test that only looked at the left half would read it as a pass.
+
+### What b577 does not test
+
+Whether the descriptor can be made to refresh. That question stays open and is now clearly separable:
+it matters for programs that change a texture's *format* or *swizzle* mid-frame, not for choosing
+which texture to sample.
+
+## 7.104 — b577: the mip table is latched within an arm too — the freeze is the ARM
+
+Image `out/b577-b1.img`, `sha256 611a7f98…`, capture `/tmp/b577-live.log` (1,088,767 B), 0 panic.
+
+### The writer did exactly what the boot asked
+
+```
+(A) FS SAMPLER 1 | OVERLAP ON 61 | BLEND ON 91        (B) FLIP BIND 1 time, at arm draw 1
+(C) 60 REGIONS: desc 0x4cc06880 IDENTITY 60/60
+    slot 14 on draw 1 == page B 0x91b3b000 on 60/60
+    slot 14 on draw 2 == page A 0x91b3a000 on 60/60
+(D) single draw, arms 1..60: 111/111 frames 0xffff00ff
+(E) c0 == c31 in 56/56 drawn frames
+```
+
+The page pair is the mechanism, and both sides of it were **written and read back against the
+addresses the log itself declares** — page A from `b561 TEX page`, page B from `b577 FS SAMPLER`, 60/60
+each. The descriptor was pinned (`IDENTITY` on every line), so it cannot have been a variable.
+
+**The cache-coherency alternative is excluded.** `drawPrepare()` flushes `gOP2ConstVirt` at line 6147,
+after the descriptor and table writes at 6063–6100, on every draw. The CP was not reading a stale
+cache line.
+
+### The answer
+
+| rung | arms | frames | left | right |
+|---|---|---|---|---|
+| 0 — no blend | 61–90 | 28 | `0xffff00ff` | `0xffff00ff` |
+| 1 — blend | 91–120 | 28 | `0xffff00ff` | `0xffff00ff` |
+
+**THE MIP TABLE IS LATCHED WITHIN AN ARM TOO.** Slot 14 pointed at page A for draw 2 and draw 2 still
+sampled page B. So the freeze is not the field (`INDX`, `SWIZ_X`), not the transport (`SS_DIRECT`), and
+not "table versus descriptor": **the whole texture state is captured once per arm.**
+
+No-draw arms, named and excluded: 67 and 82 (`0x00000000`), 97 and 112 (`0xa5a5a5a5` — the pre-fill
+survived, so both draws were lost). Four of a hundred and twenty, in both rungs.
+
+### This is now one statement covering b565
+
+b565 changed `mip[0]` at draw 91 and the colour followed; b577 changes the same entry for draw 2 of an
+arm and it does not. The two are consistent only if the state is read **at the first draw of each arm**
+— which is exactly what §7.95 concluded from the descriptor side, now established for the table as
+well. What an arm boundary does that a draw boundary does not is **still unknown**, and it is the only
+open question left: both are `drawInto()` submissions with their own `op2_c3_tex_state()` load and
+their own four fences.
+
+### A verdict defect, found and fixed without re-flashing
+
+The first pass refused a correct boot: its single-draw scan matched **every** `c0-63` draw in the
+capture, including the three F4b control draws at `0x80808080` and the eight `0x00000000` lines of the
+blank arms, and reported `111/121` with `control_ok` false. The arm draws start at the FS SAMPLER
+marker, so the slice is that marker; and a frame where neither draw landed is named and excluded
+rather than counted against the control (b575's defect, in a new place).
+
+Re-sliced from the same capture — **no re-flash** — the control is 111/111 and both rungs are the
+verdict above. The distinction the first pass blurred is the one that matters: a population error
+looks exactly like a broken boot.
+
+### Next: the composite across two arms
+
+If the state is per-arm, F5 test 3b is still reachable — draw 1 in arm N and draw 2 in arm N+1, with
+the pre-fill suppressed on the second arm so arm N's output survives as draw 2's destination. That is
+the same overlap, one arm later, and it needs no latch to be broken. §7.105.
+
+## 7.105 — b578 (pre-registered): the composite across an arm boundary
+
+### What b577 closed, and what it left
+
+The texture state is captured once per **arm**: b577 wrote slot 14 = page A for draw 2, with the
+descriptor byte-identical, and draw 2 still sampled page B. b565 moved the same entry **across arms**
+and the colour followed. So the state updates at an arm boundary and not inside one, and nothing this
+driver does differs between the two cases except which arm it is.
+
+b578 therefore stops trying to break the latch. It moves the composite **across the boundary**: one
+draw per arm, two arms per frame.
+
+| arm | pre-fill | draw | page |
+|---|---|---|---|
+| odd | whole box | draw 1: whole box | B — magenta `0xffff00ff` |
+| even, blend OFF | **left half only** | draw 2: `x < 32` | A — green `0x8000ff00` |
+| even, blend ON | **nothing** | draw 2: `x < 32` | A — green over magenta |
+
+### Why there are three pre-fill cases and not two
+
+If the even arm skipped the sentinel everywhere, two states would be **physically identical**: "the
+state is stale, so draw 2 repeated draw 1's colour" and "draw 2 never landed" would both leave the odd
+arm's magenta on the left half, and no colour test could separate them. Resetting the left half to the
+sentinel makes three states three colours:
+
+| left half | meaning |
+|---|---|
+| `0xa5a5a5a5` | draw 2 produced no fragments |
+| `0xffff00ff` | draw 2 landed and sampled **page B** — the state did **not** cross the boundary |
+| `0x8000ff00` | draw 2 landed and sampled **page A** — it **did** |
+
+The blend rung cannot have that sentinel, because its destination must be the other quad's output.
+That is why it is the second rung, and why its verdict is gated on the first one's answer rather than
+read on its own.
+
+### The rungs and the predictions
+
+| rung | arms | frames | left | right |
+|---|---|---|---|---|
+| 0 — no blend | 2–60 (even) | 30 | `0x8000ff00` | `0xffff00ff` |
+| 1 — blend | 62–120 (even) | 30 | `0x??7f807f` | `0xffff00ff` |
+
+The right half is the odd arm's own output, never repainted — the control, and the proof that the
+surface persisted across the boundary. The mix is computed per channel (`R = B = 0x7f`, `G = 0x80`,
+alpha masked), as in §7.103.
+
+### The answers
+
+- rung 0 `0x8000ff00` **and** rung 1 `0x7f807f` → **F5 TEST 3b PASSES.** Two quads, one offset, the
+  overlap is the blend and not the last quad, with the composite carried across an arm boundary
+  because the state is per-arm.
+- rung 0 `0xffff00ff` → the state does **not** cross the boundary either, which contradicts b565 and
+  has to be re-examined against it. Rung 1 is then refused rather than reported as a blend finding.
+- rung 0 `0xa5a5a5a5` → draw 2 produced no fragments; the page was never sampled.
+- rung 1 `0x8000ff00` → the page moved and the blend did not take — a frame finding, since b566
+  measured the RB reading its destination.
+
+### What this boot does not test
+
+Whether the latch can be broken. That remains open and is now a *rendering-correctness* question
+(texture format or swizzle changing mid-frame), not a blocker for the overlap composite.
+
+## 7.106 — b578: F5 test 3b passes — the overlap is the blend, carried across an arm boundary
+
+Image `out/b578-b1.img`, `sha256 26a94d12…`. Capture `/tmp/b578r2-live.log`, 1,114,367 B. Run 1 was
+killed by hand at 4m22s (33,023 B, preserved as `/tmp/b578-live-run1.log`) and is not a result; the
+run below is the second capture of the same image.
+
+### The writer, before any colour is believed
+
+| check | result |
+|---|---|
+| `b578 REGIONS` lines parsed | 60 |
+| descriptor `0x4cc06880` recomputed field by field, `SWIZ_X = IDENTITY` | IDENTITY on **60/60** |
+| odd arm slot 14 == page B `0x91b79000` | **59/59** |
+| even arm slot 14 == page A `0x91b78000` | **60/60** |
+
+The one line that does not carry a page is arm 2, whose value is `0x00000000` — its odd arm is arm 1,
+and arm 1 runs the single-draw path, so there was no previous value to carry. That is the design, not
+a miss; it is named here rather than folded into the denominator.
+
+Transitions fired where the rungs put them: `FS SAMPLER` at arm draw 1, `OVERLAP ON` at 2,
+`PAIR BLEND ON` at 62. The flip bind fired **once**, at arm draw 1 — b574's per-arm re-arm is gone
+from this image, so the one-shot flag is no longer being asked to serve a second transition.
+
+### The frame
+
+Odd arms paint the whole box from page B: **112/112 frames read `0xffff00ff`**. That is the control,
+and it holds on every frame in the capture that has a colour at all.
+
+| rung | pairs | frames | left | right |
+|---|---|---|---|---|
+| 0 — no blend | 1–30 | 26 | `0x8000ff00` ×26 | `0xffff00ff` ×26 |
+| 1 — blend | 31–60 | 28 | `0xbf7f807f` ×26, `0xffff00ff` ×2 | `0xffff00ff` ×28 |
+
+**Rung 0 answers the latch question.** The left half is page A's green, and only draw 2's own mip table
+named page A. The state crosses the arm boundary. b577's within-arm latch is therefore an **arm**
+boundary and not a draw boundary — the same statement b565 made from the other direction.
+
+**Rung 1 is F5 test 3b.** `0xbf7f807f` is the mix, computed per channel over the odd arm's magenta with
+`src_alpha = 128/255`:
+
+- `R = B = 255·(127/255) = 127 = 0x7f`
+- `G = 255·(128/255) = 128 = 0x80`
+
+Both terms are exact, so RGB cannot depend on the RB's rounding. The observed `0xbf` in the alpha byte
+was expected to be unreadable and is not: `0.5·0x80 + 0.5·0xff = 191.5 → 0xbf` is the **same**
+`SRC_ALPHA` factor applied to the alpha channel, which is what §7.83 read out of
+`MRT0.BLEND_CONTROL = 0x27060706` — the same enum on both pairs. The comparison still masks alpha, but
+the value corroborates b566's register read instead of being a loose end.
+
+Two quads, one offset, and the overlap is the blend — not the last quad — with the composite carried
+across an arm boundary because the texture state is captured once per arm.
+
+### The frames that are not evidence, named
+
+- **Damaged pairs — 8, 22, 38, 52, 68, 98.** One half has no colour (`0x00000000`), so neither the page
+  nor the blend can be read from that pair. Four of them fall in rung 0 (hence 26 of 30), two in rung 1
+  (hence 28 of 30). Excluded, and explicitly **not** a null about the part.
+- **Magenta in rung 1 — arms 82, 112.** Left half `0xffff00ff`, i.e. draw 2 produced no fragments.
+  These are counted and printed, and the rung's verdict is **count-based** (`26 mix, 0 raw green,
+  2 magenta, 0 other`) rather than colour-only, because with the sentinel suppressed on the blend rung a
+  lost draw 2 and a stale state leave the same colour. Rung 0 already excluded staleness, which is why
+  the pair of rungs is read together and not on its own.
+- **`0x40008000` on the left of arms 68 and 98** — green over **black**, i.e. the odd arm never drew.
+  Both are already excluded as damaged pairs; recorded so the value is not mistaken for a blend result.
+
+### The panel agrees
+
+The user's own read of the device during the capture — "gray pink rectangles" — matches the surface
+this verdict describes: the sentinel `0xa5a5a5a5` showing as gray where no draw landed, and page B's
+magenta everywhere the odd arm painted. Per §7.50a the panel and the reader are separate witnesses, and
+here they do not disagree.
+
+### Two verdict defects, both fixed without re-flashing
+
+1. Arm 2's `mipb0 = 0x00000000` was being counted as a page mismatch. It is now exempted **and named**
+   with its reason, rather than the denominator being quietly widened.
+2. Damaged pairs were folded into the control, which let a frame where neither draw landed count against
+   a correct boot. They are now separated, with both halves printed.
+
+Neither needed a re-flash: the capture already contained the answer, and both defects were in the
+reading of it. That is the second boot in a row (§7.104) where the instrument, not the part, was wrong.
+
+### What this closes, and what it does not
+
+**Closed:** F5 test 3b. All three mechanisms are now measured on the device — geometry follows the
+vertex data at a new address (§7.73), mip[0] selects the texel (§7.81), and the RB reads its
+destination and blends (§7.83, §7.106). The composite across an arm boundary is the arithmetic, not
+the last quad.
+
+**Not closed:** the within-arm latch. It no longer blocks the overlap, but it is a rendering-correctness
+question in its own right — a title screen that changes texture format or swizzle between draws inside
+one frame will not see the change. The mechanism this port now relies on is "one texture state per
+arm", and a frame that needs two is a frame this driver will draw wrong.
+
+## 7.107 — b579 (pre-registered): F5 test 4, two names and one frame
+
+### What is left of F5
+
+F5 names four tests. Three are closed: geometry (b560), the texel (b565), the blend (b578). The fourth
+is *two names in one commit and one frame carries two different results* — the only one that asks about
+**program selection** rather than data, and the one whose mechanism F4b-2a left open. §7.19 says it
+plainly: what is proved is the refusal by name and the selection logic; what is not is *that a program
+placed by the name runs*.
+
+b558 came close and does not close it. Its flip was the **vertex** stage, and its own readback
+(`SP_FS_CTRL_REG0 0x05340412`, BUFFER) says the fragment stage never moved all boot. So the FS has
+never been switched mid-run in a way that worked, and this port has been running one fragment program
+since b396.
+
+### The two names, and why these two
+
+Both programs already exist and both colours are already measured — nothing here is a guess, which is
+the rule that cost b560 a boot.
+
+| program | length | what it reads | colour |
+|---|---|---|---|
+| `kIr3SamTex` | 10 dwords | TPL1, the texel at the UV | `0xffff00ff` — page B's (4,8) magenta (§7.81) |
+| `kIr3FsProbe` | 10 dwords | constants only, no sampler | `0xffbfffff` |
+
+`kIr3FsProbe` is `r0.x = 1.0, r0.y = 1.0, r0.z = c0.z, r0.w = c1.x`. With `kFsConst` c0 =
+`(0.25, 0.5, 0.75, 1.0)` and c1.x = 1.0, and the measured mapping `r0.x -> B, r0.y -> G, r0.z -> R,
+r0.w -> A`, that is `A = 0xff, R = 0xbf, G = 0xff, B = 0xff` = **`0xffbfffff`**. `c0.z = 0.75 -> 0xbf`
+is not a fresh prediction either: b542 moved c0.z and read `0xbf` back.
+
+The two colours differ in **both** the mechanism that produces them and the bytes that are compared, so
+a half that changes colour can only have changed because the *program* changed. The texture page, the
+slot, the descriptor and the geometry stay fixed for the whole boot.
+
+### The frame
+
+Blend is **off** for this boot: F5 test 4 is about names, not compositing, and a blend would turn two
+colours into a third and make the comparison a computation instead of an identity. Each arm constructs
+its own half and touches nothing else, so neither arm can erase the other's result.
+
+| arm | pre-fill | program | draw | predicted |
+|---|---|---|---|---|
+| odd | `x >= 32` | `kIr3SamTex` | `x >= 32` | `0xffff00ff` |
+| even | `x < 32` | `kIr3FsProbe` | `x < 32` | `0xffbfffff` |
+
+One frame therefore carries `0xffbfffff` on the left and `0xffff00ff` on the right. The pre-fill is
+still there, for the reason b578 established: without it, "the draw produced no fragments" and "the
+program did not change" are the same colour. Here it is the sentinel `0xa5a5a5a5`, and it gives a third
+state for free.
+
+### The mechanism, and what makes it different from b574's failure
+
+b574 re-armed the bind before every arm and moved nothing — because it was re-arming the **texture**
+state, which is latched for the arm. The program is a different object: it lives at an address the bind
+declares, and b558 measured that write-page + flush + re-arm + draw *does* change which program the
+vertex stage executes.
+
+So the arm tick does what the b558 flip does, once per arm, with a **counter** and not a flag: a
+one-shot flag cannot serve two transitions (§7.70's b563), and this boot needs 60 of them. The
+instrument must count the re-arms and compare the address the bind declares against the address the
+program was written to — the b562 rule, which b577's writer check also used.
+
+### The answers
+
+- left `0xffbfffff` **and** right `0xffff00ff` → **F5 test 4 PASSES**, on the half it can be asked
+  here. The name selects, per arm, and one frame carries two results from two programs.
+- left = right = `0xffff00ff` → the FS program does not change across the arm boundary. That
+  contradicts nothing measured, and it would make the fragment program one-per-boot: a real constraint,
+  and the reason the F4b-2a question stayed open for so long.
+- left = right = `0xffbfffff` → both halves ran the probe. Either the odd arm drew after its program was
+  replaced, or the write reaches a page both arms read. Not a selection finding.
+- left `0xa5a5a5a5` → draw 2 produced no fragments; the program was never executed.
+
+### What this boot does not test, stated before the flash
+
+**"One commit."** This port's submission is structurally one draw: `op2_c3_sysmem_stream_d` takes a
+single index count and a single target, and `drawInto()` kicks and fences per call. So a frame here is
+two arms, two submissions, and this boot proves *two names, one frame, two results* — not two draws
+inside one ring submission. That half needs the stream builder to emit two draws, which is a
+restructuring rather than a rung, and it is a **performance** property, not a correctness one: a
+compositor that draws each layer in its own submission is slower and still right.
+
+The per-arm latch from §7.106 is not tested either, and is now the constraint that matters most: this
+port can change the texture state between arms and not within one, so a frame needing two texture
+states is two arms by construction.
+
+### The instrument, proved before the flash
+
+Image `out/b579-b1.img`, `sha256 58fa8f81b477a709…`. The change is small on purpose: b578's arm
+machine already alternates the pre-fill and the draw per arm, so this boot varies **one thing** — the
+40 bytes of program on the FS's own page — and pins everything else. `gOP2TexB` is forced true on both
+arms, so the page, the slot and the descriptor are constants of the boot; `gOP2BlendOn` is forced false,
+so no third colour can appear. `gOP2BlendSaid` is deleted with the rung it announced, because a
+one-shot with no writer is not a mechanism (§7.70).
+
+The transition is a **state variable compared against the arm's want** (`gOP2C3Prog`), not a flag: b563's
+rule. A program already in the page is not rewritten; a change always re-arms the bind and counts itself.
+
+Proved both ways before anything was flashed:
+
+- preflight on `b579-b1.img` → passes, naming every required string; on `b578-b1.img` → **refused** on
+  four counts (missing `b579 PROG`, still carrying `b578 REGIONS`, `b578 PAIR BLEND ON`, `mipb0`).
+- the verdict on six fixtures, one per branch: pass → `F5 TEST 4 PASSES`; no swap → *the program does
+  not change across the boundary*; both halves the probe → *both halves ran the probe*; left half the
+  sentinel → *draw 2 produced no fragments*; a broken control rung → **the probe rung is refused
+  rather than reported**; a damaged pair → excluded and named.
+- the verdict on the real `b578` capture → `NO REGIONS line parsed ... NO VERDICT`.
+
+Waiting on fastboot. Capture 720 s.
+
+## 7.108 — b579: F5 test 4 passes — the name selects the fragment program
+
+Image `out/b579-b1.img` `sha256 58fa8f81…`. Capture `/tmp/b579-live.log`, 1,267,967 B, the full 720 s
+with one `##### SESSION` marker. The console did **not** go silent this boot — the intermittent fault
+of §7.70 did not recur, as in b565/b566/b578.
+
+### The writer, before any colour is believed
+
+| check | result |
+|---|---|
+| `b579 REGIONS` lines parsed | 60 |
+| descriptor `0x4cc06880` recomputed, `SWIZ_X = IDENTITY` | IDENTITY on **60/60** |
+| `b579 PROG` writes | **59**, first at arm draw 62, last at 120 |
+| `b558 FLIP BIND` | **60** — the boot's own at arm 1, then one per write |
+
+59 writes for 59 arms (62–120) is the design: the even arm asks for the probe and the odd arm asks for
+the sampler back, so the program alternates every arm and a write is never skipped. The bind count
+tracks the write count, which is the check §7.70 demanded — a single bind serving 59 transitions would
+have been b563's defect again.
+
+### The frame
+
+| rung | frames | left | right |
+|---|---|---|---|
+| 0 — no swap, arms 2–60 | 26 | `0xffff00ff` ×26 | `0xffff00ff` ×26 |
+| 1 — swap, arms 62–120 | 28 | `0xffbfffff` ×26, `0x0000ffff` ×2 | `0xffff00ff` ×28 |
+
+**Rung 0 holds.** Both arms sampled page B, so `0xffff00ff` on the left is a reachable value and the
+probe's colour is not an absence — the control rung is why rung 1 can be read at all.
+
+**Rung 1 is F5 test 4.** 26 of 28 frames carry `0xffbfffff` on the left and `0xffff00ff` on the right:
+one frame, two halves, two programs, the same page, the same slot, the same descriptor, the same
+geometry. `0xffbfffff` is the probe's prediction to the byte — `r0 = (1.0, 1.0, c0.z, c1.x)` with
+`kFsConst` c0.z = 0.75 and c1.x = 1.0, read as `A=ff R=bf G=ff B=ff`. **The name selects the fragment
+program, and the selection survives to the pixels.**
+
+This closes the question §7.19 left open. It is the first time in this port that the fragment stage has
+been switched mid-run in a way that worked: b558's flip was the vertex stage, and its own readback said
+the FS never moved.
+
+### `0x0000ffff` on arms 82 and 112 — named, not folded in
+
+Two frames read `0x0000ffff` on the left. That is not noise and not "other": it is the **probe with
+`c0.z = 0` and `c1.x = 0`** — `(1, 1, 0, 0)` = `A=00 R=00 G=ff B=ff`, which is exactly `kFsConstZero`'s
+own output as measured in §7.16. The probe is the only program in this boot that reads the constant
+file, so a zero constant block is invisible to the sampler and shows up only here.
+
+**Two causes produce that dword and this frame cannot separate them:**
+
+1. the constant block read as zero, or
+2. the program's last two instructions not landing, leaving `r0.z`/`r0.w` at zero.
+
+They are excluded from the program verdict with both named, and they are **not** a null about the name:
+the program those frames ran was the probe — the probe's own two immediate moves are what made the
+frame readable at all. Deciding between the two causes needs an instrument that reads the constant block
+back, which this boot does not carry.
+
+### The anomalous arms are the same eight in two different boots
+
+| boot | arms with a damaged half | arms with a third colour |
+|---|---|---|
+| b578 | 8, 22, 38, 52, 68, 98 | 82, 112 |
+| b579 | 8, 22, 38, 52, 68, 98 | 82, 112 |
+
+Two different images, two different variables, the **same eight arms**. 68 and 98 also reproduce
+b578's symptom exactly — right half `0x00000000`, the odd arm never drew. The two families are
+`{8, 38, 68, 98}` and `{22, 52, 82, 112}`, each with period **30** arms and offset by 14.
+
+So this is a property of the arm sweep and not of either boot's change, and it is **open**: the
+sweep's period of 30 is the one number that should drive the next instrument. It is not attributed here,
+because two boots that vary different things and show the same arms is a correlation, not a cause.
+
+### Three verdict defects, all fixed without re-flashing
+
+1. The first pass read `0x0000ffff` as "the write and the bind are not in step" — a **guess** dressed as
+   a finding, when the value is a specific dword with a prior measurement behind it. Replaced by the two
+   named candidates above.
+2. An "odd arms 0/0 read 0xffff00ff" line counted rows that cannot exist: `REGIONS` prints only on the
+   pair arm. A check with zero samples reads like a pass, so it now says where the odd arm's colour
+   actually is — the right half.
+3. `n_other` still counted the zero-constant frames after they were named, printing `2 zero, 2 other`
+   for the same two frames.
+
+All three were in the reading of a capture that already contained the answer. That is the third boot in
+a row — §7.104, §7.106, here — where the instrument, not the part, was what needed fixing.
+
+### Where F5 stands
+
+All four tests are now answered on the device:
+
+| test | boot | answer |
+|---|---|---|
+| change one vertex | b560 §7.73 | geometry follows the vertex data at a new address |
+| change one texel | b565 §7.81 | the colour names the texel; the sampler takes the higher index at a boundary |
+| overlap two quads | b578 §7.106 | the overlap is the blend, computed per channel |
+| two names, one frame | b579 §7.108 | the name selects the fragment program |
+
+The fourth is answered on the half this port can ask. **"One commit" is still not tested**: the
+submission is structurally one draw — `op2_c3_sysmem_stream_d` takes a single index count and a single
+target — so a frame here is two arms and two submissions. That needs the stream builder to emit two
+draws, which is a restructuring, and it is a performance property rather than a correctness one.
+
+**Still open, and now the largest thing on the board:** the per-arm texture latch (§7.106) and the
+period-30 anomaly above. Both are rendering-correctness questions, and both are the kind that a
+compositor will meet on its first frame with two layers.
+
+## 7.109 — b580 (pre-registered): where the eight anomalous arms sit in the ring
+
+### What two boots agree on
+
+b578 and b579 vary different things — the texture page, then the program — and both have exactly eight
+anomalous arms: **8, 22, 38, 52, 68, 98** with a damaged half, and **82, 112** with a third colour.
+68 and 98 also reproduce the same symptom to the half: the odd arm's draw is simply absent.
+
+The gaps are 14, 16, 14, 16, 14, 16, 14. That is not a period of 30 arms with jitter; it is a period of
+about **30 draws**, because each arm is two submissions and only the pair arm prints a colour. A clock
+of 30 draws is not a number either boot's change could produce — neither the page nor the program has
+anything to do with how many draws have been issued.
+
+### The wrap is already excluded, by arithmetic rather than by argument
+
+The capture wraps at **draw 97** and **draw 177** — a period of 80 draws, not 30. The ring is
+`A306_RB_CP_DWORDS` = `1 << (13 + 1)` = 16,384 dwords, and a stream is ~200 dwords, which is the same
+~80. So the anomaly is not the ring's own period.
+
+What is **not** excluded is *where in the ring* each draw begins. A draw that starts near the end of the
+buffer, or whose append raced a wrap, is a different draw from one that starts at 0 — and nothing in
+either record says which of the eight arms those were. Excluding it by arithmetic is not the same as
+excluding it by measurement, which is the distinction §7.70 paid for.
+
+### What b580 changes: nothing, except one line
+
+No mechanism, no colour, no geometry. b579's configuration is kept **exactly** — the program swap, the
+pinned page, the blend off — so the eight arms should reappear and the only new information is their
+position. One line per **arm**:
+
+```
+b580 ARM arm %u pair %u seq %u start %u w %u need %u wrap %u landed %u wp %u->%u rp %u
+```
+
+`start` is where the draw's stream began in the 16,384-dword ring, `w` how long it was, `wrap` whether
+the append padded past the end, `landed` the fences the submission retired, and `wp0 -> wp1` / `rp` the
+pointers the append saw. `arm` and `seq` are both printed because they are two different clocks: the
+sweep's and the machine's.
+
+It is a line of its own, not a field on `REGIONS`, for the reason b578 already met: `REGIONS` carries
+eight fields, IOLog cuts at about 250 characters, and a field that falls off the end is a field the
+verdict silently reads as absent.
+
+**Per arm and not per pair.** The two arms of a pair are two submissions, and the anomaly has appeared
+in each of them in a different boot — 68/98 lost the *odd* arm's draw, 82/112 lost the *even* arm's
+constant block. A line that printed only the pair would read one side and claim two.
+
+### The answers
+
+| anomalous arms | normal arms | verdict |
+|---|---|---|
+| `landed < 4` | `landed == 4` | the submission itself did not complete; the colour is downstream of that |
+| `start + w > 16384` | inside | the anomaly is the end of the ring, and the next boot is about the wrap and the pad |
+| `wrap != 0` | 0 | the anomaly is the wrap |
+| inside the normal range of starts, `landed == 4`, no wrap | — | **the ring is excluded**, and the next instrument goes upstream: the vertex buffer, the constant page and the texture tables are the three things an arm writes that its own draw reads |
+| no anomalous arm at all | all | **the anomaly did not reproduce** — which would make it variable-dependent after all, and is a result, not an empty one |
+| mixed | mixed | no verdict, and said so: a mixed answer is the absence of a finding |
+
+### The instrument, proved before the flash
+
+Image `out/b580-b1.img`, `sha256 ed56914f06f0e191…`.
+
+- preflight on `b580-b1.img` → passes; on `b579-b1.img` → **refused**, missing `b580 ARM`.
+- the verdict on five fixtures, one per branch: ring normal → *the ring is excluded*; `landed < 4` on the
+  eight → *the fences failed*; `wrap != 0` on the eight → *the arms that wrapped*; streams past the end
+  → *the end of the ring*; no anomalous arm → *the anomaly did not reproduce*.
+- the verdict on the real `b579` capture → `NO b580 ARM line parsed ... NOT a null about the ring`.
+
+Two fixture defects were found and fixed in the process, both in the fixtures rather than the verdict:
+the first emitted a `REGIONS` line for the **odd** arm, which the real boot never prints, so 30 odd arms
+classified as "still sampling"; and the first set of ring fixtures changed the ring but not the colour,
+so there was no anomalous arm to look up. A fixture has to reproduce the capture's *shape* as well as
+its strings.
+
+Waiting on fastboot. Capture 720 s.
+
+## 7.110 — b580: the ring is excluded, by measurement and not by arithmetic
+
+Image `out/b580-b1.img` `sha256 ed56914f…`. Capture `/tmp/b580-live.log`, 1,317,119 B, the full 720 s,
+one `##### SESSION` marker. The console did not go silent again.
+
+### The writer, and one line that is absent by construction
+
+| check | result |
+|---|---|
+| `REGIONS` lines | 60 |
+| descriptor recomputed, `SWIZ_X = IDENTITY` | **60/60** |
+| `PROG` writes | 59 (first 62, last 120) |
+| `FLIP BIND` | 60 |
+| `b580 ARM` lines | **119** |
+
+119 is right and must not be read as a lost line: the ARM line lives inside the pair block, and **arm 1
+is the boot's own first arm**, which runs the single-draw path before `OVERLAP ON` fires at arm 2. So
+arm 1 is the one arm that cannot print it. Named here rather than left to look like a gap.
+
+### The anomaly reproduced, arm for arm
+
+Same eight arms, same two symptoms, a third image with a third variable:
+
+| arms | symptom | b578 | b579 | b580 |
+|---|---|---|---|---|
+| 8, 38, 68, 98 | right half blank — the **odd** arm's draw is absent | yes | yes | **yes** |
+| 22, 52, 82, 112 | left half blank — the **even** arm's draw is absent | yes | yes | **yes** |
+
+In rung 1 the second family reads `0x0000ffff` instead of blank, for the reason §7.108 gives: the even
+arm's probe ran, and read a zero constant block.
+
+### The ring is excluded — and this time by measurement
+
+§7.109 excluded the wrap *by arithmetic*: wraps at ~80 draws, anomaly at ~30, so they cannot be the
+same clock. Arithmetic is not measurement, and the record said so. b580 makes it a measurement, because
+**two normal arms actually wrapped and were correct**:
+
+| arm | seq | start | wrap | landed | left | right |
+|---|---|---|---|---|---|---|
+| 48 | 98 | 0 | **1** | 4 | `0xffff00ff` | `0xffff00ff` |
+| 88 | 178 | 0 | **1** | 4 | `0xffbfffff` | `0xffff00ff` |
+
+Both are exactly what their rung predicts. A wrap, a pad, and a read pointer at 0 are therefore
+demonstrably harmless — the first time this port has shown that rather than argued it.
+
+Against that, all eight anomalous arms:
+
+| arm | seq | start | w | wrap | landed | start+w |
+|---|---|---|---|---|---|---|
+| 8 | 18 | 2739 | 172 | 0 | 4 | 2911 |
+| 22 | 46 | 7192 | 155 | 0 | 4 | 7347 |
+| 38 | 78 | 12299 | 172 | 0 | 4 | 12471 |
+| 52 | 106 | 1248 | 155 | 0 | 4 | 1403 |
+| 68 | 138 | 7062 | 172 | 0 | 4 | 7234 |
+| 82 | 166 | 12929 | 155 | 0 | 4 | 13084 |
+| 98 | 198 | 4154 | 172 | 0 | 4 | 4326 |
+| 112 | 226 | 10021 | 155 | 0 | 4 | 10176 |
+
+None wrapped, every one retired four fences, none ran past 16,384, and their starts (1,248–12,929) sit
+**inside** the normal arms' range (0–14,884) rather than beyond it. Counted both ways: `landed < 4` is
+0/8 anomalous against 0/52 normal; `wrap != 0` is 0/8 anomalous against **2/52 normal**. The one ring
+signature that occurs at all occurs only on correct frames.
+
+**Verdict: the draw arrived, the submission completed, and the frame is wrong anyway.** The ring is not
+the cause, and neither is the submission.
+
+### The number is sharper than §7.109 had it
+
+§7.109 said "period ~30 draws, because each arm is two submissions". The `seq` field now says it
+exactly, and the answer is better than that:
+
+| family | seq values | gaps |
+|---|---|---|
+| A — the odd arm's draw vanishes | 18, 78, 138, 198 | **60, 60, 60** |
+| B — the even arm's draw vanishes | 46, 106, 166, 226 | **60, 60, 60** |
+
+Not one clock of 30 with jitter — **two clocks of exactly 60 submissions each, offset by 28**. 60
+submissions is 30 arms is 15 frames. Eight failures in 242 submissions is 1 in 30, which is why the
+coarse reading said 30; the `seq` column separates it into two causes that each fire every sixtieth
+submission.
+
+> **CORRECTED by §7.112.** This paragraph is wrong, and b581 measured why. There is **one clock of
+> exactly 30 submissions**, with no jitter: the suspect arms are 7, 22, 37, 52, 67, 82, 97, 112 — gaps of
+> 15, 15, 15, 15, 15, 15, 15 — and `seq == 2*arm + 2` for all eight. The 14/16 alternation and the
+> apparent 28 offset came from counting the arms that **print a colour** (`REGIONS` runs on the pair arm)
+> instead of the arm whose **draw is missing**, which is `arm - 1` whenever the right half is blank. The
+> +1/+0 alternation is the whole of it. Read §7.112, not this paragraph, for the period.
+>
+> **CORRECTED AGAIN by §7.116, and the second correction is the larger one.** There is no period and no
+> anomaly: the eight arms are **slot 6 of the userspace sweep**, whose constant block is the zero block at
+> page+128 and whose label in `kArm[6]` is `"CONST@128    predict BLACK"`. The 30 is `kWhere`'s sixteen
+> slots minus the guard, times two submissions a frame. §7.110's ring exclusion stands — and its
+> population was a control.
+
+Nothing in this port has a period of 60 submissions, 30 arms or 15 frames: `gOP2ArmN` and
+`gOP2DrawSeq` are plain incrementing counters with no modulo, the plugin has no periodic logic, and the
+only periodic machinery in the driver is the ring itself, now excluded. So the period belongs to
+something this port does not count — which is why the next instrument must count **time** as well as
+draws.
+
+### What the next instrument has to discriminate
+
+Two readings fit a period of 60 submissions and nothing in the code has that period:
+
+1. **A wall-clock event.** The sweep is slow enough that 15 frames is a fixed interval, and something
+   fires on a timer — a power or clock event, a watchdog, another thread touching the GPU. This
+   predicts the anomalous submissions sit at a near-constant interval in microseconds, and that the
+   interval stays constant even if the draw rate changes.
+2. **A GPU-internal period.** Something in the CP or the caches cycles on a count of submissions this
+   port cannot see. This predicts the anomalous submissions sit at a near-constant interval in
+   *draws* and drift in time when the draw rate changes.
+
+The instrument is one line's worth of change: the `us` since the previous submission, the duration of
+that submission's own fence wait, and the fence value it used. If the eight sit at a constant `us` and a
+drifting `seq`, it is (1); if the reverse, it is (2). Both answers send the next boot somewhere
+different, which is the test of whether an instrument is worth a boot.
+
+### What this boot did not do
+
+It did not look upstream. §7.109 promised that a clean ring would send the search to the vertex buffer,
+the constant page and the texture tables — the three things an arm writes that its own draw reads — and
+that is where it now goes. It also did not ask the panel: the user's "gray pink rectangles" is a reading
+of b578, and §7.50a's rule that the panel and the reader are separate witnesses means b579 and b580
+have one witness each, not two.
+
+## 7.111 — b581 (pre-registered): when, as well as which
+
+### What is left after b580
+
+The ring is out. What remains is one number with no owner: **two clocks of exactly 60 submissions, offset
+28**, and nothing in this port counts in sixties. `gOP2ArmN` and `gOP2DrawSeq` are plain incrementing
+counters, the plugin has no periodic logic, and the only periodic machinery in the driver was the ring,
+which §7.110 excluded by measurement.
+
+So the period belongs to something this port does not count, and there are two candidates: a **wall
+clock** (a timer, a power or clock event, a watchdog, another thread touching the GPU) or a
+**GPU-internal count** (something in the CP or the caches that cycles on a submission count this port
+cannot see).
+
+### What b581 changes: nothing that draws
+
+No mechanism, no colour, no geometry, no state. b580's configuration is kept exactly, so the same eight
+arms should reappear a fourth time and the only new information is **time**. Three fields, on a line of
+their own:
+
+```
+b581 T arm %u pair %u seq %u gap %u us dur %u us fv 0x%08x subs %u
+```
+
+| field | what it measures | why it can discriminate |
+|---|---|---|
+| `dur` | the longest fence wait inside the arm, from `t0` immediately before `op2_c3_sysmem_run()` to `t1` after the retry loop | if a wall-clock event interferes with a submission it should **stall** it; a count-based state loss should leave the submission's own duration untouched |
+| `subs` | how many `drawInto()` submissions the arm made | a draw that never reached the ring is not a draw that landed, and `landed 4` cannot tell those apart |
+| `gap` | wall time from the previous arm's line to this one's | the periodicity record: it says what 60 submissions costs in microseconds, and whether that cost is steady |
+
+`dur` is the **max** over the arm's submissions, not the last, because the pair arm draws twice and a
+stall in the earlier draw would be hidden by the later one. `subs` and `dur` are zeroed at the arm tick
+rather than at the line, because b580's line prints *after* the arm's draws and arm 1 never prints at
+all — zeroing at the line would have counted arm 1's work against arm 2.
+
+The line is separate from b580's for the reason §7.109 already paid for: b580's line is about 200
+characters, IOLog cuts near 250, and a field that falls off the end is a field the verdict reads as
+absent.
+
+### The answers, and one this boot cannot give
+
+- **anomalous `dur` far above the normal `dur`** → the submission stalled, so something outside the draw
+  interfered. That is the wall-clock reading, and the next boot is about what fires.
+- **anomalous `dur` indistinguishable from normal** → nothing stalled. The state was already wrong when
+  the draw ran, which is a count-based loss and points at the state the draw reads, not at time.
+- **anomalous `subs` below the arm's usual count** → a draw never happened, and the colour is downstream
+  of a missing submission rather than of a bad one.
+- **everything normal** → no verdict. The eight arms are anomalous and their timing is not, which is a
+  real result and excludes the whole timing family.
+
+**What one boot at one speed cannot settle, stated before the flash:** if the sweep is deterministic then
+the eight anomalies are 60 submissions apart whether the cause is time or count, so their `gap` values
+will look steady either way. `gap` therefore cannot decide this on its own. The discriminator that works
+inside one boot is `dur` — a stall is a wall-clock signature and no count-based loss produces one. If
+`dur` comes back flat, the honest next step is a **second boot at a different draw rate** (an `IODelay`
+per arm): a wall-clock period moves in `seq` when the rate changes, a count period does not. That boot is
+not this one, and b581 exists to say whether it is needed.
+
+### The instrument, proved before the flash
+
+Image `out/b581-b1.img`. No mechanism is touched, so the preflight and the fixture checks are the same
+two-direction test as every boot since §7.107:
+
+- preflight on `b581-b1.img` → passes, naming `b581 T`; on `b580-b1.img` → **refused**, which is the
+  check that the flash is the image that was just built.
+- the verdict on fixtures for each branch above, and on the real b580 capture → refused, because it has
+  no `b581 T` line.
+
+## 7.112 — b581: the period is exactly 30 submissions, and it is a COUNT, not a clock
+
+> **CORRECTED by §7.116.** The number is right and the cause is wrong. The period is 30 submissions
+> because a sweep pass is **15 draws** — `kWhere` has sixteen slots and slot 14 is refused by name — and
+> a frame is two submissions: 15 × 2 = 30, eight passes = 120 arms. It is a count of something written
+> down in userspace, not a property of the machine. Everything below about *how* the eight were located
+> (the reporter sits one arm from the arm whose draw is missing) is correct and is what made the
+> arithmetic legible at all. Read "the period is the machine's" as "the period is `kWhere`'s".
+
+Image `out/b581-b1.img` `sha256 16bdd115…`. Capture `/tmp/b581-live.log`, 1,155,327 B, one
+`##### SESSION` marker, **all 119 arm lines, 119 timing lines and 60 frames present**.
+
+The capture window was cut short: the runner was killed at 730 s and the log's last display line reads
+`no swap for 524 s`, so this is a **524 s window, not the 720 s it asked for**. That does not touch the
+result — the sweep completes inside the first 90 s and every arm and frame is in the capture — but it is
+stated rather than glossed, because "the capture ran its window" is a claim §7.70 already paid for.
+Health: `abort() 56`, `OP2 panic 0`, `a refusal 0`. The writer checks hold: `REGIONS 60`, descriptor
+`IDENTITY 60/60`, `PROG 59`, `FLIP BIND 60`.
+
+### The correction, first, because it is the important part
+
+**§7.110's "two clocks of exactly 60 submissions, offset 28" is wrong, and b581 shows why.** The period
+is **one clock of exactly 30 submissions** with no jitter at all.
+
+| | §7.110 (b580) | §7.112 (b581) |
+|---|---|---|
+| arms named | 8, 22, 38, 52, 68, 82, 98, 112 | **7, 22, 37, 52, 67, 82, 97, 112** |
+| gaps | 14, 16, 14, 16, 14, 16, 14 | **15, 15, 15, 15, 15, 15, 15** |
+| seq | 18, 46, 78, 106, 138, 166, 198, 226 | **16, 46, 76, 106, 136, 166, 196, 226** |
+| seq gaps | 28, 32, 28, 32, 28, 32, 28 | **30, 30, 30, 30, 30, 30, 30** |
+
+The difference is not noise, it is **which arm was being named**. `REGIONS` prints only on the pair arm,
+so b580's verdict counted the arms that *report* a colour. But a right-half blank is the **odd** arm's
+draw missing — the reporting arm is innocent, and the suspect is `arm - 1`. Naming the reporting arm
+gives `suspect + 1` for the odd family and `suspect + 0` for the even one, and that +1/+0 alternation is
+exactly the 14/16 gap and the apparent 28 offset.
+
+b581's verdict times the **suspect** arm, and the alternation disappears: 15, 15, 15, 15, 15, 15, 15, and
+`seq == 2*arm + 2` exactly for all eight. **One cause, every thirtieth submission, no jitter.**
+
+This is the project's costliest rule landing on its own record: *a measurement of the writer is not one
+of the reader.* §7.110 measured the arm that spoke. §7.112 measures the arm that failed.
+
+### Time or count: count
+
+| | n | median | min | max | spread |
+|---|---|---|---|---|---|
+| baseline `gap` | 110 | 42,214 µs | 21,393 | 96,484 | 4.5× |
+| suspect `gap` | 8 | **41,831 µs** | 26,475 | 98,419 | **3.7×** |
+
+The suspects' wall-clock spacing is **indistinguishable from the baseline's** — same median to within 1%,
+and if anything *less* variable. A timer firing at a fixed interval would put them at a near-constant
+`gap` while their `seq` drifted. They do the opposite: constant `seq` to the submission, `gap` scattered
+across 26–98 ms like every other arm.
+
+**So the period is in submissions, not in wall time.** The wall-clock family is excluded — power
+collapse, a watchdog, another thread, a refresh — and the search stays inside the GPU and the state the
+draw reads.
+
+### What the duration cannot say, and why it is reported anyway
+
+| | n | median | min | max | spread |
+|---|---|---|---|---|---|
+| baseline `dur` | 110 | 9,132 µs | 672 | 66,238 | **98.6×** |
+| suspect `dur` | 8 | **6,951 µs** | 2,495 | 68,993 | 27.7× |
+
+The suspects are **not slower** — their median is below the baseline's, and their maximum is inside the
+baseline's range. There is no evidence of a stall.
+
+But the honest statement is narrower than "no stall": the baseline itself spans 672–66,238 µs, a 98-fold
+spread, so this instrument cannot exclude a stall finer than that. The verdict printed **NO VERDICT** on
+`dur` for exactly this reason, and that is the right answer — a comparison whose control is 98× wide has
+no power. `dur` was built to answer "did something hold the submission", and the answer is *nothing
+measurable did*.
+
+`subs` is the other half: **2 on every one of the 119 arms**, the failing ones included. The draw was
+submitted on every arm. There is no missing submission to explain any colour.
+
+### What b581 settles and what it hands on
+
+Settled:
+
+- the period is **30 submissions exactly**, one cause, no jitter;
+- it is a **count**, not a clock — the wall-clock family is excluded by measurement;
+- the failing arms **were submitted** (2 submissions each) and **did not stall** beyond the noise floor;
+- the fault alternates between the odd and even arm of the pair, which is what a 30-submission period
+  looks like when an arm is two submissions.
+
+Handed on: something cycles every thirtieth submission and makes one arm's draw produce nothing. Thirty
+submissions is about 4,800 dwords of stream, which is not the ring (16,384) and not any counter this port
+keeps. The next instrument should stop asking *when* and start asking **what the draw read** — the
+pre-registration's upstream list, the vertex buffer, the constant page and the texture tables.
+
+The cheapest version of that question is already available: **the probe names its constants.** b579
+proved `kIr3FsProbe` renders `0xffbfffff` from `c0.z = 0.75`, and b542 proved a moved `c0.z` is read back.
+So an arm-dependent value in `c0.z` makes the frame report *which arm's constant block the GPU actually
+used*. If the anomalous arm draws with a previous arm's constant, the colour names that arm and the
+mechanism is stale state with a measurable distance — 30 submissions back, or one.
+
+## 7.113 — b582 (pre-registered): the frame names its own arm
+
+### What b581 left
+
+The anomaly is a **count of exactly 30 submissions**, with no jitter, and it is not a clock. The draw was
+submitted (`subs 2` on every arm) and did not stall beyond a noise floor 98× wide. So the question is no
+longer *when* — it is **what the draw read**.
+
+b581 could not answer that because it only ever measured the *submission*. b582 measures the *input*.
+
+### The instrument: put the arm number in the red channel
+
+`kIr3FsProbe` computes `r0 = (1.0, 1.0, c0.z, c1.x)`, and b542 established `r0.z -> R` by moving `c0.z`
+and reading `0xbf` back. So **`c0.z` is a red byte**. Store the arm number there and the surface reports
+which arm's constant block the GPU actually used:
+
+| red byte | meaning |
+|---|---|
+| the arm's own number | the draw read its own constant block |
+| a **different** number | stale state — and the number *is* the distance |
+| `0xa5` (the whole dword `0xa5a5a5a5`) | the draw never happened; that is the pre-fill |
+
+Every half of every frame therefore resolves to one of three states instead of "wrong", which is the
+difference between a mechanism and an absence.
+
+### The encoding, and why it is built by hand
+
+`c0.z` is a float and this kext cannot compute one — the kernel runs with FP/SIMD disabled, which the
+port has recorded since b559. So `op2_b582_arm_const()` builds the IEEE754 bits with integer arithmetic:
+`x = m / 512`, `m = ceil(arm * 512 / 255)`.
+
+That is not a convenience, it is the design. `m` is chosen so `x * 255` lands in `[arm, arm + 0.5)`, so the
+red byte is `arm` **whether the RB truncates or rounds** the unorm8 conversion — a mode this port has
+never established, and one that would otherwise put every reading off by one and turn a stale-state
+finding into a rounding artifact. Checked on the host for all 121 arms before the build: 0 failures.
+
+### The frame
+
+| arm | pre-fill | program | draws | predicts |
+|---|---|---|---|---|
+| odd | whole box | `kIr3FsProbe` | right half | right = `0xff<odd>ffff` |
+| even | left 32 | `kIr3FsProbe` | left half | left = `0xff<even>ffff` |
+
+The odd arm runs first and fills the whole box with the sentinel; the even arm then fills only the left
+32 and draws it. So a missing odd draw leaves the **right** half sentinel and a missing even draw leaves
+the **left** half sentinel — the pre-fill is what makes "missing" a distinct colour rather than a
+guess (b578's lesson, kept).
+
+Everything else is pinned: page B on both arms, blend off, and **the program is the probe on both arms**,
+so the program cannot be the variable (b579 measured that one). `c0.z` is the only thing that moves.
+
+### The answers
+
+- **both halves name their own arm on every frame** → the constant block is read correctly on all 120
+  arms, and the anomaly is *not* in the constants. The next boot moves to the vertex buffer.
+- **a half shows `0xa5a5a5a5`** → that arm's draw produced no fragments at all, and the constant block was
+  never read. The anomaly is a lost draw, not a stale read.
+- **a half names a different arm `k`** → stale constants, with the distance `expected - k` measurable. If
+  `k` is consistently 30 back, the mechanism is named: the draw reads a constant block that is thirty
+  submissions old, and the next boot is about what advances that pointer.
+- **every frame's red byte is off by the same amount** → that is the conversion mode, not staleness, and
+  the verdict must subtract it before judging any arm. An offset shared by all 119 arms is a property of
+  the hardware; an offset shared by eight is a property of the fault.
+
+### What this boot does not settle, said before the flash
+
+The constant block is **one of three** inputs the draw reads; the vertex buffer and the texture tables are
+the others. A clean read here excludes only the constants. It is still the right first probe because it is
+the only one of the three that can be made to *speak* — geometry cannot name an arm, and the texture path
+is the one the per-arm latch already proved unreliable.
+
+It also cannot say *why* a stale block would be read. It can only say whether it is read, and from how far
+back, which is what the next instrument needs in order to aim.
+
+### The instrument, proved before the flash
+
+Image `out/b582-b1.img`, `sha256 10d94ed7…`. Build exit 0, and no warning names the new code — the unused
+functions the compiler lists are all pre-existing.
+
+**The encoder was checked on the host before the kernel was built**: all 121 arms 0..120 decode to
+`x * 255` in `[arm, arm + 0.5)`, so the red byte is `arm` under truncation *and* under rounding, 0
+failures. That check is the whole reason the encoding is `ceil(arm*512/255)/512` rather than `arm/255`.
+
+- preflight on `b582-b1.img` → passes, naming `b582 C`; on `b581-b1.img` → **refused**, missing
+  `b582 C arm`, which is the check that the flash is the image just built.
+- the verdict on five fixtures, one per branch: all-own → *every half names its own arm*; sentinel halves
+  on the eight → *a lost draw*; halves naming `arm-30` → *stale constants, 30 behind*; **every** half off
+  by one → the offset is measured as −1, named as the unorm8 mode, and the verdict still says *own*;
+  mixed → *no verdict, reported as such*.
+- the real `b581` capture → **refused**, and this one mattered: a b581 log *does* carry `REGIONS` lines, so
+  without the `b582 C` gate the verdict would have judged colours that were never arm-encoded and called
+  every one of them "names some other arm". The gate is the b565 rule applied forward.
+
+One defect was found by the fixtures and fixed before the flash, and it is the same class as §7.112's:
+the first verdict read capture group 7 as the right half's colour, but group 7 is the **label** `32` — so
+`right` held 32 and every right half read as stale. A regex group is not a field, and a fixture that only
+checked "did it print a verdict" would have passed it.
+
+**Not flashed.** The device left fastboot during the build — it is on the serial console printing timer
+ticks, so it booted rather than sitting in the bootloader. The image is built and proved; it waits.
+
+## 7.114 — b582: the state the draw reads is ZERO, not stale
+
+> **CORRECTED by §7.116.** The measurement is exact and the cause is wrong. `0x0000ffff` is not a load
+> that failed to take effect: it is the **zero constant block read correctly**, on exactly the eight arms
+> whose `where` is 6 — slot 6 of the userspace sweep, `"CONST@128    predict BLACK"`. `kFsConstZero` has
+> `c0.z = 0` and `c1.x = 0`, so the probe predicts `0x0000ffff` there to the byte. b582's instrument was
+> right and its baseline was the other block's. The `0`-sentinel count and the arm-naming method below
+> both stand, and the method is what closed the thread in the end.
+
+Image `out/b582-b1.img` `sha256 10d94ed7…`. Capture `/tmp/b582-live.log`, 1,017,041 B, one
+`##### SESSION` marker, the full 720 s. `abort() 46`, `OP2 panic 0`, no refusal. Writer: **120 `C` lines,
+60 `REGIONS`, 119 `ARM` lines, and exactly ONE `PROG` write** — the program is written once at arm 2 and
+never again, so it cannot be this boot's variable.
+
+### The answer, and it is not the one the pre-registration guessed
+
+| outcome | predicted | measured |
+|---|---|---|
+| a half names its own arm | 120/120 if the constants are fine | **111/120** |
+| a half is the sentinel `0xa5a5a5a5` | a lost draw | **0** |
+| a half names a *different* arm | stale, distance measurable | **0** |
+| a half is **`0x0000ffff`** | *not predicted* | **9** |
+
+Nine halves — one per bad arm plus arm 2's exemption — are `0x0000ffff`, and that dword is a state this
+boot did not anticipate. It is the probe **with `c0.z = 0` and `c1.x = 0`**:
+
+| channel | value | where it comes from |
+|---|---|---|
+| G, B | `0xff` | `r0.x` and `r0.y` are **immediates** in `kIr3FsProbe` |
+| R | `0x00` | `r0.z = c0.z` |
+| A | `0x00` | `r0.w = c1.x` |
+
+**G and B being `0xff` is the proof the program ran.** The fragment stage executed, and the two constants
+it reads both came back **zero**. No arm has `R = 0` (they start at 1), so this dword cannot be a stale
+arm name — it is its own state, and the verdict now has a name for it.
+
+**So the mechanism is not staleness. The state load for those submissions did not take effect, and the
+draw ran against zeros.**
+
+### It also explains the two symptoms that looked different
+
+b578 and b579 reported the first family as **`0x00000000`** — "the right half blank" — and the second as
+`0x0000ffff`. Two colours, read as two symptoms, and §7.110 chased the difference. They are one:
+
+- that boot's odd arm ran the **sampler**, so a zeroed state gave a zeroed **texture**, which samples
+  black → `0x00000000`;
+- this boot's odd arm runs the **probe**, so the same zeroed state gives `0x0000ffff`, because the probe's
+  first two moves are immediates and still produce `G = B = 0xff`.
+
+**Same cause, and the colour changed only because the program did.** The "right half blank" was never a
+lost draw: it was a draw against zeros, and only the sentinel could have told those apart — which is why
+the pre-fill stayed in.
+
+### The period held, to the submission
+
+| | b581 | b582 |
+|---|---|---|
+| suspect arms | 7, 22, 37, 52, 67, 82, 97, 112 | **7, 22, 37, 52, 67, 82, 97, 112** |
+| gaps | 15 ×7 | **15 ×7** |
+| seq | 16, 46, 76, 106, 136, 166, 196, 226 | **identical** |
+
+Two different images, a different program, a different variable, and the same eight arms at the same
+eight submissions. The period is a property of the machine, not of the experiment — which is what a
+reliable instrument is supposed to show.
+
+### The encoding did what it was built to do, and the measurement says so
+
+The conversion offset came back **+0** across all 120 halves. The encoder was built so that the red byte
+is `arm` under truncation *and* rounding, precisely because this port had never established which the RB
+does. It did not need the tolerance — but the tolerance is why the reading can be trusted rather than
+assumed, and `+0` is now the measurement of a mode that was a guess an hour ago.
+
+### Two verdict defects, both fixed on the same capture without re-flashing
+
+1. **`0x0000ffff` was read as "names arm 0"**, and the verdict duly reported *stale constants, distance
+   `[2, 7, 22, 37, 52, 67, 82, 97, 112]`*. Those numbers are the **expected arm numbers**, not
+   distances — the tell that the reading was nonsense. Replaced with the `zero-const` state above.
+2. **Arm 2's right half was judged as a fault.** Arm 1 is the boot's own first arm and runs *before* the
+   probe is written (the `PROG` line fires at arm draw 2), so it still samples; arm 2's right half is the
+   sampler's `0xffff00ff`. Named and exempted — §7.106's arm-2 rule, and the same reason.
+
+That is the **fourth boot in a row** (§7.104, §7.106, §7.108, here) where the instrument, not the part,
+was what needed repairing. The pattern is consistent enough to be a property of the method: a verdict
+written before the answer is known has to be given a name for every state the answer can take, and the
+first capture is where the missing names show up.
+
+### What this hands on
+
+The state **load** is the suspect, not the state's contents. The three inputs the draw reads are the
+vertex buffer, the constant page and the texture tables, and all three arrive through `CP_LOAD_STATE`;
+a zeroed constant block and a zeroed texture at the same submissions is one dropped load, not two
+failures.
+
+The next instrument is the b562 rule applied to the load itself: **print, per arm, the base address the
+draw DECLARES for the constant file and the number of dwords the stream loads there**, and compare it
+against the address the write went to. If the declared base is right and the load is present, the loss is
+inside the CP; if the base is wrong on exactly those arms, the address is the mechanism.
+
+## 7.115 — b583 (pre-registered): the load, named, and issued twice
+
+### What b582 left
+
+The state the draw reads is **zero** at exactly every thirtieth submission. Zero is not stale: stale would
+name the previous arm, and no arm has `R = 0`. So either the load never took effect, or the state was
+cleared after it. b582 could not tell those apart, because it only read the *result*.
+
+### The two things this boot does, and only one of them changes anything
+
+**1. The address, printed per arm** — the b562 rule. The packet's third dword is the base HLSQ fetches
+from, so `b583 L` records what the draw *declares*, the page the CPU *wrote*, and the block's offset:
+
+```
+b583 L arm %u base 0x%08x phys 0x%08x off %u num 8 loads 2
+```
+
+If `base` were 0 on exactly the bad arms, the GPU would be reading address 0 and the zeros would be an
+address problem, not a load problem. This costs nothing and excludes a whole family — or names it.
+
+**2. The same load, emitted twice.** Same block, same destination, same base, three dwords further on. A
+load is idempotent, so the intended state is unchanged; what changes is how many times the CP is asked to
+perform it.
+
+### The three answers
+
+| result | reading | next boot |
+|---|---|---|
+| the eight arms stop being zero | a single load is occasionally **lost**, and doubling masks it | why every thirtieth packet is dropped |
+| the period **moves** (30 → ~24, since the load's state grows by a quarter) | the CP's indirect-state store is a fixed arena that **wraps**, and the period is its size over the state volume | the arena: its size, and what else shares it |
+| the period stays exactly **30** | a submission **count**, not a volume, and the state is cleared *after* the load | what the draw itself writes |
+
+The third is the one that would most change the search: it would move the cause from the load to the
+draw, which is where the per-arm latch (§7.106) already lives.
+
+### What it deliberately does not do
+
+It does not touch the vertex constants, the texture state, the program, the page or the blend. The
+duplicate is on the FS constant block alone, because that is the one input b582 could read back by name.
+If the result is "the constants are fixed but the frame is still wrong somewhere", that is a real finding
+about which block is dropped, not a reason to duplicate everything at once.
+
+One risk is stated rather than hidden: the duplicate adds three dwords to every submission, so the stream
+width goes 155..172 → 158..175. The verdict prints the width range so the change is visible, and b581
+already established that the period is counted in **submissions**, not dwords (the `seq` gaps were exactly
+30 while `w` varied 155..172), so a wider stream should not move the period on its own. If it does, that
+contradicts b581 and is a finding in itself.
+
+### The instrument, proved before the flash
+
+Image `out/b583-b1.img`, `sha256 ebadc46d…`.
+
+- preflight on `b583-b1.img` → passes; on `b582-b1.img` → **refused**, missing `b583 L`.
+- the verdict on five fixtures rebuilt to this boot's shape (each arm carries an `L` line, and the stream
+  width is the widened one): all-own, lost-draw, stale-30, shared-offset, mixed — all five fire.
+- the real **b582 and b581 captures → refused**, because neither carries an `L` line. That gate is
+  b583-specific: without it the verdict would judge a boot whose load was never duplicated and report the
+  eight arms as the effect of a change that boot did not make.
+
+## 7.116 — b583: the eight arms are the sweep's own slot 6, and the anomaly was never an anomaly
+
+### What the load line answered
+
+Both halves of the pre-registration came back, and one of them was not the question asked:
+
+```
+(B2) 120 load line(s)
+     base == phys + off on 120/120
+     phys != 0 on 120/120
+     off value(s): [0, 128]
+     VERDICT THE ADDRESS IS CORRECT ON EVERY ARM.
+     stream width: 158..175 dwords (b582 measured 155..172 ...)
+```
+
+`base == phys + off` **120/120**, `phys != 0` **120/120**. The address family is excluded by measurement:
+the draw never declares address 0, and never declares an address that differs from the one the CPU wrote
+to. That was the one branch §7.115 said would "name a whole family". It did not name it; it closed it.
+
+The duplicate load did nothing, and the width proves it arrived: **+3 dwords** on every stream, exactly the
+cost of one more `CP_LOAD_STATE`. All 120 arms kept the colour they had in b582, and the period stayed at
+exactly 30 submissions. That is the third row of §7.115's table — a submission **count**, not a volume —
+and it is the row that moves the search away from the load.
+
+### What the load line was not asked for, and answered anyway
+
+`off` is a **two-valued** variable on this boot, not a constant:
+
+```
+off value(s): [0, 128]
+arms with off 128: 7, 22, 37, 52, 67, 82, 97, 112
+```
+
+Those eight are the eight suspects. §7.114 had them as `[7, 22, 37, 52, 67, 82, 97, 112]` from the
+colour side; §7.112 had them from the timing side; b580 from the ring side. Three independent
+instruments, one list, and now a fourth — the offset the load declares — produced the same eight
+**before** looking at a colour.
+
+### The attribution: nobody in the kernel chooses 128
+
+`gOP2FsWhere` has exactly one setter and exactly one caller:
+
+| site | what it is |
+|---|---|
+| `OP2GPU8916.cpp:3986` | `op2_c3_fs_where()` — the only writer of `gOP2FsWhere` |
+| `OP2AGX.cpp:310` | `op2_c3_fs_where(in.fsWhere)` — the only caller |
+| `OP2KMD.h:193` | `uint32_t fsWhere;` — a **userspace** field |
+| `OP2Metal.m:1854` | `in.fsWhere = guard ? 0u : kWhere[i];` |
+| `OP2Metal.m:1690` | `kWhere[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13, 0, 14}` |
+| `OP2Metal.m:1717` | `kArm[6] = "CONST@128    predict BLACK"` |
+
+So `off 128` is **slot 6 of the userspace sweep**, and the driver is doing exactly what it was told. The
+`memcpy` at `:6199` that fills page+128 with `kFsConstZero` is gated on the same `gOP2FsWhere == 6U`, so
+the two agree by construction: the block the load names is the block the driver filled.
+
+### The arithmetic, and why the period was 30
+
+Sixteen slots, and slot 14 is the guard — refused **by name** before any state is touched, so it draws
+nothing. A pass is therefore **15 draws**, and `OP2_SHADED_PASSES` is 8: `15 × 8 = 120`, which is the 120
+arms in the capture. Slot 6 of pass *p* is arm `15p + 7`:
+
+```
+p:      0   1   2   3   4   5   6   7
+arm:    7  22  37  52  67  82  97 112      gaps 15 ×7
+seq:   16  46  76 106 136 166 196 226      seq == 2*arm + 2, gaps 30 ×7
+```
+
+**The period was the sweep's.** One pass is 15 arms; two submissions per arm is 30. §7.112 measured the
+number exactly and attributed it to the machine — "the period is the machine's" — because a number that
+regular has to be a clock or a count of something physical. It was a count of something *written down*:
+`kWhere` has sixteen entries and one of them is refused.
+
+The parity alternation §7.112 had to explain with a `+1/+0` correction is the same arithmetic: the gap is
+15, which is odd, so slot 6 alternates between the odd arm (draw 1, the whole box) and the even arm
+(draw 2, `x < 32`). The 14/16 gap and the apparent 28 offset were both the 15-step stride, read through a
+reporter that sits one arm away.
+
+### The prediction, and it held to the byte
+
+`kFsConstZero` (`:4671`) is `(0.78125, 0.78125, 0, 0)` in c0 with c1 all zeros. The pinned program is
+`kIr3FsProbe`, `r0 = (1.0, 1.0, c0.z, c1.x)`, `r0.z → R`:
+
+| family | c0.z | c1.x | predicted | measured |
+|---|---|---|---|---|
+| 112 arms, `off 0` (`kFsConst`, plus the b582 tag) | arm/255 | 1.0 | `0xff<arm>ffff` | `0xff<arm>ffff` ×112 |
+| 8 arms, `off 128` (`kFsConstZero`) | 0 | 0 | **`0x0000ffff`** | **`0x0000ffff`** ×8 |
+
+And under the *sampler* program the same block reads `c0.xy = 0.78125` — the centre of texel 12, in the
+black half — so it predicts `0x00000000`. **That is b578/b579's "right half blank."** One arm, two
+programs, both predicted to the byte, and the arm's own name in `kArm[6]` says which: `predict BLACK`.
+
+### The direct table, per arm
+
+The KMD already prints the `where` it was handed and the colour that came back, so the capture carries the
+whole cross-tabulation and no inference is needed:
+
+```
+arm  off  where  first       changed
+  1    0     0   0xffff00ff   4096   (runs before the probe is pinned: the sampler)
+  2    0     1   0xff02ffff   2048
+  3    0     2   0xff03ffff   4096
+ ...
+  7  128     6   0x0000ffff   4096   <-- slot 6 of pass 0
+ ...
+ 22  128     6   0x0000ffff   2048   <-- slot 6 of pass 1
+ ...
+120    0    14   0xff78ffff   2048   (0x78 = 120)
+```
+
+**120/120 arms match their prediction.** `where == (arm - 2) mod 15` on every arm, `first` names the arm
+on every arm, and every arm wrote (`changed` is 4096 on the odd arm — the whole box — and 2048 on the even
+one — `x < 32`). Every draw landed, every draw read the block its own `where` declared.
+
+One incidental result: `0x0000ffff` has **alpha 0** and the RB still wrote it (4096 pixels changed), so an
+alpha-0 fragment is **not** discarded on this part. The alternative branch at `:4666` is closed.
+
+### What this retracts
+
+- **§7.110** — "the ring is excluded" stands, but the eight arms it was excluding the ring *for* were slot
+  6. The measurement was sound and its population was a control.
+- **§7.112** — "the period is the machine's" is **wrong**. It is `kWhere`'s length minus the guard, times
+  the pass count. `b581`'s timing result (a count, not a wall clock) stands and was right for a reason it
+  did not guess: the count is 15, written in an array in userspace.
+- **§7.114** — "the state load did not take effect; the draw ran against zeros" is **wrong in its cause**.
+  The load took effect and delivered a block whose `c0.z` and `c1.x` are zero. The measurement was exact;
+  the baseline it was compared against was the other block's.
+- **b578's** "a right-half blank is the ODD arm's draw absent" is **wrong**: the draw happened and wrote
+  black. b578's own data said so — `0x00000000` is not the `0xa5a5a5a5` pre-fill — and §7.114's `0`
+  sentinel count confirmed it. *A blank is a colour when the program was asked to produce black.*
+
+### What this does not retract
+
+**F5 tests 1, 2a, 2b, 3a, 3b and 4 all stand.** None of them compared a slot-6 arm against a non-slot-6
+arm as its variable: they moved vertex data (1), the UV constant (2a), texel data (2b), the blend (3a/3b)
+and the program name (4), each within one boot and each read back from the panel or from `first`. The
+per-arm latch (§7.106) also stands — it was measured on the page, the slot, the descriptor and `mip[0]`,
+never on slot 6.
+
+What changes is the status of the anomaly itself: **there is no periodic fault.** The driver has been
+drawing all 120 arms correctly, and five boots of instrumentation were pointed at the one arm the harness
+builds to be different.
+
+### The rule this cost
+
+**A control that lives inside the population under test is indistinguishable from a fault.** Every boot
+from b578 to b583 asked "which arms disagree with the others" and the honest answer was "slot 6, because
+it is slot 6". The instruments were all correct — b582's `c0.z` tag is the best instrument in this
+document — and none of them could see it, because the sweep's own deliberate-black arm was inside the
+denominator. The fix is not a better instrument; it is to **print the harness's intent on the line**: the
+`where` field was in the capture from b514 onward, one `grep` away, and it was never cross-tabulated
+against the arm number until the `off` column made it a two-valued variable.
+
+The same shape as "a measurement of the writer is not one of the reader": here it is *a measurement of the
+reader is not one of the request*. The colour said zero; the request said zero; nobody compared them.
+
+### b584 — the falsification, one variable
+
+An explanation that only fits is not a measurement. b584 is `b582` plus one line: **the tag is written at
+the offset the load names**, `(gOP2FsWhere == 6U) ? 128U : 0U`, computed locally because
+`gOP2C3FsConstOff` is assigned at `:6411`, *below* the write — reading the global there would hand this
+arm the previous arm's offset, which is the b565 defect class.
+
+| | tag at +0 (b582) | tag at +off (b584) |
+|---|---|---|
+| 112 arms, `off 0` | `0xff<arm>ffff` | `0xff<arm>ffff` (unchanged) |
+| 8 arms, `off 128` | `0x0000ffff` | **`0x00<arm>ffff`** |
+
+The alpha byte on the eight is `0x00` and not `0xff` because it is `c1.x` of `kFsConstZero`, which is 0.
+That is predicted here, before the flash, and it is the only difference between the two families.
+
+If the eight instead stay `0x0000ffff`, the block the load reads is **not** the block this write reaches,
+and §7.114's stale load is right after all. Both outcomes are a measurement, and the second one would
+re-open the whole thread with a sharper question. The duplicate load is reverted, so b584 is b582 plus one
+line — b583 measured the duplicate inert (width +3, colour unchanged on 120 arms, period unmoved), so
+removing it is a revert to a measured baseline and not a second variable.
+
+Image `out/b584-b1.img`, verdict gated on a `b584 C` line and on `b584 L ... loads 1`, so a b583 capture
+(which says `loads 2`) is **refused** rather than judged.
+
+## 7.117 — b584: the tag follows the load, and the thread is closed by construction
+
+### The prediction, and it held on all 120 arms
+
+b584 wrote the arm tag at the offset the load names — `(gOP2FsWhere == 6U) ? 128U : 0U` — instead of at
+page+0. §7.116 predicted the eight off-128 arms would move from `0x0000ffff` to `0x00<arm>ffff`, and that
+the alpha byte would be `0x00` because it is `kFsConstZero`'s `c1.x`, which is 0.
+
+```
+arm    off    got          expected
+7      128    0x0007ffff   0x0007ffff
+22     128    0x0016ffff   0x0016ffff
+37     128    0x0025ffff   0x0025ffff
+52     128    0x0034ffff   0x0034ffff
+67     128    0x0043ffff   0x0043ffff
+82     128    0x0052ffff   0x0052ffff
+97     128    0x0061ffff   0x0061ffff
+112    128    0x0070ffff   0x0070ffff
+(111 further off-0 arms are not listed; 111/111 of them match)
+```
+
+The red bytes are the arm numbers in hex — `0x07, 0x16, 0x25, 0x34, 0x43, 0x52, 0x61, 0x70` — which is
+`15p + 7` for `p = 0..7`, the sweep's own stride read straight off the framebuffer. **All eight moved, and
+the alpha byte is `0x00` exactly as the block's contents predicted.** 111 off-0 arms kept
+`0xff<arm>ffff`. `119/119` judged arms match.
+
+### Two independent computations of the same offset, and they agree
+
+The kernel computes this offset twice, and the boot compared them per arm:
+
+| | where | reads |
+|---|---|---|
+| the load (`:11440`) | `gOP2C3FsConstOff`, assigned at `:6411` inside `drawPrepare` | `base = gOP2ConstPhys + off` |
+| the tag write (`:6231`) | `(gOP2FsWhere == 6U) ? 128U : 0U`, computed locally | `gOP2ConstVirt + off` |
+
+**`the write and the load name the same block on 120/120 arm(s)`.** That comparison is also the
+measurement that the local computation was *necessary*: `gOP2C3FsConstOff` is assigned **below** the write,
+so reading the global there would have handed each arm the previous arm's offset and the tag would have
+landed at page+0 on exactly the eight arms that read page+128 — reproducing b582's symptom while looking
+like a correct instrument. The b565 defect class, caught by a comparison instead of a recollection.
+
+The tag also equals the encoder's own value on `120/120`, so the integer encoding is right and the
+conversion offset is +0 (b582 measured it; this recomputes it).
+
+### The negative result that is a positive one
+
+`§7.114`'s "the state load did not take effect; the draw ran against zeros" is **excluded by
+construction**: a block whose `c0.z` and `c1.x` this boot *chose* came back through the program. That is
+not "the load is not lost" — it is the stronger statement this port has been missing:
+
+**The FS constant block is delivered from the address the packet declares, and its contents are read, on
+every arm, at two different offsets.** The `CP_LOAD_STATE` + `SS_INDIRECT` path is correct for the
+constant file, measured at both ends (address and contents) on 120 arms.
+
+The duplicate load's absence is confirmed too: `stream width 155..172`, b583's `158..175`.
+
+### The population, settled
+
+b582's verdict counted **9** zero-const halves. b583's capture, counted directly, has **8** — and they
+alternate:
+
+```
+(7,'right') (22,'left') (37,'right') (52,'left') (67,'right') (82,'left') (97,'right') (112,'left')
+```
+
+which is the 15-step stride through a two-arm frame: an odd arm is draw 1 (the whole box, so the right
+half) and an even arm is draw 2 (`x < 32`, the left half). The alternation §7.112 had to patch with a
+`+1/+0` correction is the same fact. **b582's ninth was its own half-mapping, not an arm.** In b584 the
+count is 0, because all eight now name themselves.
+
+### State of F5
+
+**F5 is complete: tests 1, 2a, 2b, 3a, 3b and 4 all pass, and the "periodic anomaly" that five boots
+chased was the sweep's own control slot.** §7.110/§7.112/§7.114 are marked CORRECTED in place; the ring
+exclusion, the per-arm latch and every F5 test stand.
+
+Health: `abort() 5`, `OP2 panic 0`, no refusal, one `##### SESSION` marker, display lines to 670 s of the
+720 s window. The console-silence fault did not reproduce — the seventh boot in a row without it.
+
+### What is actually open now
+
+1. **The per-arm latch (§7.106)** is the one structural limitation left in the drawing path: the whole
+   texture state is captured at the first draw of each arm, so *a frame that needs two texture states is a
+   frame this driver draws wrong*. Every F5 test passed by keeping one texture state per arm. This is now
+   the top correctness item, and it was unblocked by closing the anomaly.
+2. "One commit" — a frame is two submissions because the stream builder takes one index count. That is
+   performance, not correctness, and it is stated as untested rather than assumed.
+3. The b578–b584 instrumentation is diagnostic scaffolding. It costs log bandwidth on a console that has
+   gone silent four times, and it should be retired deliberately rather than accumulated.
+
+## 7.118 — b585: the flush is not the latch, and the page is only mostly coherent
+
+### The hypothesis, and its premise was already false
+
+§7.106 says a second draw's texture state is never re-read while a state change across an arm boundary is,
+and both are submission boundaries. The one thing that happens per arm and not per draw was this line in
+`drawPrepare()`: the only flush of the constant page — the page that holds the FS constants **and** the
+texture tables, i.e. every input the latch is about. So the candidate was coherency: the state reaches the
+GPU only because the flush pushes it, and a second draw inside an arm has no flush in front of it.
+
+b585 removed the flush on arms 30..59 and printed, per arm, the dword the CPU wrote. The control is the
+other 90 arms, which keep theirs.
+
+**The boot refuted its own premise before it refuted the hypothesis:** `238` `b585 F` lines for 120 arms.
+`drawPrepare()` runs **twice per arm** — b581's `subs == 2`, seen directly — so there is no arm in which
+the flush is missing between the two draws. "A second draw has no flush in front of it" was false as
+stated. The verdict dedupes by arm (238 → 120) rather than counting the two calls as a population.
+
+### The answer
+
+```
+flushed   : 89/89 name themselves
+UNflushed : 28/30 name themselves
+arm 37  flush 0  got 0x0016ffff  expected 0x0025ffff  c0z 0x3e160000
+arm 39  flush 0  got 0xff26ffff  expected 0xff27ffff  c0z 0x3e1e0000
+```
+
+**The flush is not the delivery.** Twenty-eight of thirty arms with no flush at all still read the dword
+the CPU wrote in the same arm. The state reaches the GPU without it, so coherency is not the latch and
+§7.106 stands unexplained by this route.
+
+### What the boot did find, and it is worth keeping
+
+Two arms read **stale content at the correct address**, and both are stale by exactly the age of the
+*line* they read:
+
+| arm | block | read | distance | why that distance |
+|---|---|---|---|---|
+| 37 | +128 | `0x16` = 22 | **15** | the +128 block is written only on the sweep's slot-6 arms, so its last write was 15 arms earlier |
+| 39 | +0 | `0x26` = 38 | **1** | the +0 block is written every arm, so its last write was the arm before |
+
+That is a per-line write-back effect, not an addressing error: the load named the right block both times
+and got an older value out of it. `op2_flush_dcache` is `dc civac` per 64-byte line over the range, so
+without it a dirty line stays in the CPU cache until something else drains it — and "something else"
+drains it most of the time, which is why the failure rate is 2/30 and not 30/30.
+
+**So the flush stays.** It is not the answer to §7.106, and it is a real safety net: 2 wrong reads out of
+30 without it is exactly the kind of fault that looks like a bug somewhere else.
+
+### Why the verdict printed MIXED, and why that was right
+
+The pre-registration offered two branches — "the flush delivers" and "the part snoops" — and the data is
+neither: it is snooped 28 times and pushed 2 times. The verdict refused to fold that into whichever family
+was larger, which is correct, and the reading above comes from the two rows it printed rather than from
+its own label. **A mixed answer is a finding when the mixture has a structure; here the structure is the
+line's age.**
+
+### What is left for the latch
+
+b436 measured this GPU's fetches to be **cached per address** — "the same address with new contents returns
+the old bytes". That is the same shape as the latch, and it is the one candidate consistent with every
+null in b570..b577 (`INDX`, `SWIZ_X`, the transport, `mip[0]`: each was changed *at the same address*, and
+none reached the second draw, while b565 changed `mip[0]` to a *different page* across an arm and the
+colour followed). The next instrument for §7.106 is therefore a descriptor block at a second address, not
+another field at the first one.
+
+It is worth stating plainly that this is not blocking anything today: the current frame draws two texture
+states correctly by putting them on two arms, one submission each. §7.106 is a structural limit on
+*performance and shape* (a frame that needs two texture states in one submission), not a wrong pixel.
+
+Health: `abort() 3`, `OP2 panic 0`, no refusal, 60 frames, 120 arms -- **and the console silence
+reproduced**, which it had not done in the eight boots before this one: three `##### SESSION` markers
+at 19:54:07, 19:57:01 and 19:59:46, i.e. two silence breaks with the reader reopening each time. The
+sweep completed inside session 1, so the measurement above is unaffected; but the fault is live, it is
+not panic-driven, and it is now reproducible often enough to instrument rather than hope away.
+
+## 7.119 — b586: the flush restored, and §7.118 confirmed in both directions
+
+### Two jobs, one boot
+
+b585 removed the constant-page flush on arms 30..59 to test whether coherency was the per-arm latch. It was
+not (28/30 arms still read fresh), but **2 of the 30 read stale**, each by exactly the age of the line.
+That skip is a deliberate defect and it does not stay in the driver. b586 reverts it, and the revert is
+also the reversal test of b585's attribution: an explanation that only fits one direction is a hypothesis,
+and putting the thing back is how it becomes a measurement.
+
+`doFlush = true` on every arm, and the line is kept so the capture still says per arm that the flush ran
+and what the CPU wrote — a boot whose flush state is not printed cannot be compared with b585's at all.
+
+### The result
+
+```
+239 parsed line(s) -> 120 distinct arm(s)   (two per arm: drawPrepare runs twice)
+flush 0 arms: none
+119/119 judged arms name themselves
+
+b585's two stale arms, this boot:
+arm 37   off 128   got 0x0025ffff   expected 0x0025ffff
+arm 39   off 0     got 0xff27ffff   expected 0xff27ffff
+```
+
+Arm 37 read `0x0016ffff` (arm 22, fifteen back) without the flush and reads `0x0025ffff` with it. Arm 39
+read `0xff26ffff` (arm 38, one back) and reads `0xff27ffff`. **Both were named before the boot and both
+moved.** `flush 0 arms: none` is a gate, not a note: if the revert had not reached the image the verdict
+would have refused rather than judged a defect as a control.
+
+**So the staleness was the missing flush.** §7.118's reading stands — the page is only *mostly* coherent,
+`dc civac` is what makes it reliably so, and the flush is a real safety net rather than the answer to
+§7.106. The defect is out of the driver.
+
+Health: `abort() 5`, `OP2 panic 0`, **one `##### SESSION` marker** — the console silence did not reproduce
+this boot, which is consistent with it being intermittent rather than with anything this change touched.
+
+### What the thread now says, in one place
+
+| boot | question | answer |
+|---|---|---|
+| b584 | does the tag follow the load? | **yes**, 119/119; §7.114 excluded by construction |
+| b585 | is the flush the latch? | **no**, 28/30 reach without it; but 2/30 read stale |
+| b586 | was that staleness the flush? | **yes**, both arms clean with it restored |
+
+Three boots, one question answered each time, and the driver is back to a state where every input it writes
+reaches the GPU. §7.106 — the per-arm latch — is untouched by all three and remains what it was: a limit on
+how many texture states a single submission can carry, with b436's per-address fetch cache as the only
+surviving candidate.
+
+> **A grep trap, recorded because it cost a minute:** `grep 'flush 0'` on a b586 capture returns 122 hits
+> and not one of them is the per-arm flush — they are `OP2 KMD: draw tail wait 0 zpass 0 flush 0`, a draw
+> flag that predates this work. Anchor on `b586 F arm`. The verdict does; a bare substring grep does not.
+
+## 7.120 — b587: M3 reaches the scanout, and the boot dies of my own instrument
+
+b587 was the first kernel-only M3 step: `op2_gpu8916_draw_into(surface, box)`, called once from
+`AppleCLCD::vsyncFired` on `op2gt=1`, pointed at the surface the display pipe is actually scanning
+(`default surface 1`, `op2_surface_create_physical(0x83200000, 480, 854, 1920, BGRA)`). Same entry point
+the sweep uses, same box, same program. The only variable is **which surface** — the one thing the sweep
+could never vary.
+
+It drew:
+
+```
+OP2 GPU8916 F4b: draw id 1 phys 0x83200000 480x854 pitch 1920 box 64 geom 64x64/1920
+    fences 4/4 changed 4096/4096 box r0-63 c0-63 outside 1 first 0xff14ffff 9671 us
+OP2 GPU8916 F4b-2b: b587 M3 surface 1 box 64 phys 0x83200000 landed 4 changed 4096/4096
+    first 0xff14ffff rows 0..63 cols 0..63 outside 1 us 9671
+```
+
+`changed 4096/4096` at `rows 0..63 cols 0..63` on the scanout's own physical address, `fences 4/4`.
+`first 0xff14ffff` is arm 20's tag — `0x14 = 20`, and `b584 C arm 20 … expect 0xff14ffff` is the line that
+predicted it. So the draw carried the live arm's identity into the surface the pipe reads.
+
+**Then the kernel died, and the death is the finding.**
+
+```
+OP2 PANIC: Kernel data abort. (saved state: 0xfffffff004212fb0)
+    x24: 0xff13ffffff13ffff
+    pc:  0xfffffff007372528  esr: 0x96000004  far: 0xff13ffffff14003f
+cpu_signal failed in DebuggerXCallEnter
+VIVO: initiat
+```
+
+Symbolised against `xnu/BUILD/obj/kernel.development.msm8916` (base `0xfffffff007004000`):
+`pc = _cache_lookup_path+0x358`, which is
+
+```
+fffffff007372514:  ldr  x24, [x10, x8, lsl #3]   ; x24 = namecache_hash[bucket]
+fffffff007372528:  ldr  x8,  [x24, #0x40]        ; <-- fault
+```
+
+and `x24 + 0x40 = 0xff13ffffff13ffff + 0x40 = 0xff13ffffff14003f` — **the fault address is the bad pointer
+plus the field offset, to the byte.** `0xff13ffffff13ffff` is two copies of `0xff13ffff`, which is arm 19's
+fragment colour: eight bytes of the probe's uniform output sitting in a kernel hash table where a
+`struct namecache *` belongs. `esr 0x96000004` = same-EL data abort, translation fault level 0. The panic
+handler's own reset message is cut mid-word (`VIVO: initiat…`, `machine_routines.c:725`) by the console
+death that has been open since b556, and the phone came back in fastboot — which is where the 720 s
+capture window ends.
+
+### The cause is the call, not the draw
+
+**`drawSurface()` has no lock, and nothing else in this driver does either** (`grep -c 'IOLock\|IOSimpleLock\|mutex'`
+over `OP2GPU8916.cpp` = 0). b587 called it from the framebuffer's vsync **workloop** while the plugin's
+thread was inside it. Three readings, all inside the capture, none of them an argument:
+
+1. **The sweep's own arm lines sit inside the M3 call.** Between the M3 control draw and the M3 surface
+   draw the log carries arm 19's and arm 20's full draws — `b584 C arm 20`, `b586 F arm 20`, `b511 vb
+   page`, `b584 L arm 20`, `pair A: fences 4/4`, `b580 ARM arm 20 … landed 4`, `b581 T arm 20 … subs 1`.
+   One `drawSurface()` call, and another thread's arm ran in the middle of it.
+2. **The tag moved under it.** The M3 control draw read `first 0xff13ffff` (arm 19) and the M3 surface
+   draw read `first 0xff14ffff` (arm 20). The only writer of that tag is `drawPrepare()` from
+   `op2_b582_arm_const(gOP2ArmN)`, on the sweep's thread.
+3. **`changed 256/4096` on the control.** Both threads draw their control into the *same* 16 KB page
+   (`fDrawTgtPhys`) and both pre-fill it with `0xcdcdcdcd`; a second pre-fill between one thread's draw
+   and its read-back leaves exactly the intersection. In eight boots of captures every control draw reads
+   `4096/4096` (odd arm), `2048/4096` (even arm, left half) or `0/4096` (before the first draw).
+   **`256` appears exactly once, and it is this one.**
+
+`op2_gpu_ring_append()` reads `CP_RB_WPTR` and returns it as the append position; the caller writes there
+and publishes. Two threads that both read the same WPTR both build at the same offset, and the GPU then
+executes a blend of two PM4 streams. A blend is how a colour-buffer base register becomes a value no
+program wrote — and a fragment write to that value is exactly eight bytes of `0xff13ffff` in the namecache.
+Session 2 is the control: same call, no collision, no 256, no panic.
+
+### Session 2: the same boot again, and it survives
+
+The panic handler's "autonomous panic reset to recovery" reset the phone, it booted the same image, and the
+console reopened at **20:49:08** — the capture is 716,412 B and has **two `##### SESSION` markers**. The
+second boot drew the same box into the same surface at the same vsync:
+
+```
+OP2 GPU8916 F4b: draw id 1 phys 0x83200000 480x854 pitch 1920 box 64 geom 64x64/1920
+    fences 4/4 changed 4096/4096 box r0-63 c0-63 outside 0 first 0xff0bffff 26997 us
+OP2 GPU8916 F4b-2b: b587 M3 surface 1 box 64 phys 0x83200000 landed 4 changed 4096/4096
+    first 0xff0bffff rows 0..63 cols 0..63 outside 0 us 26997
+```
+
+`0x0b` = 11, the arm that was live, and `outside 0`. No panic: the boot went on to `timer tick: 44500`,
+eMMC traffic and a full userland (`logd`, `launchd`, `rapportd`, `callservicesd`).
+
+**Session 2's 122 control draws are `{0, 2048, 4096}` and not one of them is 256.** Same build, same call,
+same surface, same vsync, same box — one session carries the 256 and dies, the other carries 2048 and
+lives. That is the two-sided comparison the first reading of this boot did not have, and it is what turns
+"two threads were probably inside it" into "the boot that had two threads inside it is the boot that
+died". Session 1's `outside 1` goes with them: a mangled stream wrote *somewhere else in the same
+surface*, and the tail checksum is what noticed.
+
+### What this does and does not say
+
+- **Does:** the M3 *route* works, twice. A named surface, resolved from the driver's own table to its
+  physical address, drawn by the same `drawSurface()` the sweep uses, retires 4/4 and reports the box at
+  rows 0..63, cols 0..63 with the live arm's colour.
+- **Does not:** say the panel moved. **`no swap for … nz~…` never printed in either session, and it never
+  can while a client is drawing:** the readout is gated on `(count % 600) == 0 && !flush`, and
+  `flush = fDirty && (count % fFlushTicks) == 0` with `fFlushTicks = 4` on this panel — 600 is a multiple
+  of 4, so the readout requires `!fDirty` and a dirty framebuffer is the normal state. The b587 verdict
+  made that line its precondition and could therefore only ever refuse; b588 samples the surface with
+  `op2_fb_sample_nz()` either side of the draw instead.
+- **Does not:** make `outside 1` mean anything on its own. `m->outside` is a boolean (`sumA != sumB ||
+  …`), not a count; it is read here as part of the same event as the 256, not as a separate finding.
+- **Retracts** the reading that `first 0xff14ffff` was an anomaly: `0x14` is 20, the arm that was live, and
+  `b584 C arm 20` predicted that exact dword one line earlier.
+- **Records a defect in b587's own verdict:** its health line counts `"OP2 panic"` and the kernel prints
+  `OP2 PANIC`, so it reported `OP2 panic 0` on a capture that contains one. A case-sensitive substring is
+  not a match, and a health counter that cannot see the failure it exists to count is worse than none.
+
+### The instrument this boot earns
+
+`256/4096` is a **fingerprint of an invalid capture**, and it is cheap to test: a boot whose control draws
+read anything outside `{0, 2048, 4096}` is a boot where two threads were inside `drawInto()`, and nothing
+else in it can be believed. b588's verdict refuses on that alone, before it looks at M3.
+
+The fix is one lock with two entry points. `op2_kmd_submit()` takes it around the name and the draw
+(`op2_c3_fs_where` / `op2_c3_fs_arm` must be inside it, or the M3 draw can have its `where` changed under
+it), `op2_gpu8916_draw_into()` takes it around its one draw, and `drawSurface()` **refuses** if it is
+called without it — a guard at the entry points is the b524 shape ("a guard that runs after the write
+cannot prevent the write"), so the guard is *inside* the function that must not be re-entered. A
+contention counter (`IOLockTryLock` fails → count → `IOLockLock`) makes the lock's own work measurable:
+the M3 line will print `waited N`, and N > 0 is the collision, seen rather than inferred.
+
+And the panel readout should not have to survive ten seconds of a boot that may not: b588 samples the
+scanout surface with `op2_fb_sample_nz()` immediately **before and after** its draw. The sampler strides 8
+in x and y, so a 64x64 box at (0,0) contributes exactly 64 samples of the 6,420 the surface has, and the
+delta is ours whether or not the pipe is looked at again.
+
+## 7.121 — b588 (pre-registered): the draw lock, and what each outcome means
+
+Image `out/b588-b1.img`, sha256 `2173c974a9a947576c4dc1355b10ed59cca112b89d16d4c2742d3dbfe560c58d`,
+255-byte cmdline (`… op2gt=1`), kernel only. Built clean; preflight passes it and rejects b587's image on
+the new required strings.
+
+**What changed.** `gOP2DrawLock` (`IOLockAlloc` in `OP2GPU8916::start`), taken by
+`op2_gpu8916_draw_begin()` / `op2_gpu8916_draw_end()` from exactly two entry points —
+`op2_kmd_submit()` (around the name **and** the draw, for SUB_DECLARE, SUB_DRAW/SUB_SHADED and SUB_FILL)
+and `op2_gpu8916_draw_into()` (around its one draw). `drawSurface()` now **refuses** if `gOP2DrawLocked`
+is 0: the guard is inside the function that must not be re-entered, because a lock taken by callers
+protects only the callers that remember (b524's shape).
+
+**What it measures.** `op2_gpu8916_draw_begin()` uses `IOLockTryLock` first and counts the block, so
+`waited N` on the M3 line is the collision *seen*. And the M3 line's neighbour is new:
+`op2_fb_sample_nz()` on the scanout immediately before and after the draw — the readout that §7.120 showed
+can never fire while the framebuffer is dirty.
+
+**The predictions, written before the boot.**
+
+| reading | meaning |
+|---|---|
+| control draws all in `{0, 2048, 4096}` | the instrument is clean. Any other value is the b587 race fingerprint and the verdict refuses before it looks at M3. |
+| `waited 0` | the sweep was not inside `drawSurface()` when the framebuffer asked. The lock was never needed *this* boot — which is not the same as the lock being unnecessary: b587's session 1 is what happens when the timing differs. |
+| `waited > 0` | the two paths met, and the boot survived it. That is the strongest form of the result: the collision that panicked b587 is now a queue. |
+| `changed 4096/4096`, `first 0xff<arm>ffff`, `rows 0..63 cols 0..63`, `outside 0` | the draw is the same draw b587's session 2 made. |
+| `nz` delta > 0, at most 64 | the box is in the surface object the framebuffer calls `fSurface` and hands to the pipe. M3's memory half is met **with the lock held**. |
+| `outside 1` again | the tail checksum moved without a second thread in the call — that would be a real finding, and the only other writer to that surface is the console. It is not expected. |
+| any `OP2 PANIC` | the lock did not remove the collision, and §7.120's attribution is wrong. That is the outcome that costs the most and teaches the most. |
+
+**The panel is still not the question this boot asks.** `nz` before/after is the surface, not the screen;
+the pipe's own readout needs a clean framebuffer and this build does not create one. If the delta is
+positive and the panel is still blank, the next question is the pipe's address (`0x83200000` on both
+sides) and the scaler, not the draw.
+
+## 7.122 — b588: the lock holds, the collision was real, and the panel's blank is the COMPOSITOR's source
+
+Image `out/b588-b1.img` sha256 `2173c974a9a947576c4dc1355b10ed59cca112b89d16d4c2742d3dbfe560c58d`.
+Capture 1,333,503 B, **one session, no panic**.
+
+### The lock did its job, and the boot says so in its own words
+
+```
+OP2 GPU8916 F4b-2b: b588 DRAW LOCK allocated -- one draw at a time, plugin and framebuffer together
+OP2 GPU8916 F4b-2b: b588 DRAW LOCK CONTENDED -- another thread was inside drawSurface(); this draw waited for it.
+    b587's panic was this without the wait
+```
+
+`waited 1` on the M3 line. The collision §7.120 inferred from a `256/4096` control reading **happened
+again on this boot**, was counted, and was absorbed:
+
+```
+draw id 1 phys 0x83200000 480x854 pitch 1920 box 64 geom 64x64/1920
+    fences 4/4 changed 4096/4096 box r0-63 c0-63 outside 0 first 0xff21ffff 5722 us
+b587 M3 surface 1 box 64 phys 0x83200000 landed 4 changed 4096/4096 first 0xff21ffff
+    rows 0..63 cols 0..63 outside 0 us 5722 lock 1 waited 1
+b588 M3 scanout nz 95 -> 159 of 6420 (delta 64), bbox x 0..336 y 0..480
+```
+
+- **122 control draws, readings `{0, 2048, 4096}`** — not one 256. The fingerprint that marked b587's
+  first session invalid is absent, and it is absent *while the lock reports contention*, which is the
+  strongest form this can take: the two threads met and the instrument stayed clean.
+- `first 0xff21ffff` — `0x21` = 33, the arm that was live (`b584 C arm 33 … expect 0xff21ffff`).
+- `outside 0`, and `nz` rose **exactly 64** — the 64 samples a 64x64 box at (0,0) can reach on this
+  surface's 8-pixel grid, out of 6,420. Not "some", not "more than zero": the number the geometry
+  predicts.
+- The draw took **5,722 us** against b587's 9,671 and 26,997: it started when the other thread let go.
+
+**M3's memory half is met, with the lock held, on the surface the framebuffer hands the pipe.**
+
+### And the panel is still blank — for a reason none of these numbers could show
+
+The same capture, a few hundred lines later:
+
+```
+OP2 FB: b478 census #1 1 surfaces, 1 full-screen, fullest 2 1242x2208 nz~212/43056 (0.4%) shown 2 nz~212/43056
+OP2 FB TL min1: presents=4 kicks=106 shown=2 panel_nz=1/412 surface_nz=212/43056
+    active=0x83200000 direct=0x95f54000 fphys=0x83200000 off=0
+OP2 FB CP: copy=4 skip_src=0 skip_bounds=0 surf=1242x2208 bpr=5120 off=0x0 len=0xac8000 dst_nz=1
+OP2 FB SRC: src_nz_at_copy=201 (cap 200) dst_nz=1 panel_nz=1 surface_nz=212
+```
+
+The compositor is not showing `0x83200000`. It is **copying surface 2 — the client's 1242x2208 render
+surface at `0x95f54000` — over it**, 480x854 at stride 1920, on every present (`copy=4, 10, 16, … 34`).
+`direct=0x95f54000` is the flip the driver *could* make and does not. So:
+
+1. **Anything drawn into surface 1 is erased before the panel can see it.** b587 and b588 both aimed
+   there. That is why `outside`, `changed` and `first` were all correct and the panel never moved: the
+   measurement was right and the target was wrong.
+2. **The blank panel is the CLIENT surface being empty**, not the copy being broken: `surface_nz=212 of
+   43,056` = 0.4%, and a faithful downsample of 0.4% into 412 samples is ~1 sample, which is exactly
+   `dst_nz=1/412`. The copy is doing its job on an almost-empty source.
+3. **A 64x64 box cannot survive that copy even if it were in the source.** 4,096 px of 2,743,296 is
+   0.15%; through the 1242→480 downsampler it is under one pixel of the panel. The box was never a
+   visible test — it is a *memory* test, and it has now passed as one.
+
+### What M3 becomes
+
+The denominator in docs/10's M3 line — "`panel_nz` is a large fraction of 43056 instead of 456" — is
+**43,056, and that is the client surface's sample count, not the panel's** (6,420). So M3 was always a
+statement about the surface the compositor reads, and the right target is `op2_fb_last_shown_id`
+(surface 2 on this boot), not `fSurface->id`.
+
+The next instrument, in order:
+
+| boot | change | reading that closes it |
+|---|---|---|
+| b589 | draw into the surface the compositor shows, not the panel buffer, with a quad that covers a real fraction of it (a full-width band, not a 64 box) | `surface_nz` jumps by the band's own sample count, and `panel_nz` follows within a present |
+| b590 | if `panel_nz` does not follow, the downsampler is the defect: `dst_nz` against the source's own sample count, per present | `dst_nz` tracks `src_nz_at_copy` or it does not |
+| b591 | then the direct flip (`direct=0x95f54000`) instead of the copy, with the scaler | the pipe's `src0` changes and `panel_nz` is the source's |
+
+This is the same boundary the MediaTek port sits on: their Metal-drawn UI and Photos work and their
+texture-heavy wallpapers do not, which is a source-content question, not a compositor one. Their
+compositor reads a surface Metal filled. Ours reads a surface Metal has barely touched — 0.4%.
+
+**Health.** No panic, one session. `abort()` 71, and it is not this build: 66 are `pkd` in a restart loop
+and 5 are `cloudd`, which is b586's own count. Both begin at line 5,451 — long after the draw at 2,714 —
+and neither is a kernel path.
+
+## 7.123 — b589: the band reaches the PANEL, and the rasteriser gives it a quarter of the width
+
+Image `out/b589-b1.img` sha256 `48adf202bfc22efbc2305628988e71f2db2c46cce1e88a4dc28fa00622b574d1`.
+Capture 1,334,527 B, one session, no panic, 122 controls all `{0, 2048, 4096}`.
+
+**What changed.** The M3 draw aims at `op2_fb_last_shown_id` (the surface `present()` copies) and waits for a
+present, so the id is real — it fired at vsync 2305, not 1810. The vertex page and `gOP2DrawGeom` get a band
+(`gOP2M3BandW/H`), gated on `gOP2FsArm == 0` so the sweep's 64x64 quad and every F5 measurement are
+untouched. The measurement window stays 64x64, so `outside` is expected to be 1.
+
+```
+OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys 0xb2287000 landed 4 changed 0/4096
+    first 0xff78ffff rows 0..0 cols 0..0 outside 1 us 792 lock 1 waited 0 band 1242x256
+OP2 FB: b589 M3 source nz 212 -> 308 of 43056 (delta 96) on surface 2
+OP2 FB: copy 1242x2208 -> 480x854 stride 1920 dst_nz=4/412
+OP2 FB: HALF-BLACK? present #2 surf 2 (1242x2208) top_nz~308 bottom_nz=0
+```
+
+`0xff78ffff` = RGB(120,255,255) — **cyan**. `changed 0` because the window already held that colour from
+the sweep's own draw of the same arm (the band and the box use the same program).
+
+**The band is on the panel.** The surface's own ASCII dump (`op2_fb_ascii_surface`, 48x40 over 1242x2208)
+grew from two rows in b588 to five in b589, and the copy's destination rose `1 -> 4` of 412 — the first
+time a draw this driver made has been visible on the screen.
+
+**But the width is not the width the geometry declares.** The band asked for 1242x256; the ASCII shows a
+narrow tall shape — about three characters (≈78 px) wide and five rows (≈256 px) tall — beside the 64x64
+box, which is the *square* in the P a human sees. `nz` rose **96** samples where the band predicts 4,960,
+and the copy carried 3 of them. So the height is honoured and the **width is clipped to about a sixteenth
+of the surface**, or the fragments are being rejected across the rest of each row.
+
+**The prediction failed and it is recorded as a failure.** §7.121 predicted a band of 4,960 samples and a
+`dst_nz` near 44. The reading is 96 and 4. What the boot establishes is narrower and still worth having:
+a GPU draw aimed at the compositor's surface reaches the panel, and the rasteriser does not draw the
+rectangle the vertex page asks for.
+
+**b590 must measure the extent before it changes anything.** Two lines, both free: the source sample
+already leaves `op2_fb_samp_x0..y1` set (b588's verdict printed them; b589's did not), and
+`op2_fb_ascii_surface(tgt, "band")` right after the draw turns the shape into 40 rows of text at the
+moment it is drawn. Candidates to separate with that reading: the vertex x (a float, written verbatim),
+`GRAS_SC_SCREEN_SCISSOR`, and the `(w >> 5) << 4` field at :14020 — a 1242 there is 38, and 38<<4 is 608,
+not 78, so the scissor is the likelier of the two.
+
+## §7.124 — b590: the band is 32 px of a 1242-px quad, and the control draw says why
+
+Image `out/b590-b1.img` sha256 `bb41d380510df71ba9c117ea46a164f33a612a4f6c7d5a2b2d400c7f7bbbe8ab`.
+Capture `/tmp/b590-live.log`, 795,903 B, one `##### SESSION`, no panic, 122 control draws reading
+`{0, 2048, 4096}`. The console stopped writing at `timer tick: 156500` with the kernel alive -- §7.120's
+open issue, not a fault of this boot.
+
+**What changed: the instrument, not the draw.** Rows 0..255 of the target are filled with `0xffab12cd` — a
+value no program in this driver produces — before the draw, and every pixel is classified after it: `ours`
+(fragment colour), `zero` (a black write), `other` (a blend or a third writer, value printed), `untouched`
+(the sentinel). The extent is the bbox of everything that is **not** the sentinel, so it does not depend on
+the colour at all. That is the one thing §7.123 could not do: its `+96` non-zero samples are equally
+consistent with **32 px of cyan** and **1242 px of black**, and no reading of that capture separates them.
+
+```
+OP2 FB: b590 before: surface 2 1242x2208 bpr 5120 nz 212/43056 content x 0..1240 y 0..56
+OP2 FB: b590 sentinel 0xffab12cd into rows 0..255 of 1242 columns, bpr 5120
+OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys 0x978f9000 landed 4 changed 2048/4096
+    first 0xff78ffff rows 0..63 cols 0..31 outside 1 us 905 lock 1 waited 0 band 1242x256
+OP2 FB: b590 after: nz 4992/43056 content x 0..1240 y 0..248
+OP2 FB: b590 written x 0..31 y 0..255 (32x256) -- ours 0 zero 0 other 8192 untouched 309760
+OP2 FB: b590 other first ff78ffff/8192 00000000/0 00000000/0 00000000/0
+OP2 FB: b590 map r0|#+..............................................|
+```
+
+**P1 confirmed, P3 excluded.** 8,192 px written = exactly 32 x 256, all `0xff78ffff`; **309,760 px untouched
+and 0 px black**. So the fragments were never generated beyond x=31 — this is a clip, not a colour, and the
+height (256 of 256) is honoured. §7.123's inference is now a measurement, and the number is 32, not "about
+78" and not "a sixteenth".
+
+**The falsifier is in the same submission.** The control draw, into the driver's own **64x64** page at pitch
+256 — a different surface with a different width — read `changed 2048/4096` too:
+
+```
+OP2 GPU8916 F4b: control into the driver's own page 0x91b95000: fences 4/4 changed 2048/4096
+    outside 0 first 0xff78ffff (prefill 0xcdcdcdcd)
+```
+
+A clip identical on a 1242-wide surface and a 64-wide one **cannot be a property of either target**. That
+kills every geometry theory in one line: the pitch, the width, `BIN_WIDTH` (`(w>>5)&0xff)<<4`, the bin
+size, the viewport, and the vertex x. The only per-draw state here that bounds x is
+`GRAS_SC_SCREEN_SCISSOR` (0x2074), and it is written from `gOP2C3ScissorW`.
+
+**And that global is leaked.** It is set to `A306_OVERLAP_SPLIT` (32) by the overlap test's second draw
+(`:21372`) and cleared **only on the failure path** (`:21377`). On success it outlives its draw:
+
+- 120 of the sweep's 122 draws into surface 2 read `changed 2048/4096 box r0-63 c0-31` — this scissor
+  working as designed;
+- the last submission before the band was `arm 120 pair 1` (`b580 ARM arm 120 pair 1 seq 244`), i.e. the
+  branch that sets it;
+- `waited 0` on the band's own line, so the sweep was idle and the band inherited the state rather than
+  racing it;
+- b588's M3 box read `changed 4096/4096` (full width) because it ran **mid-sweep** with `waited 1`, right
+  after a pair-A draw where the scissor is 0. Same code, a different leftover.
+
+That is the b560 shape of defect exactly: **a global that outlives its draw**, and it is why b589's band
+drew 32 px of a 1242-px quad.
+
+**The panel is the fourth witness, and the photograph of it is the fifth.** User report: *"starting top
+left cyan vertical bar 10%, purple/magenta 90% to end"*, then a photograph (`color-band.jpeg`). The violet is
+the sentinel — 1242 rows of it — so **the 1242 -> 480 copy carries the full width**, which is a new fact:
+b589 could not tell a narrow draw from a lossy copy, and this boot separates them.
+
+The photograph was decoded and measured rather than read (1200x1600, PNG via `zlib`, 100 rows through the
+band):
+
+| | photo px | maps to |
+|---|---|---|
+| cyan strip | median **16** (min 0, max 17) | 16 / 1.21 = **13.2 panel px** |
+| band width | median **580** | 580 / 1.21 = **479 panel px** = the full width |
+| ratio | **2.76 %** | 34 source px, against the log's 32 |
+
+1.21 is 580 photo px per 480 panel px. The prediction from the log is 32 source px -> 12.4 panel px -> 15.0
+photo px, and the measurement is 16. So **the photograph agrees with the probe to within one photo pixel**,
+and the "10 %" in the verbal report was an estimate on a 13-px bar — recorded as an estimate, superseded by
+the measurement. The structure (a narrow strip at the top left, the full-width band behind it) is P1, and
+the band's height in the photograph is 128 px of a ~1100-px panel = 11.6 %, against 256 of 2208 = 99 panel
+rows = 11.6 %.
+
+**An instrument defect, named rather than folded in.** `op2_fb_band_ours()` tested R in bits 0..7 and B in
+bits 16..23, i.e. it read the dword as RGBA. The fragments are **BGRA** in memory (RULES, from b554:
+"0xffff0000 is RED, byte 2"), so `0xff78ffff` — B=ff G=ff R=78 A=ff — was counted as `other` and printed as
+`other first ff78ffff/8192`. That is a **label, not a measurement**: the extent, the untouched count and
+`changed` were all correct on that boot, and the value it printed is the fragment colour to the byte. The
+predicate is fixed for b591; the b590 capture is re-sliced through `tools/b590-verdict.py`, which relabels
+from the printed value and says so, rather than re-flashing a boot to correct a bucket.
+
+**b591, pre-registered.** One statement: `gOP2C3ScissorW = 0U` after the pair draws, at the leak — not in
+the band's entry, because the leak is that line's fault and a draw must not leave state the next draw did
+not ask for. Every caller sets all three before its own draw, so it is inert for the sweep; the boot
+re-measures that rather than assuming it.
+
+| reading | prediction |
+|---|---|
+| `b591 BAND SCISSOR x 0 w 0 h 0` | the override is clear at the band |
+| `written` | `x 0..1241 y 0..255`, ours 317,952, zero 0, other 0, **untouched 0** |
+| `changed` | 4096/4096 (and the control 2048/4096 — the control's clip is the pair's own business) |
+| panel | an **all-cyan** top band, 480 x ~99, and **no violet anywhere** |
+
+If `written` is still 32 px while the scissor line reads 0, the clip is not the scissor, and the next
+candidates are the vertex `x` (a verbatim float) and the rasteriser state that b590 could not separate.
+
+## §7.125 — b591 boots and draws; the capture was lost, and the loss was ours
+
+Image `out/b591-b1.img` sha256 `bc9db6ddf9b028aa96592c2529228b58e76ac1cbe346abe86fada6782249e08d`.
+One statement changed the driver: `gOP2C3ScissorW = 0U` after the overlap test's two draws (`:21387`), at the
+leak rather than in the band's entry; plus b590's `ours` predicate corrected to BGRA (a label, §7.124); plus a
+`b591 BAND SCISSOR x %u w %u h %u` line that prints the inherited state before the draw uses it. Preflight
+proven both ways — b591-b1 rc=0, b590-b1 rc=1 (the marker is measured absent from b590's image).
+
+**The band's result is UNMEASURED, and this section does not claim one.** The boot ran, the sweep ran, the
+draw ran — and the capture stopped at 7,935 bytes, mid-token, at `OP2CPU(1): ACC map begi`. That is a
+truncated tail, so it names no side that cut it (§RULES). The bookkeeping that classifies it is a *re-probe*
+of the same phone:
+
+```
+22:28  timer tick: 126000  reads=957465 multi=11657 pc=0xfffffff00716876c
+22:30  timer tick: 163500 ... 164500
+       OP2 FB: b476 no swap for 271 s -- scan shows 2, was 2 (nz~4992)
+       VivoTouch: F11 alive n=1260 changes=6
+```
+
+The kernel had been alive the whole time. So the boot did not hang at CPU1, the sweep was not skipped, and
+the panel has been carrying whatever the band drew since vsync ~1810.
+
+**What actually cut it: `tools/m2-capture.py` gave up on 90 s of silence.**
+
+```python
+if got and time.time() - last > 90:
+    break
+```
+
+The console stalled between `ACC map begi` and `ACC map ok`; the tool broke out of the session, closed the
+port and — with no port present at that instant — never reopened it. **A stalled console that resumes on the
+same fd and a reset are different events, and `os.path.exists` is what tells them apart.** The tool now marks
+a long silence (`##### SILENCE > 90 s: the port is still here, so this is a stalled console and NOT a reset
+-- still reading #####`) and keeps reading; a session ends only when the port goes away or the window closes.
+
+**This reframes the standing open item.** MEMORY has carried "the console goes silent with no panic" since
+b556 with five boots behind it (b556 580 s, b557 700 s, b558 400 s, b559 40 s, b585 2 breaks), and every one
+of those was read as a *console* stall with the kernel alive. That much is still true — but at least this
+instance is a stall that **recovers**, and our reader was converting a recovery into a lost capture. The test
+that separates the two is now cheap and is in the tool: a silence with the port present is a stall; a silence
+with the port gone is a reset. b556/b557/b558/b559/b585 should be re-read with that in mind before the item
+is called a driver problem.
+
+**What the next boot must produce** (§7.124's table, unchanged): `b591 BAND SCISSOR x 0 w 0 h 0`,
+`written x 0..1241 y 0..255` with ours 317,952 and **untouched 0**, `changed 4096/4096`, and a panel that is
+all cyan with no violet. Nothing about this boot narrows those predictions — it only shows that the image
+runs and that the measurement is one capture away.
+
+## §7.126 — b592: eight reps, the scissor clear, the band still 32 px — and the control full
+
+b591's capture was lost (§7.125), so its one-line fix had never been *measured*: the boot ran, the panel
+showed a band, and no number existed. b592 changes nothing about the draw and makes it happen eight times,
+so that the measurement no longer depends on a single tick arriving at a console that is listening.
+
+**The result, and it is a negative one.** Eight reps, all identical:
+
+```
+b592 rep 1..8 of 8 at vsync 2145 / 3610 / 5410 / 7210 / 9010 / 10810 / 12610 / 14410
+b591 BAND SCISSOR x 0 w 0 h 0            (all eight)
+b590 written x 0..31 y 0..255 (32x256)   (all eight)  ours 8192 zero 0 other 0 untouched 309760
+b587 M3 surface 2 ... changed 2048/4096 first 0xff78ffff rows 0..63 cols 0..31
+control into the driver's own page: fences 4/4 changed 4096/4096
+panel_nz=49/412  dst_nz=49/412  surface_nz=4992/43056   (unchanged from b590)
+```
+
+**b591's prediction failed, and it failed in the one way §7.124 said would cost the most and teach the
+most.** The scissor reads `x 0 w 0 h 0` on every rep — the fix took, the override is gone — and the band is
+still 32 px. So the clip was never the screen scissor.
+
+### The falsifier inverted, and that is the whole finding
+
+b590's argument was: the band was clipped to 32 on a 1242-wide target **and the control was clipped to the
+same 32 on a 64-wide target**, and a clip identical on two targets of different widths cannot be a property
+of either, so it is shared state.
+
+b592 has the same instrument pointing the other way. The control now reads **4096/4096** — all sixty-four
+columns — where b590 read 2048. **b591's clear changed the control and did not change the band.** That
+dissociation is the result:
+
+- the shared scissor *was* the control's clip, and b591's fix is real and is now proven;
+- the band's 32 px is therefore a property of **the band's own draw**, and every shared-state explanation
+  of it — the leaked global, and with it the whole family of "the previous draw left something behind" —
+  is excluded by measurement rather than by argument.
+
+That also retires b590's inference cleanly: the two draws were not clipped by one value after all. They
+coincided at 32 because the shared scissor was 32 and the band's own limit is *also* 32 — the same number
+from two different places, which is why one fix could move one and not the other.
+
+### The instrument that had to be fixed before it could measure
+
+The first version of this boot repeated the draw every **600** ticks, four times. `OP2_FB_VSYNC_US` is
+16667, so that is ten seconds, and four reps at 30/40/50/60 s would have sat **entirely inside** the console
+stall that ate b591 — a stall that did not end until ~126 s. A repetition whose whole span is shorter than
+the outage it exists to survive buys nothing, and it would have looked exactly like a resilience fix.
+
+The b590 capture settles the spacing: its draw landed at vsync 2153 about 36 s in, and its 3600-tick
+timeline lines (`OP2 FB TL min1..min5`) are ~62 s apart, so ~58 Hz. The build was redone at **1800 ticks ×
+8** — 30 s to 240 s — before anything was flashed. b587's comment saying "about 39 s at 15 Hz" is wrong by
+a factor of four and is corrected where it is used.
+
+**One number still does not close.** Rep 8 fired at vsync 14410, and the capture's own `timer tick` counter
+reads 191000 when the port goes away — so 14,410 vsync ticks completed in at most 191 s, i.e. ≥75 Hz, where
+16667 us says 60 Hz. Either the vsync timer fires faster than its timeout, or `fVsyncCount` advances more
+than once per fire, or `timer tick` is not milliseconds. This does not touch the measurement — all eight
+reps fired and all eight agree — but it means the wall-clock column of the table above is approximate, and
+the next boot should print both counters on the same line rather than leave two clocks disagreeing in
+silence.
+
+### What is left, and it is now a short list
+
+The band's own draw declares, in code, everything that could bound x. For a 1242-wide band:
+
+| field | value for 1242 × 256 | value for the 64 × 64 control |
+|---|---|---|
+| vertex page | `(0,0) (1242,0) (0,256)` | `(0,0) (64,0) (0,64)` |
+| `RB_FRAME_BUFFER_DIMENSION` | `1242 \| 256<<14` | `64 \| 64<<14` |
+| `GRAS_SC_SCREEN_SCISSOR` TL/BR | `0` / `1241 \| 255<<16` | `0` / `63 \| 63<<16` |
+| `GRAS_SC_WINDOW_SCISSOR` (0x2079) | from `gOP2C3Geom` | from `gOP2C3Geom` |
+| `RB_RENDER_CONTROL.BIN_WIDTH` | `((1242>>5)&0xff)<<4` = **608** | `((64>>5)&0xff)<<4` = **32** |
+
+Every one of those is computed, not measured. Two are worth naming before the next boot because they are
+the only ones whose *unit* is ambiguous in this file's own comments:
+
+- **`BIN_WIDTH` is 32 for the control and 608 for the band.** 32 is also the number the band is clipped to,
+  and the coincidence is not evidence — but it is exactly the kind of coincidence that has cost this
+  project a boot before (§7.116: a control inside the population under test). The field is packed `>>5`
+  with the comment "takes the target's width in PIXELS", and no boot has ever read the register back.
+- **`GRAS_SC_WINDOW_SCISSOR`** is written from `gOP2C3Geom` on every draw and has never been read back
+  either; b359 wrote it and measured nothing.
+
+### What the next boot must do
+
+Not another theory. **Print the five values above for the band's own submission** — the geometry word, both
+scissors' TL/BR, `rbrc`, and the first six floats of the vertex page as bit patterns — and print the same
+five for the control in the same boot. A table with both sides filled in answers the question by inspection;
+the current table has one side computed from source and the other side absent.
+
+The panel is the second witness and it is unchanged: 49/412 with a narrow cyan strip on violet, which is
+what a 32-px draw downsampled to 480 looks like and is not what a 1242-px draw looks like.

@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""
+b590 -- WHAT THE BAND ACTUALLY WROTE, IN PIXELS.
+
+WHERE b589 LEFT IT (docs/11 §7.123)
+
+  The band reached the panel: `first 0xff78ffff`, `source nz 212 -> 308`, the
+  copy's destination rose 1 -> 4, and the user saw a cyan P -- a square with a
+  stem half its width below it. But the stem is narrow and the geometry asked
+  for 1242 px, and every number in that capture fits MORE THAN ONE (width,
+  height) pair:
+
+      +96 samples = 4 sample columns x 32 rows   (32 px wide, 256 tall)
+                  = 8 sample columns x 20 rows   (64 px wide, 160 tall)
+                  = 12 x 16, 16 x 14, ...
+
+  so "the rasteriser gives it a sixteenth of the width" was an inference, not
+  a measurement. And there was a second, worse ambiguity in the same number:
+  `+96` counts NON-ZERO samples, so a band that drew 1242 px of BLACK and a
+  band that drew 32 px of cyan read identically.
+
+WHAT b590 DOES ABOUT IT
+
+  Nothing to the draw. The band's rows are filled with 0xffab12cd -- a value no
+  program in this driver produces -- before the draw, and every pixel of the
+  rectangle is classified after it:
+
+      ours        the fragment colour (opaque cyan, R 0x60..0x90)
+      zero        a black write
+      other       a blend or a third writer; its value is printed
+      untouched   the sentinel: the draw never reached that pixel
+
+  The extent is the bbox of everything that is NOT the sentinel, so it does not
+  depend on the colour at all.
+
+THE THREE PREDICTIONS, WRITTEN BEFORE THE FLASH
+
+  P1  clipped to 32 px, cyan           ours 8192, zero 0, untouched 309760,
+                                       written x 0..31, changed 2048/4096
+  P2  full width, cyan                 ours 317952, zero 0, untouched 0,
+                                       written x 0..1241, changed 4096/4096
+  P3  full width, black past 32        ours 8192, zero 309760, untouched 0,
+                                       written x 0..1241, changed 4096/4096
+
+  P1 is what b589's arithmetic and the user's eye both point at. P3 is the one
+  b589 could not have excluded. P2 would mean b589's +96 was something else
+  entirely and the width was never wrong.
+
+  The panel is a fourth witness and this boot arms it: 1242 rows of the
+  sentinel are copied down to 480, so P1 shows a full-width magenta band with a
+  12-px cyan strip inside it, P2 shows an all-cyan band and no magenta at all,
+  and P3 shows a black band with a cyan strip.
+
+READ THIS VERDICT AS: refusals first (is the capture an instrument?), then the
+extent, then the cross-checks against the GPU's own `changed` and the map.
+"""
+
+import re
+import sys
+
+
+def u(s):
+    return int(s, 16) if s.startswith("0x") else int(s)
+
+
+def is_ours(v):
+    """
+    The fragment colour, in the byte order this driver actually stores.
+
+    b590's kernel predicate tested R in bits 0..7 and B in bits 16..23, i.e.
+    it read the dword as RGBA. The fragments are BGRA in memory: byte 0 is B,
+    byte 1 G, byte 2 R, byte 3 A (RULES, from b554: "0xffff0000 is RED, byte
+    2"). So 0xff78ffff -- the colour the panel shows as cyan -- was counted as
+    `other` and printed as `other first ff78ffff/8192`, which is the fragment
+    colour to the byte.
+
+    This is a LABEL, not a measurement: the extent, the untouched count and
+    `changed` were all correct on that boot. The verdict relabels from the
+    printed value rather than refusing, because the question the boot was
+    asked -- how wide is the band -- is answered by the extent.
+    """
+    b = v & 0xff
+    g = (v >> 8) & 0xff
+    r = (v >> 16) & 0xff
+    return (v >> 24) == 0xff and b >= 0xf0 and g >= 0xf0 and 0x60 <= r <= 0x90
+
+
+def parse(text):
+    lines = text.splitlines()
+    d = dict(
+        before=[], sent=[], after=[], written=[], nothing=[], other=[],
+        rows=[], map=[], gpu=[], ctl=[], copy=[], tl=[], scissor=[],
+        unlocked=[], panics=[], sessions=0, rep=[],
+    )
+    for i, ln in enumerate(lines):
+        m = re.search(r"OP2 FB: b590 before: surface (\d+) (\d+)x(\d+) bpr "
+                      r"(\d+) nz (\d+)/(\d+) content x (\d+)\.\.(\d+) y "
+                      r"(\d+)\.\.(\d+)", ln)
+        if m:
+            d["before"].append(dict(surf=u(m.group(1)), w=u(m.group(2)),
+                                    h=u(m.group(3)), bpr=u(m.group(4)),
+                                    nz=u(m.group(5)), tot=u(m.group(6)),
+                                    cx0=u(m.group(7)), cx1=u(m.group(8)),
+                                    cy0=u(m.group(9)), cy1=u(m.group(10))))
+        m = re.search(r"OP2 FB: b590 sentinel (0x[0-9a-f]+) into rows 0\.\.(\d+) "
+                      r"of (\d+) columns, bpr (\d+)", ln)
+        if m:
+            d["sent"].append(dict(val=u(m.group(1)), row1=u(m.group(2)),
+                                  cols=u(m.group(3)), bpr=u(m.group(4))))
+        m = re.search(r"OP2 FB: b590 after: nz (\d+)/(\d+) content x (\d+)\.\.(\d+) "
+                      r"y (\d+)\.\.(\d+)", ln)
+        if m:
+            d["after"].append(dict(nz=u(m.group(1)), tot=u(m.group(2)),
+                                   cx0=u(m.group(3)), cx1=u(m.group(4)),
+                                   cy0=u(m.group(5)), cy1=u(m.group(6))))
+        m = re.search(r"OP2 FB: b590 written x (\d+)\.\.(\d+) y (\d+)\.\.(\d+) "
+                      r"\((\d+)x(\d+)\) -- ours (\d+) zero (\d+) other (\d+) "
+                      r"untouched (\d+)", ln)
+        if m:
+            d["written"].append(dict(x0=u(m.group(1)), x1=u(m.group(2)),
+                                     y0=u(m.group(3)), y1=u(m.group(4)),
+                                     w=u(m.group(5)), h=u(m.group(6)),
+                                     ours=u(m.group(7)), zero=u(m.group(8)),
+                                     other=u(m.group(9)), sent=u(m.group(10))))
+        m = re.search(r"OP2 FB: b590 written NOTHING in (\d+)x(\d+) -- all (\d+) "
+                      r"px are still the sentinel", ln)
+        if m:
+            d["nothing"].append(dict(w=u(m.group(1)), h=u(m.group(2)),
+                                     sent=u(m.group(3))))
+        m = re.search(r"OP2 FB: b590 other first ([0-9a-f]{8})/(\d+) "
+                      r"([0-9a-f]{8})/(\d+) ([0-9a-f]{8})/(\d+) "
+                      r"([0-9a-f]{8})/(\d+)", ln)
+        if m:
+            d["other"].append([(m.group(1 + 2 * k), u(m.group(2 + 2 * k)))
+                               for k in range(4)])
+        m = re.search(r"OP2 FB: b590 row (\d+) x (\d+)\.\.(\d+) ours (\d+) "
+                      r"zero (\d+) sent (\d+)", ln)
+        if m:
+            d["rows"].append(dict(r=u(m.group(1)), x0=u(m.group(2)),
+                                  x1=u(m.group(3)), ours=u(m.group(4)),
+                                  zero=u(m.group(5)), sent=u(m.group(6))))
+        m = re.search(r"OP2 FB: b590 row (\d+) all sentinel", ln)
+        if m:
+            d["rows"].append(dict(r=u(m.group(1)), x0=None, x1=None, ours=0,
+                                  zero=0, sent=None))
+        m = re.search(r"OP2 FB: b590 map r(\d+)\|(.*)\|", ln)
+        if m:
+            d["map"].append((u(m.group(1)), m.group(2)))
+        m = re.search(r"b587 M3 surface (\d+) box (\d+) phys (0x[0-9a-f]+) "
+                      r"landed (\d+) changed (\d+)/(\d+) first (0x[0-9a-f]+) "
+                      r"rows (\d+)\.\.(\d+) cols (\d+)\.\.(\d+) outside (\d+) "
+                      r"us (\d+) lock (\d+) waited (\d+) band (\d+)x(\d+)", ln)
+        if m:
+            d["gpu"].append(dict(idx=i, surf=u(m.group(1)), box=u(m.group(2)),
+                                 phys=u(m.group(3)), landed=u(m.group(4)),
+                                 changed=u(m.group(5)), total=u(m.group(6)),
+                                 first=u(m.group(7)), outside=u(m.group(12)),
+                                 us=u(m.group(13)), lock=u(m.group(14)),
+                                 waited=u(m.group(15)), bw=u(m.group(16)),
+                                 bh=u(m.group(17))))
+        m = re.search(r"control into the driver's own page 0x[0-9a-f]+: fences "
+                      r"(\d+)/4 changed (\d+)/(\d+)", ln)
+        if m:
+            d["ctl"].append((i, u(m.group(2))))
+        m = re.search(r"OP2 FB: copy \d+x\d+ -> \d+x\d+ stride \d+ dst_nz=(\d+)/(\d+)", ln)
+        if m:
+            d["copy"].append((i, u(m.group(1)), u(m.group(2))))
+        m = re.search(r"OP2 FB TL min1: .*?panel_nz=(\d+)/\d+ surface_nz=(\d+)/\d+", ln)
+        if m:
+            d["tl"].append((i, u(m.group(1)), u(m.group(2))))
+        m = re.search(r"b591 BAND SCISSOR x (\d+) w (\d+) h (\d+)", ln)
+        if m:
+            d["scissor"].append((u(m.group(1)), u(m.group(2)), u(m.group(3))))
+        m = re.search(r"b592 rep (\d+) of (\d+) at vsync (\d+)", ln)
+        if m:
+            d["rep"].append((u(m.group(1)), u(m.group(2)), u(m.group(3))))
+        if "b588 drawSurface(" in ln and "WITHOUT" in ln:
+            d["unlocked"].append(ln)
+        if re.search(r"OP2 PANIC:|panic\(cpu|Kernel data abort", ln):
+            d["panics"].append(ln)
+        if "##### SESSION" in ln:
+            d["sessions"] += 1
+    return d
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: b590-verdict.py <capture.log>")
+        return 2
+    text = open(sys.argv[1], "r", errors="replace").read()
+    d = parse(text)
+    out = []
+    w = out.append
+
+    w("")
+    w("    --- (0) is this capture an INSTRUMENT at all? ---")
+
+    # The gate that has to come first: b589's capture has none of these lines
+    # and must never be read as "the band drew nothing".
+    if not d["sent"]:
+        w("      NO b590 SENTINEL LINE. This is not a b590 boot -- b589 prints")
+        w("      `b589 M3 band into the COMPOSITOR's surface`, not this, and its")
+        w("      capture cannot answer the question this verdict asks. Refusing")
+        w("      rather than reporting an absence as a measurement.")
+        w("")
+        w("    VERDICT  REFUSED -- NOT A b590 CAPTURE.")
+        print("\n".join(out))
+        return 1
+    for s in d["sent"]:
+        w("      sentinel 0x%08x over rows 0..%u of %u columns, bpr %u"
+          % (s["val"], s["row1"], s["cols"], s["bpr"]))
+    if any("sentinel NOT written" in ln for ln in text.splitlines()):
+        w("")
+        w("      ** the sentinel was REFUSED by its own bounds check. Every")
+        w("         classification below would be against a value that is not in")
+        w("         the surface, so 'untouched' would mean nothing.")
+        w("")
+        w("    VERDICT  REFUSED -- THE INSTRUMENT FAILED.")
+        print("\n".join(out))
+        return 1
+    if any("probe NOT run" in ln for ln in text.splitlines()):
+        w("")
+        w("    VERDICT  REFUSED -- THE PROBE DID NOT RUN.")
+        print("\n".join(out))
+        return 1
+    if d["unlocked"]:
+        w("")
+        w("      ** %d drawSurface() call(s) arrived WITHOUT the lock (b588)."
+          % len(d["unlocked"]))
+        w("")
+        w("    VERDICT  REFUSED -- A DRAW ARRIVED WITHOUT THE LOCK.")
+        print("\n".join(out))
+        return 1
+    ALLOWED = {0, 2048, 4096}
+    bad = [c for _i, c in d["ctl"] if c not in ALLOWED]
+    if not d["ctl"]:
+        w("      NO CONTROL DRAW PARSED -- the sweep did not run. Refusing.")
+        w("")
+        w("    VERDICT  REFUSED -- THE INSTRUMENT FAILED.")
+        print("\n".join(out))
+        return 1
+    w("      control draws: %d, readings %s" % (len(d["ctl"]),
+                                                sorted({c for _i, c in d["ctl"]})))
+    if bad:
+        w("")
+        w("      ** RACE FINGERPRINT: %s. Two threads were inside drawInto() at"
+          % sorted(set(bad)))
+        w("         once; b587's session with this reading died in the namecache.")
+        w("")
+        w("    VERDICT  REFUSED -- THE INSTRUMENT FAILED.")
+        print("\n".join(out))
+        return 1
+
+    if d["scissor"]:
+        for x, ww, hh in d["scissor"]:
+            w("      b591 scissor override at the band: x %u w %u h %u" % (x, ww, hh))
+            if x or ww or hh:
+                w("      ** THE OVERRIDE IS NOT CLEAR. b591 clears")
+                w("         gOP2C3ScissorW where the overlap test leaks it, so a")
+                w("         non-zero value here means the fix did not take and any")
+                w("         width below is still the leak, not the rasteriser.")
+                w("")
+                w("    VERDICT  REFUSED -- THE FIX DID NOT TAKE.")
+                print("\n".join(out))
+                return 1
+            w("      the override is clear, so GRAS_SC_SCREEN_SCISSOR is the")
+            w("      target's own %u x %u: this boot predicts x 0..%u."
+              % (d["gpu"][0]["bw"] if d["gpu"] else 0,
+                 d["gpu"][0]["bh"] if d["gpu"] else 0,
+                 (d["gpu"][0]["bw"] - 1) if d["gpu"] else 0))
+
+    w("")
+    w("    --- (A) the surface, before and after ---")
+    if d["before"]:
+        b = d["before"][0]
+        w("      surface %u  %ux%u  bpr %u" % (b["surf"], b["w"], b["h"], b["bpr"]))
+        w("      before: nz %u/%u   content x %u..%u y %u..%u"
+          % (b["nz"], b["tot"], b["cx0"], b["cx1"], b["cy0"], b["cy1"]))
+        if b["cy1"] <= b["h"] // 16:
+            w("      the client's own content sits in the TOP %u ROWS across the"
+              % (b["cy1"] + 1))
+            w("      whole width -- which is why `changed` alone could not be read")
+            w("      as 'the draw wrote nothing' on b589.")
+    if d["after"]:
+        a = d["after"][0]
+        w("      after:  nz %u/%u   content x %u..%u y %u..%u"
+          % (a["nz"], a["tot"], a["cx0"], a["cx1"], a["cy0"], a["cy1"]))
+        if d["before"]:
+            w("      NOTE: nz AFTER is dominated by the sentinel, not by the draw")
+            w("      (%u rows of it are non-zero by construction). It is printed"
+              % (d["sent"][0]["row1"] + 1))
+            w("      and NOT used as the band's measure -- that is what the probe")
+            w("      below is for.")
+
+    w("")
+    w("    --- (A2) the reps: one measurement, several witnesses ---")
+    if not d["rep"]:
+        w("      NO REP LINE. This is a b590/b591 capture: ONE band draw, so")
+        w("      nothing here separates a stable measurement from a lucky one --")
+        w("      which is the shape both of those boots lost their result to.")
+    else:
+        w("      reps %s at vsync %s"
+          % (",".join(str(n) for n, _, _ in d["rep"]),
+             "/".join(str(t) for _, _, t in d["rep"])))
+        # Pairing a rep with the k-th extent would misalign the moment one rep
+        # printed NOTHING instead of an extent -- b578's shape of defect. So the
+        # agreement test is over the SET of what was printed, and the counts are
+        # checked separately rather than assumed equal.
+        exts = set((x["x0"], x["x1"], x["y0"], x["y1"]) for x in d["written"])
+        chg = set((g["changed"], g["total"]) for g in d["gpu"])
+        for e in sorted(exts):
+            w("      written x %u..%u y %u..%u" % e)
+        for c in sorted(chg):
+            w("      changed %u/%u" % c)
+        if len(d["written"]) != len(d["rep"]) or len(d["gpu"]) != len(d["rep"]):
+            w("")
+            w("      ** BOOKKEEPING: %u rep line(s), %u extent line(s), %u GPU"
+              % (len(d["rep"]), len(d["written"]), len(d["gpu"])))
+            w("         line(s). A rep that printed NOTHING is a real outcome, but")
+            w("         the reps are then not one population and the agreement")
+            w("         below is not evidence.")
+        elif not exts or not chg:
+            w("      ** no extent/GPU line on any rep -- (B) below says which rep")
+            w("         failed to print one. Agreement is not claimed.")
+        elif len(exts) > 1 or len(chg) > 1:
+            w("")
+            w("    VERDICT  REFUSED -- THE REPS DISAGREE. The same draw, the same"
+              )
+            w("             stream, the same surface, %u times, and not twice the"
+              % len(d["rep"]))
+            w("             same answer. A single draw's extent cannot be read from")
+            w("             a population that does not reproduce itself.")
+            print("\n".join(out))
+            return 1
+        else:
+            w("      %u/%u reps agree on BOTH the extent and `changed`: the band"
+              % (len(d["written"]), len(d["rep"])))
+            w("      is not a one-off, it is what this driver does every time.")
+
+    w("")
+    w("    --- (B) WHAT THE DRAW WROTE, in pixels ---")
+    if not d["gpu"]:
+        w("      NO GPU-SIDE LINE. drawSurface refused or the service was not up;")
+        w("      the reason is the line above it in the capture:")
+        for ln in [l for l in text.splitlines() if "b587 M3" in l and
+                   ("REFUSED" in l or "not up" in l)][:3]:
+            w("      %s" % ln.strip()[:118])
+        w("")
+        w("    VERDICT  THE DRAW DID NOT REACH THE GPU.")
+        print("\n".join(out))
+        return 0
+    g = d["gpu"][0]
+    w("      surface %u  phys 0x%08x  band %ux%u  landed %u/4  changed %u/%u"
+      % (g["surf"], g["phys"], g["bw"], g["bh"], g["landed"], g["changed"],
+         g["total"]))
+    w("      first 0x%08x  outside %u  us %u  lock %u  waited %u"
+      % (g["first"], g["outside"], g["us"], g["lock"], g["waited"]))
+
+    if g["landed"] != 4:
+        w("")
+        w("    VERDICT  THE BAND DID NOT RETIRE (%u/4). Nothing about its" % g["landed"])
+        w("             geometry is measurable from this capture.")
+        print("\n".join(out))
+        return 0
+    if d["nothing"]:
+        n = d["nothing"][0]
+        w("")
+        w("      written NOTHING: all %u px of the %ux%u rectangle are still the"
+          % (n["sent"], n["w"], n["h"]))
+        w("      sentinel, so no fragment of this draw reached any of them --")
+        w("      including the ones b589 read as +96 samples.")
+        w("")
+        w("    VERDICT  THE BAND DID NOT LAND IN THE SENTINEL.")
+        print("\n".join(out))
+        return 0
+    if not d["written"]:
+        w("")
+        w("      the probe printed neither an extent nor a NOTHING line.")
+        w("")
+        w("    VERDICT  REFUSED -- THE PROBE PRINTED NO ANSWER.")
+        print("\n".join(out))
+        return 1
+    b = d["written"][0]
+    want = g["bw"]
+    w("      written x %u..%u y %u..%u  (%ux%u)   of a %ux%u request"
+      % (b["x0"], b["x1"], b["y0"], b["y1"], b["w"], b["h"], want, g["bh"]))
+    # Relabel `other` values that ARE the fragment colour: b590's predicate had
+    # the channel order backwards, and the value it printed proves it.
+    ours, zero, other = b["ours"], b["zero"], b["other"]
+    relabelled = 0
+    if other and d["other"]:
+        for v, c in d["other"][0]:
+            if c and is_ours(int(v, 16)):
+                relabelled += c
+    w("      ours %u   zero %u   other %u   untouched %u"
+      % (ours, zero, other, b["sent"]))
+    if relabelled:
+        ours += relabelled
+        other -= relabelled
+        w("      ** the kernel counted %u px as `other` and printed them as"
+          % relabelled)
+        w("         0x%s -- that IS the fragment colour, in BGRA. b590's"
+          % d["other"][0][0][0])
+        w("         predicate had R and B swapped (byte 0 is B, byte 2 is R).")
+        w("         A label, not a measurement: corrected here -> ours %u,"
+          % ours)
+        w("         zero %u, other %u. The extent and the untouched count were"
+          % (zero, other))
+        w("         never affected.")
+    if other:
+        w("      other: %s" % ", ".join("0x%s x%u" % (v, c)
+                                        for v, c in d["other"][0] if c))
+    w("      a full %ux%u band is %u px; this covers %u (%.1f%%)"
+      % (want, g["bh"], want * g["bh"], b["w"] * b["h"],
+         100.0 * (b["w"] * b["h"]) / float(want * g["bh"])))
+
+    # The cross-check that does not share a code path with the probe: the GPU's
+    # own `changed` counts the strided 64x64 footprint at the surface's base.
+    pred = min(b["w"], g["box"]) * min(b["h"], g["box"])
+    w("")
+    w("    --- (C) the same question asked by the OTHER reader ---")
+    w("      `changed` counts the %ux%u footprint at the base; a band %ux%u over"
+      % (g["box"], g["box"], b["w"], b["h"]))
+    w("      it predicts %u, and the GPU reported %u -- %s"
+      % (pred, g["changed"], "AGREES" if pred == g["changed"] else "DISAGREES"))
+    # The control draw is a second target -- 64x64 at pitch 256 -- drawn by the
+    # same stream in the same submission. If it is clipped the same way, the
+    # clip is in the shared STATE and not in the target's geometry, and every
+    # geometry theory (pitch, width, bin width, viewport) dies on it.
+    before = [c for i, c in d["ctl"] if i < g["idx"]]
+    ctl = before[-1] if before else None
+    if ctl is not None:
+        w("      the control in the SAME submission (the driver's own page) "
+          "read %u/%u" % (ctl, g["box"] * g["box"]))
+    if ctl is not None and b["w"] < g["box"]:
+        if ctl == pred:
+            w("      THE CONTROL IS THE FALSIFIER: its target is %ux%u at pitch"
+              % (g["box"], g["box"]))
+            w("      256, a different surface with a different width, and it read")
+            w("      the SAME %u/%u. The same clip on two targets of different"
+              % (ctl, g["box"] * g["box"]))
+            w("      widths cannot be a property of either target: it is the")
+            w("      shared state, and the only per-draw state that limits x to")
+            w("      32 here is GRAS_SC_SCREEN_SCISSOR (0x2074).")
+        else:
+            w("      the control read %u/%u where this predicts %u -- the two"
+              % (ctl, g["box"] * g["box"], pred))
+            w("      targets were clipped DIFFERENTLY, so the clip is not one")
+            w("      shared value. That is a narrower finding, not a wider one.")
+    if pred != g["changed"]:
+        w("      ** Two readers of the same draw disagree. That is the b589 shape")
+        w("         of defect: the probe and the GPU are looking at different")
+        w("         pixels, or one of them is looking at a stale line.")
+        w("")
+        w("    VERDICT  REFUSED -- THE TWO READERS DISAGREE.")
+        print("\n".join(out))
+        return 1
+
+    w("")
+    w("    --- (D) the map (48 columns, 8 rows; . sentinel  # ours  + part  "
+      "0 zero) ---")
+    for r, line in d["map"]:
+        w("      r%u|%s|" % (r, line))
+
+    if d["rows"]:
+        w("")
+        w("    --- (E) six rows, run by run ---")
+        for r in d["rows"]:
+            if r["x0"] is None:
+                w("      row %-3u all sentinel" % r["r"])
+            else:
+                w("      row %-3u x %u..%u  ours %u zero %u untouched %u"
+                  % (r["r"], r["x0"], r["x1"], r["ours"], r["zero"], r["sent"]))
+
+    w("")
+    w("    --- (F) health ---")
+    w("      abort()            %d" % text.count("abort() called"))
+    w("      panic (any case)   %d" % len(d["panics"]))
+    w("      sessions           %d" % d["sessions"])
+    w("      copy lines         %d" % len(d["copy"]))
+    w("")
+
+    if d["panics"]:
+        w("    VERDICT  PANIC -- %s" % d["panics"][0].strip()[:90])
+        w("             A boot that dies has an incomplete measurement.")
+        print("\n".join(out))
+        return 1
+
+    # The answer. Four states, and each names the mechanism it leaves standing.
+    full = (b["w"] >= want)
+    if full and zero == 0 and other == 0:
+        w("    VERDICT  P2 -- THE BAND IS FULL WIDTH, AND b589's WIDTH WAS NEVER")
+        w("             WRONG. %u px of cyan across x 0..%u: the 1242-wide quad"
+          % (ours, b["x1"]))
+        w("             is rasterised whole, `changed` agrees, and b589's +96 was")
+        w("             a different fact wearing the same number. The panel this")
+        w("             boot must show is an ALL-CYAN top band and NO magenta.")
+        print("\n".join(out))
+        return 0
+    if full and zero > ours:
+        cyan_w = ours // b["h"] if b["h"] else 0
+        w("    VERDICT  P3 -- THE BAND IS FULL WIDTH AND BLACK PAST x %u."
+          % max(cyan_w - 1, 0))
+        w("             %u px cyan, %u px BLACK, %u untouched. The quad reached the"
+          % (ours, zero, b["sent"]))
+        w("             whole width and the fragments beyond the strip were")
+        w("             written, with a colour of zero -- so the clip is not in")
+        w("             the rasteriser and not in the RB. Look at the fragment")
+        w("             stage: alpha, or the sampled texel, varying with x. The")
+        w("             panel must show a BLACK band with a cyan strip in it.")
+        print("\n".join(out))
+        return 0
+    if other > ours and ours == 0:
+        w("    VERDICT  THE BAND LANDED IN A COLOUR THAT IS NEITHER THE")
+        w("             FRAGMENT'S NOR BLACK -- %u px of it (%s). That is a blend"
+          % (other, ", ".join("0x%s x%u" % (v, c)
+                              for v, c in d["other"][0] if c)))
+        w("             against the sentinel: the RB read the destination and")
+        w("             mixed. The extent is still valid; the colour question")
+        w("             belongs to the blend, not to the geometry.")
+        print("\n".join(out))
+        return 0
+    # The clipped case: the extent is the answer, whatever the colour.
+    w("    VERDICT  P1 -- THE BAND IS CLIPPED TO %u PX OF THE %u REQUESTED."
+      % (b["w"], want))
+    w("             %u px cyan in x %u..%u y %u..%u, %u untouched and %u zero:"
+      % (ours, b["x0"], b["x1"], b["y0"], b["y1"], b["sent"], zero))
+    w("             the draw covered that strip and NOTHING beyond it, so the")
+    w("             fragments were never generated there -- this is a clip, not")
+    w("             a colour. The height is %u of %u, so the clip is on x alone."
+      % (b["h"], g["bh"]))
+    if ctl is not None and ctl == pred:
+        w("             And the control, on a %ux%u target, was clipped by the"
+          % (g["box"], g["box"]))
+        w("             SAME amount: the limit is shared state, not this target.")
+        w("             The only per-draw state that bounds x to 32 is")
+        w("             GRAS_SC_SCREEN_SCISSOR, written from gOP2C3ScissorW --")
+        w("             which the overlap test sets to 32 on its second draw and")
+        w("             never clears on the success path. b591 clears it there.")
+    elif ctl is not None:
+        # b592 -- THE FALSIFIER INVERTED. b590's control was clipped exactly
+        # like the band, which proved the clip was shared state. This capture
+        # has the control FULL and the band still narrow. The same instrument,
+        # pointing the other way: the shared clip is gone, so the band's own
+        # geometry is the only thing left that can bound x.
+        w("             AND THE CONTROL IS NOT CLIPPED: it wrote all %u of %u px"
+          % (ctl, g["box"] * g["box"]))
+        w("             on a %ux%u target. b590 read 2048 there, so b591's clear"
+          % (g["box"], g["box"]))
+        w("             DID change the control -- and did not change the band.")
+        w("             That dissociation excludes the shared scissor: the band's")
+        w("             %u px is a property of the band's OWN draw. The candidates"
+          % b["w"])
+        w("             are the vertex page the rasteriser was given, and the")
+        w("             WINDOW scissor (0x2079/0x207a), which this file writes from")
+        w("             gOP2C3Geom and which no instrument has ever read back.")
+        w("             The next boot must PRINT those values, not argue about them.")
+    if b["h"] >= g["bh"]:
+        w("             The panel must show the full-width magenta band with a")
+        w("             %u-px cyan strip at its left -- 1242 rows of sentinel are"
+          % max(1, int(round(b["w"] * 480.0 / want))))
+        w("             copied down to 480, so the band is the ruler and the strip")
+        w("             is the draw.")
+    print("\n".join(out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

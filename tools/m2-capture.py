@@ -72,6 +72,7 @@ def main():
             print("[m2] session %d on %s" % (sessions, dev), flush=True)
             got = 0
             last = time.time()
+            stalled = False
             try:
                 while time.time() < end:
                     r, _, _ = select.select([fd], [], [], 0.5)
@@ -86,12 +87,29 @@ def main():
                             last = time.time()
                             continue
                     if not os.path.exists(dev):
+                        out.write(b"\n##### SILENCE: the port went away #####\n")
                         break
                     # Port still present but silent for a long time: XNU is
                     # running (or wedged) and the watchdog is pending. Keep
                     # waiting; a reset will make the read fail.
-                    if got and time.time() - last > 90:
-                        break
+                    #
+                    # b592 -- DO NOT GIVE UP ON 90 s OF SILENCE. This used to
+                    # `break`, and b591 paid for it: the console stopped
+                    # between `OP2CPU(1): ACC map begi` and `ACC map ok`, the
+                    # tool closed the port at 7,935 bytes, and a probe of the
+                    # SAME phone 4 minutes later read `timer tick: 126000` --
+                    # the kernel had been alive the whole time. A stalled
+                    # console that resumes on the SAME fd and a reset are not
+                    # the same event, and `os.path.exists` is what tells them
+                    # apart. So a long silence is MARKED and the read
+                    # continues; the session ends only when the port does, or
+                    # when the window closes.
+                    if got and time.time() - last > 90 and not stalled:
+                        stalled = True
+                        out.write(b"\n##### SILENCE > 90 s: the port is still "
+                                  b"here, so this is a stalled console and "
+                                  b"NOT a reset -- still reading #####\n")
+
             finally:
                 try:
                     os.close(fd)
