@@ -570,12 +570,22 @@ def main():
     # The answer. Four states, and each names the mechanism it leaves standing.
     full = (b["w"] >= want)
     if full and zero == 0 and other == 0:
-        w("    VERDICT  P2 -- THE BAND IS FULL WIDTH, AND b589's WIDTH WAS NEVER")
-        w("             WRONG. %u px of cyan across x 0..%u: the 1242-wide quad"
-          % (ours, b["x1"]))
-        w("             is rasterised whole, `changed` agrees, and b589's +96 was")
-        w("             a different fact wearing the same number. The panel this")
-        w("             boot must show is an ALL-CYAN top band and NO magenta.")
+        # b594 -- this branch fired for the first time, and the text it carried
+        # was a hypothesis written when a full band was still the prediction:
+        # "b589's width was never wrong". It was wrong -- 32 px of 1242 -- and
+        # b594 is the boot that fixed it. A verdict that reaches a branch for
+        # the first time must say what THIS capture shows, not what the branch
+        # was named after.
+        w("    VERDICT  P2 -- THE BAND IS FULL WIDTH. %u px of cyan across"
+          % ours)
+        w("             x 0..%u y 0..%u, and NOT ONE PIXEL left at the sentinel:"
+          % (b["x1"], b["y1"]))
+        w("             the 1242-wide quad is rasterised whole and `changed`")
+        w("             agrees. The 32 px b589..b593 measured was the F5 pair")
+        w("             block's scissor applied to the band's own draw; b594's")
+        w("             arm gate removed it (see (G): scr now equals win).")
+        w("             The panel this boot must show is an ALL-CYAN top band")
+        w("             and NO violet anywhere in it.")
         print("\n".join(out))
         return 0
     if full and zero > ours:

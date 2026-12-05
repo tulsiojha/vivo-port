@@ -9856,3 +9856,72 @@ REFUSED -- THIS SUBMISSION DECLARES 1242 px AND CLIPS TO 32.
 b593's capture trips it (rc=1) and b590's does not. That check is the one that would have caught this class
 of error three boots earlier: a pixel count is a measurement of the declaration that produced it, and a
 verdict that reads the count without the declaration is reading the wrong object.
+
+## §7.128 — b594: the band is 1242 px, and M3's draw is whole
+
+b593 named the mechanism (§7.127) and b594 is the one-condition fix: the F5 pair block is gated on
+`gOP2FsArm`, so the band takes the plain `surface` branch. Everything else — eight reps, the same
+instrument, the same cmdline — is unchanged, so this boot measures the same thing the last three did.
+
+**Every prediction written before the flash matched.** Eight reps, identical:
+
+```
+b592 rep 1..8 of 8 at vsync 2145 / 3610 / 5410 / 7210 / 9010 / 10810 / 12610 / 14410
+b594 BAND PLAIN geom 1242x256 pitch 5120
+b593 EMIT #2 fbdim 0x004004da scr 0x00ff04d9 win 0x00ff04d9 rbrc 0x00000260 buf 0x01400008
+b590 written x 0..1241 y 0..255 (1242x256) -- ours 317952 zero 0 other 0 untouched 0
+b587 M3 surface 2 ... landed 4 changed 4096/4096 first 0xff78ffff rows 0..63 cols 0..63 band 1242x256
+control ... changed 4096/4096
+```
+
+| predicted | measured |
+|---|---|
+| `BAND PLAIN` on every rep | every rep |
+| `scr 0x00ff04d9` (31 → 1241) | `0x00ff04d9`, equal to `win` |
+| `written x 0..1241`, ours 317,952 | exactly that |
+| untouched 0, zero 0, other 0 | 0, 0, 0 |
+| `changed 4096/4096` (was 2048) | 4096/4096 |
+| all-cyan panel, no violet | for the eye, below |
+
+Every sampled row reads `x 0..1241 ours 1242 zero 0 sent 0`, and the 48-column map is solid `#` on all
+eight rows. **Not one pixel of the band is left at the sentinel** — the quad covered the whole width, so
+this is a draw, not a clip and not a colour.
+
+### M3's acceptance criterion was wrong, and the boot says so
+
+`docs/10` states M3 as *"`panel_nz` is a large fraction of 43056 instead of 456"*. That criterion was
+written before the sentinel existed, and the sentinel makes it uninformative:
+
+- `surface_nz` reads **4992/43056 in b590, b592, b593 and b594 alike**. It did not move when the band went
+  from 32 px to 1242 px, because the sentinel fill is 1242×256 = 317,952 px → 4,968 stride-8 samples, and
+  the fill has been full width since b590. `4992` is the sentinel, not the band.
+- `panel_nz` reads **49/412 in every one of those boots** for the same reason: 412 samples at stride 997
+  over 480×854, and 11.6 % of the panel is non-zero because the *violet* covers the band's rows. Cyan
+  replacing violet changes the colour and not the count.
+
+So the nz numbers were never measuring the thing M3 asked about. **The extent is the measurement**, and it
+moved: 8,192 px → 317,952 px, `changed` 2048 → 4096, `scr` 31 → 1241. M3's criterion should be restated as
+the extent of a textured draw over the full surface width, which b594 satisfies, rather than as an nz
+fraction the sentinel dominates.
+
+The panel is now the only remaining witness, and it is a colour question rather than a count: the top
+256 rows of the 1242×2208 surface are all `0xff78ffff` and contain no sentinel, so the band must appear
+**all cyan with no violet in it**, 480 × ~99 px at the top of the panel. If violet is still visible there,
+the copy is not carrying the region the probe read, and that is a different defect from any of b589–b594.
+
+### What did not change, checked rather than assumed
+
+- The boot's draw 0 still reads `changed 0/4096 first 0x80808080 ARM where 99 prog 0` — byte-identical in
+  b592, b593 and b594. It is `drawBootProbe`, it runs before any arm, and it is not a regression.
+- 127 control draws read `4096/4096` across the boot, so the sweep is unaffected: arms still take the pair
+  path (`gOP2FsArm` is set immediately before each arm's `drawSurface` and cleared at the `done:` label in
+  `OP2AGX.cpp`), and the band cannot nest inside an arm because both hold `gOP2DrawLock`.
+- No panic, one session, and the capture ran to its full 720 s.
+
+### The scaffolding this retires
+
+The b590–b593 diagnostic layer did its job and its value is now in the record, not in the code: the
+sentinel fill/probe, the DECL/EMIT/PAGE instrument, the rep loop and `b591 BAND SCISSOR`. They cost a
+draw and a console line per rep and they answered a question that is closed. They should be removed in one
+deliberate round — after the panel is confirmed — rather than left to accumulate as the next reader's
+false lead, which is what §7.116 and §7.127 both warn about.
