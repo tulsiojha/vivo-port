@@ -11142,11 +11142,110 @@ The fault site remains unnamed. The frame is truncated before ESR/FAR/PC, and th
 does not parse (41,597 entries whose `n_strx` resolves to garbage), so b605's and b606's `drawPrepare` could
 not be disassembled and compared; a byte diff of the two kernels is 1.59 MB of shift and carries nothing.
 
-**And the bisect is not yet safe.** b603 panicked twice, but b604 and b605 each booted *once*. Two single
-boots cannot separate "the scale block is causal" from "the fault is latent with a fixed site". The repeat
-that settles it is a re-boot of b605 unchanged — `tools/b605b-run.sh`, same sha256 `5254d514…` — and it has
-not been run because the phone is not attached.
+**And the bisect was not safe until the control ran.** b603 panicked twice, but b604 and b605 each booted
+*once*. Two single boots cannot separate "the scale block is causal" from "the fault is latent with a fixed
+site". `tools/b605b-run.sh` re-booted b605 unchanged, same sha256 `5254d514…`, and it booted identically:
+PANIC 0, `b584 C arm 3` ×11, `b603 VAR` ×6, 6 band reps, 1 session — every count equal to b605's first boot.
+The boot side is now n=2 and the table reads b603 PANIC ×2, b606 PANIC ×1, **b607 PANIC ×1**, against b604
+BOOT ×1, b605 BOOT ×2.
+
+b607 is the fourth panic and it matters: the block moved into a `static` **noinline** helper,
+`op2_c3_band_scale(uint32_t *)`, verified present in the build as `__ZL17op2_c3_band_scalePj` at
+`0xfffffff00773d5e8` with `saidScale` scoped to it. `drawPrepare()` then contributed a compare and a call
+instead of a body — and it still died at arm 1 with the same registers, before the call could be reached.
+So "the frame grew" is dead too. **Any change to that function's compiled shape kills the boot**, which is a
+different and much narrower claim than "the block is wrong".
 
 **The rule.** A bisect attributes a fault only to code that *ran*. "This build contains it" is not "this
 build executed it" — the same error as measuring the writer instead of the reader, which is the one this port
 has paid for most often.
+
+## §7.143 — the band was never submitted: rptr frozen at 8400, and a draw that cannot fail
+
+b605's own capture says the band painted nothing — every row `all sentinel`, `delta 0`, `untouched 317952`.
+Read against the panel, which was showing two full-width strips, that looked like a contradiction between two
+surfaces. It is not. **The band draws after the first were never submitted to the GPU at all.**
+
+**The measurement.** One band draw retired:
+
+```
+b587 M3 surface 2 box 64 phys 0x95a5a000 landed 4 changed 4096/4096 first 0xff78ffff
+     rows 0..63 cols 0..63 outside 1 us 39432 lock 1 waited 0 band 1242x512
+```
+
+The eleven after it reported `phys 0x0 landed 0 changed 0/0`, and the control draw that decides that reported:
+
+```
+control into the driver's own page 0x91b98000: fences 0/4 changed 0/4096 first 0xcdcdcdcd
+```
+
+`0xcdcdcdcd` is the prefill, untouched. Across ten of those failures the ring is identical:
+
+| | rptr | wptr | rbbm |
+|---|---|---|---|
+| every failure | **8400, frozen** | 8479 -> 9914, climbing | `0xe1484003` |
+
+`busy` lists `CP_ME, CP_NRT, PC_DCALL, VPC, SP, HLSQ, GPU_NOHC`. **The GPU stopped consuming the ring at
+8400 and never resumed**, and every draw after it was written into a ring nothing was reading.
+
+**Two defects, and the second is the one that hid the first.**
+
+1. The wedge itself. Fences stop at `0x500004ea`; the driver wants `0x500004ec` and everything after. The
+   hanging submission is the one right after `0x4ea`.
+2. `drawSurface()` returns `true` when the control draw does not retire (:21443 — `if (ctl.landed != 4U) {
+   ... return true; }`), with the result still zeroed. So the caller sees `phys 0x0 landed 0 changed 0/0` and
+   carries on. **A no-op is reported as a successful draw.** The all-dot map and `untouched 317952` are this,
+   not a GPU that painted nothing, and every measurement downstream of a band draw was trusting a result that
+   could not fail.
+
+**`box 64` is not the draw extent.** :22392 says so directly — "with a band the measurement window is still
+64x64, so `outside 1` is the expected reading". The band drew 1242x512 and `outside 1` is the designed
+witness. Reading `box 64` as the geometry produced a wrong diagnosis and is recorded here so it is not made
+again: **the measurement window and the draw extent are different numbers that both appear on one line.**
+
+## §7.144 — the varying was exported from r2, and nothing writes r2
+
+The first draw that carries the varying gets `fences 3/4`, then wedges. b608 removed the varying fragment
+program and kept the wiring, and it **wedged identically** — same `rptr 8400`, same `rbbm 0xe1484003`. So the
+program is exonerated and the wiring is causal.
+
+Every stalled submission reports `fault=0x00000000 int0=0x00000000`. There is **no fault**: the GPU is
+waiting, which means it was asked for a value that never arrives.
+
+**The defect, from the reference.** `a3xx.xml:1346-1354`:
+
+```
+A_REGID     low 0  high 7    type a3xx_regid
+A_HALF      pos 8
+A_COMPMASK  low 9  high 12
+```
+
+The driver has emitted `0x00000608` since b603. Decomposed against those fields: `A_REGID` = 8, `A_HALF` = 0,
+`A_COMPMASK` = 3 (x and y, correct). The comment beside it read "0x608 = A_COMPMASK 0x6 | A_REGID 4<<8" —
+the two fields in each other's bit positions, and an expression that does not even produce 0x608.
+
+**What 8 means is measured, not recalled.** b392 (`:11030`, `:18097`) put `SP_FS_MRT[0].REGID` at 0 and the
+store read r0; at 4 it read r1 — the store followed the field. So `a3xx_regid` is `(num << 2) | comp`:
+
+| field | value | register |
+|---|---|---|
+| `SP_VS_PARAM_REG.POSREGID` | 0 | r0 — correct, the clip position |
+| `SP_VS_OUT[0].A_REGID` | 4 | r1 — what b609 now writes |
+| `SP_VS_OUT[0].A_REGID` | **8** | **r2 — what b603 through b608 wrote** |
+
+`kIr3FetchVertex` writes `r0.x`, `r0.y`, `r0.z`, `r0.w` and *reads* `r1`. **Nothing in this driver writes
+r2.** `SP_VS_OUT[0]` was therefore asking the VPC to interpolate a register no instruction produces, and the
+interpolator waits forever on it — which is exactly the signature: no fault, `VPC,SP,HLSQ` busy, `rptr`
+frozen.
+
+**Where the error came from, because it will recur.** §7.141 said the vertex program "loads the position into
+r1 and never writes it again". The program does the opposite — r1 is the *source*, r0 the *destination*. The
+misreading is not cosmetic: it made "export r1" feel already-true, so the register field was never checked
+against the value written. **A claim that a thing is already correct is the one least likely to be verified.**
+
+b609 changes exactly one constant, `0x00000608` -> `0x00000604`, and nothing else: same `A_COMPMASK`, same
+`TOTALVSOUTVAR`, same `VPC_DST`, same `PRIMVTX 0x241`, same named FS as b608, no scale. Prediction before the
+flash: if it boots and the band's draws retire, the regid was the wedge and the wiring is correct; if it
+wedges identically, 8 was already r1, this reading of `a3xx_regid` is wrong, and the next suspect is whether
+the VPC accepts a register the *fetch* wrote rather than one an *instruction* wrote — which costs a sixth
+vertex instruction and breaks the length invariant.
