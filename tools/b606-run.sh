@@ -56,6 +56,32 @@
 #   side effect of a bisect runner. If b606 panics there is no band round to
 #   judge. Either way this runner reports facts and stops.
 #
+# ---------------------------------------------------------------------------
+# POST-RUN NOTE, ADDED AFTER THE BOOT. Not part of the prediction above.
+#
+#   RESULT: b606 PANICKED, third occurrence of b603's exact registers
+#   (x0 0xfffffff007005490, x2 0xfffffff00760cc1c). The first branch above is
+#   the one that fired. Its second sentence is WRONG and must not be followed:
+#
+#     "It is the one piece that writes into the constant array and owns a
+#      static, so the fix is to re-implement it without either."
+#
+#   b606's log shows the block NEVER RAN. `b584 C arm %u` is printed by
+#   drawPrepare() at :6546 and the block is at :6624; b606 died before that
+#   line, and before any band draw -- in b605 the sweep ends at log line 5022
+#   and the first `b603 VAR` (the only writer of gOP2BandVar, :22241) is at
+#   5203. So gOP2BandVar was 0, the gate was false, and the block was skipped.
+#
+#   What is fatal is the block's PRESENCE in drawPrepare(), not its arithmetic.
+#   Re-implementing the body would put a body back in the same function and
+#   would test nothing. The next build moves it into a noinline helper, so
+#   drawPrepare() gains a call instead of a body.
+#
+#   And the bisect itself is not yet safe: b604 and b605 each booted ONCE.
+#   tools/b605b-run.sh re-boots b605 unchanged to make the boot side n=2.
+#   See docs/11 §7.142 and the 2026-12-05 log.
+# ---------------------------------------------------------------------------
+#
 TAG="${1:-b606}"
 LIVE_SECS="${2:-240}"
 IMG="out/b606-b1.img"

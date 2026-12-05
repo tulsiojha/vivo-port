@@ -11118,3 +11118,35 @@ The prediction does not change. Toy page white for `x < 8`, black for `x >= 8`, 
 1242-wide band: a correct varying splits the band at its midpoint, `other 158976` + `zero 158976`, map `x`
 left and `0` right. One colour means the varying did not arrive or is flat; a split at 1/16 means `OFF` or
 the scale is wrong.
+
+## §7.142 — b606: the block that was fatal without ever running
+
+b606 = b603 minus the tex-state gate term, so: `pv` select + four state words + the scale block. It panicked
+with b603's exact registers — x0 `0xfffffff007005490`, x2 `0xfffffff00760cc1c` — a third occurrence — and its
+own log proves the scale block never executed.
+
+**The measurement, because it is the entire argument.** `b584 C arm %u` is printed by `drawPrepare()` at
+:6546; the scale block is at :6624. b606 never printed that line, so it died *before* the block. And the band
+had not been drawn at all: in b605 the arm sweep ends at log line 5022 and the first `b603 VAR` — printed at
+:22241, the only assignment to `gOP2BandVar` — is at line 5203. Both logs are identical up to arm 1's verdict
+(b605 1955, b606 1952), so the line numbers are comparable. `gOP2BandVar` was therefore 0 throughout the arms,
+the gate `gOP2BandVar != 0U && gOP2M3BandW != 0U && gOP2M3BandH != 0U` was false, and the block was skipped.
+
+**So the scale block is fatal by its PRESENCE in `drawPrepare()`, not by its behaviour.** The code that
+actually dies is between the function's entry and :6546 — `IOMallocContiguous`, `memcpy(kFsConst)`,
+`memcpy(kVsConst)`, `c[2] = op2_b582_arm_const()` — and that source is byte-identical in b605, which boots.
+Only the compiled function differs, so the mechanism is codegen: frame size or register allocation. It is not
+a logic error in the block, and it could not have been found by reading the block.
+
+The fault site remains unnamed. The frame is truncated before ESR/FAR/PC, and the kernelcache's `LC_SYMTAB`
+does not parse (41,597 entries whose `n_strx` resolves to garbage), so b605's and b606's `drawPrepare` could
+not be disassembled and compared; a byte diff of the two kernels is 1.59 MB of shift and carries nothing.
+
+**And the bisect is not yet safe.** b603 panicked twice, but b604 and b605 each booted *once*. Two single
+boots cannot separate "the scale block is causal" from "the fault is latent with a fixed site". The repeat
+that settles it is a re-boot of b605 unchanged — `tools/b605b-run.sh`, same sha256 `5254d514…` — and it has
+not been run because the phone is not attached.
+
+**The rule.** A bisect attributes a fault only to code that *ran*. "This build contains it" is not "this
+build executed it" — the same error as measuring the writer instead of the reader, which is the one this port
+has paid for most often.
