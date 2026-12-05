@@ -11464,3 +11464,42 @@ verdicts have been fixed for, reappearing in a runner written the same day as th
 from `0x00100000` to `0x0000FC00`, which is exactly what the base state writes at :7427 and exactly what all
 14 retiring band draws use. The per-draw value had been setting `TOTALVSOUTVAR` 1 *and* dropping
 `PSIZEREGID` to 0, which b341 showed means "the point size lives in r0.x" — the clip position's x, negative.
+
+## §7.150 — b614: the pipe runs with all four writes. A bootable baseline, and two fields changed at once
+
+b614 restored the four state writes at b612's shape and set `SP_VS_PARAM_REG` to `0x0000FC00` — the value the
+base state writes at :7427 and the value all 14 retiring band draws use. **It drew.**
+
+```
+PANIC 0     'b584 C arm 3' 11     b603 VAR 7 / LINK 14
+band draws landed 4 : 14          landed 0 : 0
+control fences 0/4  : 0           control fences 3/4 : 0
+'rptr 8400' frozen  : 0           ring 10550 -> 12140
+```
+
+Fourteen of fourteen band draws retired, nothing wedged, and the ring advanced past the point where every
+build since b605 had frozen. **This is the first bootable baseline since b605**, and it establishes something
+the last six boots could not: **the four register writes are harmless in themselves.** The wedge was never
+the act of writing them.
+
+**But it changed two fields, not one, and the runner said "one immediate".** That was wrong:
+
+| field | b612 | b614 |
+|---|---|---|
+| `PSIZEREGID` bits 8:15 | `0x00` | `0xFC` |
+| `TOTALVSOUTVAR` bits 20:24 | 1 | 0 |
+
+Either could have removed the wedge, and b614 cannot separate them. **b615** sets `TOTALVSOUTVAR` back to 1
+with `PSIZEREGID` still `0xFC` — `0x0010FC00` — which separates them in one boot.
+
+**The rule this keeps teaching, now written down because it has now cost three runner corrections.** A
+register like `SP_VS_PARAM_REG` is a *packed field*, and comparing two values of it as "one constant changed"
+is a claim about the fields, not about the number. `0x00100000` -> `0x0000FC00` looks like one edit and is
+two. **Decompose both values field by field before calling a change single.** The same mistake, in the same
+family, was §7.144's: `0x608` "looked like" `A_COMPMASK 0x6 | A_REGID 4<<8` and was `A_REGID 8`.
+
+**What b341 predicts for b615.** b341 measured that `PSIZEREGID` 0 makes a draw *cover nothing but still
+retire* (b337/b340) — it does not stall the pipe. So the expected answer is that b615 wedges, `TOTALVSOUTVAR`
+1 is the wedge, and `PSIZEREGID` is exonerated twice over. If instead b615 boots, then `PSIZEREGID` 0 was
+stalling the pipe in *this* configuration and b341's result does not transfer — which would need explaining
+before anything else is built on it.
