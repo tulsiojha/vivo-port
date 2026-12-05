@@ -136,15 +136,18 @@ def parse(text):
             d["other"].append([(m.group(1 + 2 * k), u(m.group(2 + 2 * k)))
                                for k in range(4)])
         m = re.search(r"OP2 FB: b590 row (\d+) x (\d+)\.\.(\d+) ours (\d+) "
-                      r"zero (\d+) sent (\d+)", ln)
+                      r"zero (\d+)(?: other (\d+))? sent (\d+)", ln)
         if m:
             d["rows"].append(dict(r=u(m.group(1)), x0=u(m.group(2)),
                                   x1=u(m.group(3)), ours=u(m.group(4)),
-                                  zero=u(m.group(5)), sent=u(m.group(6))))
+                                  zero=u(m.group(5)),
+                                  other=None if m.group(6) is None
+                                  else u(m.group(6)),
+                                  sent=u(m.group(7))))
         m = re.search(r"OP2 FB: b590 row (\d+) all sentinel", ln)
         if m:
             d["rows"].append(dict(r=u(m.group(1)), x0=None, x1=None, ours=0,
-                                  zero=0, sent=None))
+                                  zero=0, other=None, sent=None))
         m = re.search(r"OP2 FB: b590 map r(\d+)\|(.*)\|", ln)
         if m:
             d["map"].append((u(m.group(1)), m.group(2)))
@@ -523,19 +526,24 @@ def main():
 
     w("")
     w("    --- (D) the map (48 columns, 8 rows; . sentinel  # ours  + part  "
-      "0 zero) ---")
+      "0 zero  X other  x part) ---")
     for r, line in d["map"]:
         w("      r%u|%s|" % (r, line))
 
     if d["rows"]:
         w("")
-        w("    --- (E) six rows, run by run ---")
+        w("    --- (E) the rows, run by run ---")
         for r in d["rows"]:
             if r["x0"] is None:
                 w("      row %-3u all sentinel" % r["r"])
-            else:
-                w("      row %-3u x %u..%u  ours %u zero %u untouched %u"
+            elif r["other"] is None:
+                w("      row %-3u x %u..%u  ours %u zero %u sent %u  "
+                  "(pre-b600: no `other` field, so a row of it reads as 0 0 0)"
                   % (r["r"], r["x0"], r["x1"], r["ours"], r["zero"], r["sent"]))
+            else:
+                w("      row %-3u x %u..%u  ours %u zero %u other %u sent %u"
+                  % (r["r"], r["x0"], r["x1"], r["ours"], r["zero"],
+                     r["other"], r["sent"]))
 
     w("")
     w("    --- (F) health ---")
@@ -620,6 +628,150 @@ def main():
         w("      finding; only the five-field breakdown is lost, and that is worth")
         w("      one boot when a clip appears, not a line per draw on every boot.")
         w("")
+
+    # ------------------------------------------------------------------
+    # (H) b599 -- TWO LAYERS, TOLD APART BY THEIR CONSTANT.
+    #
+    # This section exists only for a capture that carries a b599 TAG line, so
+    # b590..b598 regress unchanged. It replaces the single-layer conclusion
+    # rather than adding to it: every branch below assumes one colour, and
+    # `other > ours and ours == 0` / `full and zero == 0 and other == 0` would
+    # both read a correct two-layer frame as a defect (the first as a blend,
+    # the second as "no second layer"), which is the b577 shape -- a verdict
+    # answering a question the boot did not ask.
+    #
+    # What is checked, and why each is arithmetic rather than opinion:
+    #   layer B is rows 0..255 of the band, tag 255 -> c0z 0x3f800000 -> R 0xff
+    #     -> 0xffffffff, which the kernel's `ours` test rejects (R must be
+    #     0x60..0x90), so it MUST appear in `other` by name;
+    #   layer A is rows 256..511, tag 0 (no override) -> the sweep's tag ->
+    #     the same cyan every boot since b594 measured, so it MUST be `ours`;
+    #   both are 1242 x 256, and 317952 + 317952 = 635904 = b596's extent.
+    # ------------------------------------------------------------------
+    tags = [ln for ln in text.splitlines() if "b599 TAG" in ln]
+    if tags:
+        w("")
+        w("    --- (H) two layers, and the split is the measurement ---")
+        for ln in tags[:4]:
+            w("      %s" % ln.strip())
+        if len(tags) > 4:
+            w("      ... %d TAG lines in all" % len(tags))
+
+        half = b["h"] // 2
+        want_b = b["w"] * half          # layer B's rectangle: white
+        want_a = b["w"] * (b["h"] - half)   # layer A's remainder: cyan
+        white = 0
+        for v, c in (d["other"][0] if d["other"] else []):
+            if c and v.lower() == "ffffffff":
+                white = c
+        w("      predicted: ours %u (layer A, %u rows), other ffffffff %u "
+          "(layer B, %u rows)," % (want_a, b["h"] - half, want_b, half))
+        w("                 untouched 0, zero 0, and %u px written in all"
+          % (want_a + want_b))
+        w("      measured:  ours %u, other ffffffff %u, untouched %u, zero %u"
+          % (ours, white, b["sent"], zero))
+
+        # b600 -- THE MAP MUST BE ABLE TO SEE THE POPULATION IT MAPS.
+        # On b599's own capture `other` was 317,952 px and every cell printed
+        # '#': three buckets, four populations, and the fourth fell through to
+        # the first. A verdict that passes on a map which cannot render the
+        # second layer is a verdict whose own instrument is blind -- so this
+        # REFUSES instead of noting, and the numbers above it survive the
+        # refusal (that is the difference between refusing and discarding).
+        glyph_other = sum(line.count("X") + line.count("x")
+                          for _, line in d["map"])
+        legend = "b600 map legend" in text
+        if white > 0 and glyph_other == 0:
+            w("")
+            w("      ** THE MAP CANNOT SEE `other`: %u px of it in the numbers," % white)
+            w("         %d glyph(s) for it in the map. A three-bucket map over a" % glyph_other)
+            w("         four-bucket population prints '#' for anything it cannot")
+            w("         name, so this map is a solid cyan map of a half-white band.")
+            w("         b600 adds the glyph; a capture with no b600 legend is a")
+            w("         capture from the blind build.")
+            w("")
+            w("    VERDICT  REFUSED -- THE MAP'S OWN PRECONDITION FAILED.")
+            w("             legend line present: %s"
+              % ("yes" if legend else "no"))
+            print("\n".join(out))
+            return 1
+        if legend:
+            w("      map: %u `other` glyph(s), legend present -- the map can see"
+              % glyph_other)
+            w("           the second layer, so (D) is readable this time.")
+
+        ok_a = (ours == want_a)
+        ok_b = (white == want_b)
+        ok_n = (b["sent"] == 0 and zero == 0)
+        if ok_a and ok_b and ok_n:
+            w("")
+            w("    VERDICT  P4 -- TWO LAYERS, ONE FRAME, AND THE SECOND ONE IS")
+            w("             WHITE. %u px of cyan (layer A, rows %u..%u) and %u px"
+              % (want_a, half, b["h"] - 1, want_b))
+            w("             of 0xffffffff (layer B, rows 0..%u), summing to %u --"
+              % (half - 1, want_a + want_b))
+            w("             exactly the extent b596 measured for one layer, and")
+            w("             exactly the half-and-half the two geometries ask for.")
+            w("             The colour followed a CONSTANT, not a texture: b598")
+            w("             named c0.z as the only field that reaches a channel,")
+            w("             and arm 255's tag computes out to 0x3f800000 = 1.0 =")
+            w("             RED 0xff. That is M4's 'two layers that can be told")
+            w("             apart' measured, not argued.")
+            w("             The panel must show the top ~99 rows WHITE and the next")
+            w("             ~99 CYAN, full width (1242 -> 480): 512 rows of a 2208")
+            w("             row surface is 198 rows of 854.")
+            w("             Not a defect: two layers are two submissions (§7.106's")
+            w("             per-arm latch). Correct and slower, by design.")
+            print("\n".join(out))
+            return 0
+        w("")
+        w("    VERDICT  P5 -- THE SPLIT IS NOT THE GEOMETRY.")
+        total = want_a + want_b
+        if not ok_a:
+            if ours == total and white == 0:
+                w("             ours %u of %u and no white at all: the override"
+                  % (ours, total))
+                w("             never reached the fragment stage, so BOTH draws")
+                w("             rendered the sweep's tag. The b584 line decides")
+                w("             which -- 'from the sweep' means the global was not")
+                w("             set or was cleared before drawPrepare ran; 'from the")
+                w("             b599 override' with c0z 0x3f800000 means the")
+                w("             constant does not reach the pixel and b598's")
+                w("             inference is wrong. Do not guess between them.")
+            elif white == total:
+                w("             white %u of %u and no cyan: the override applied to"
+                  % (white, total))
+                w("             BOTH draws, so it outlived layer B's draw -- the")
+                w("             b560 shape, a global that is not cleared. Check")
+                w("             that both exit paths of op2_gpu8916_draw_band")
+                w("             clear gOP2BandTag.")
+            else:
+                w("             ours %u of %u: layer A is not the area the"
+                  % (ours, want_a))
+                w("             geometry asks for (%u), so the two rectangles do"
+                  % want_a)
+                w("             not tile the band.")
+        if not ok_b:
+            if white == 0 and ok_a:
+                w("             layer B wrote NO white at all, and layer A's")
+                w("             count is right: the override failed for the")
+                w("             second draw only, which points at the tag being")
+                w("             set after drawPrepare rather than before it.")
+            elif white == 0:
+                w("             and layer B wrote no white either: the split is")
+                w("             absent entirely, so read the layer-A paragraph")
+                w("             above rather than this one.")
+            else:
+                w("             layer B wrote %u px of white, predicted %u: the"
+                  % (white, want_b))
+                w("             layer's extent is not `bhB`, so its height and its")
+                w("             colour are not both following the geometry.")
+        if not ok_n:
+            w("             untouched %u / zero %u -- a region the draw never"
+              % (b["sent"], zero))
+            w("             reached, or one it wrote black.")
+        print("\n".join(out))
+        return 0
 
     full = (b["w"] >= want)
     if full and zero == 0 and other == 0:
