@@ -11503,3 +11503,280 @@ retire* (b337/b340) — it does not stall the pipe. So the expected answer is th
 1 is the wedge, and `PSIZEREGID` is exonerated twice over. If instead b615 boots, then `PSIZEREGID` 0 was
 stalling the pipe in *this* configuration and b341's result does not transfer — which would need explaining
 before anything else is built on it.
+
+## §7.151 — b615: the wedge is TOTALVSOUTVAR, and it is one packet position
+
+**b615 wedged. That was the pre-registered prediction and it is the answer** — PARAM
+`0x0010FC00` (TOTALVSOUTVAR 1, PSIZEREGID 0xFC) stalls the pipe, so PSIZEREGID is exonerated
+and the varying count is the wedge. But b615 did not wedge *at the start*, and the difference
+between "wedges" and "wedges here" is the whole value of the boot:
+
+```
+b615   retires 306   first failure line 5196   fences 3/4  RPTR=8324  start=8161 w=163
+b612   retires 306   first failure line 5210   fences 3/4  RPTR=8324  start=8161 w=163
+b614   retires 332   first failure        none
+```
+
+b612 and b615 differ in exactly one field of one register — PSIZEREGID 0x00 vs 0xFC — and
+their first failure is **the same fence (`0x500004e8`), the same `RPTR` (8324), the same
+`start`/`w` (8161/163), and the same retire count (306)**. b614, whose only difference is
+TOTALVSOUTVAR 0, crosses `rptr 8324` and retires **26 more times** before the capture window
+closes (332 − 306 = 26, exactly). After b615's failure there are **zero** retires in the rest
+of a 230 s boot.
+
+So the claim §7.150 left open is closed on both sides:
+
+| build | PARAM | PSIZEREGID | TOTALVSOUTVAR | outcome |
+|---|---|---|---|---|
+| b612 | `0x00100000` | 0x00 | 1 | wedge at rptr 8324 |
+| b615 | `0x0010fc00` | 0xFC | 1 | wedge at rptr 8324 |
+| b614 | `0x0000fc00` | 0xFC | 0 | passes rptr 8324, 332 retires |
+
+**PSIZEREGID is not the wedge, and b341 did not need to transfer**: it never was. What the three
+builds prove is narrower and better — *declaring one VS output varying, when the vertex stage
+exports none, kills the pipe at a specific point in the stream, not at the first draw.*
+
+**That last qualification is the finding, and it is the reason the b615 runner's wording had to be
+corrected.** The runner said "STILL WEDGED -- exactly as b612", which is true of the mechanism and
+false of the onset: the first 306 draws carried the same declaration and retired 4/4. A declaration
+that is fatal only after 306 repetitions is not a rejection at parse time; it is a **resource that
+is consumed one draw at a time and never returned**. The VPC is told, per draw, to interpolate a
+slot the SP never fills — and the obvious reading is that each such draw leaves an allocation
+behind until there is none.
+
+**Two things this does NOT say, both worth writing down before they get assumed:**
+
+- **306 is not a budget, it is a position.** The packet stream is deterministic and identical
+  between b612 and b615, so the 306th draw is the same draw in both. The identical number is
+  *expected* under both readings — a budget of 306 and a particular draw at index 306 — and this
+  boot cannot separate them. What it does separate is that b614, at the same position, is unharmed.
+- **The userland UI arriving is a coincidence of time, not a cause.** `USERLAND UI LIT` appears at
+  line 5187 (b615), 5209 (b612) and **5239 (b614, which does not wedge)**. It is within ten lines
+  of the failure in the two builds that fail and is followed by 332 healthy retires in the build
+  that does not. It was checked *because* it looked causal, and it is not.
+
+**b616 is already built and is the right next move** (`0x00a628e4…`): keep TOTALVSOUTVAR 1 and tell
+the **VPC** the same thing — `VPC_ATTR` TOTALATTR 1, `VPC_PACK` NUMFPNONPOSVAR 1 / NUMNONPOSVSVAR 1,
+applied only to the band draw through `gOP2BandVar`. a3xx.xml says the two PACK fields are "always
+seem to be set to same as TOTALATTR"; until now this driver told the SP "one varying out" and the
+interpolator "none". A VPC asked to interpolate into no slot is a wait, which is the exact signature
+here: `fault 0 int0 0`, `me=0x20000000`, `parked at CP_WAIT_FOR_IDLE`.
+
+**And b616's criterion has to be a number, not a boolean.** "Boots" is satisfied by 306 draws —
+which *is* the failure. The bar is b614's own: **more than 306 control retires and zero
+`fences 3/4`**. The b615 runner's `LAND4 >= 2` branch would have called a build that dies at 306 a
+success had `F34` not caught it; the count is the measurement, and it is available in every capture.
+
+### §7.151a — the failing draw is not rejected, it stops at exactly half
+
+One number from the same two captures, worth separating from the verdict because it constrains
+*where* the stall is:
+
+```
+b612  first failing control draw: changed 2048/4096  outside 0  first 0xff78ffff
+b615  first failing control draw: changed 2048/4096  outside 0  first 0xff78ffff
+b615  the draw before it:         changed 4096/4096  outside 0  first 0xff78ffff
+```
+
+The draw **started correctly** — the first dword is the same `0xff78ffff` the successful draws
+write — and stopped at exactly half the 64×64 measurement window. A draw refused at issue would
+have left `changed 0/4096`; this one left 2048. So the exhaustion happens **inside** the draw, at
+the point where the second half of the tile needs the varying, and the fence that never returns is
+that draw's own completion fence.
+
+**What it does not tell us:** why half. There is no bin-height configuration in this driver to
+point at (`grep BIN_HEIGHT` → nothing), and 32 rows is not a boundary the code names. Recorded as
+a repeatable signature with no mechanism attached, because the next build either makes it
+disappear — which is the answer — or makes it reappear, in which case its shape is the only clue
+we have.
+
+## §7.152 — b616: the VPC count is not the contract, and §7.151's "306" was a SCHEDULE
+
+**b616 did what b615 could not and returned a null**: it told the VPC the same number the SP was
+told — `VPC_ATTR` TOTALATTR 1, `VPC_PACK` 0x00010100 — and the pipe stalled in exactly the same
+place. Pre-registered as "if it dies at 306 again, the VPC count is not the whole contract"; it did.
+
+```
+b616  PARAM 0010fc00  VS_OUT0 00000600  retires 306  fences 3/4 x2  frozen rptr x10  page distinct 1
+```
+
+**But the reason it died "at 306 again" is not a count, and §7.151 said it was.** Three measurements,
+all free, all from logs already on disk, dismantle it:
+
+**1. The ring address is exonerated.** The first failure is at `start=8161 w=163` → `RPTR=8324` in
+b605, b608, b609, b611, b612, b615 and b616 — seven builds. The ring is ~15360 dwords usable and
+it **wraps**: b615 and b605 each wrap three times before the failure, at 62, 158 and 255 retires.
+Position 8324 was therefore **crossed cleanly three times** and failed on the fourth pass. An
+address that is harmless three times is not the cause.
+
+**2. The count is identical because the STREAM is identical.** The rptr progression is the same
+dword for dword in b605, b608, b612, b615 and b616 (`144 544 854 1265 1575 …`). Every build since
+b605 emits the same packets in the same order; only the *values* inside them moved. So "306 draws"
+and "rptr 8324" are one fact, and neither could ever be separated by these boots.
+
+**3. The failure is the FIRST draw that carries the declaration, and 306 is just how many draws
+came before it.** This is the one that matters:
+
+```
+first `b603 VAR` line      retires AFTER it
+b614  line 5185 (VSOUTVAR 0)      26      <- the declaring draw is harmless
+b615  line 5166 (VSOUTVAR 1)       0      <- and the pipe is dead
+b616  line 5175 (VSOUTVAR 1)       0
+```
+
+The first band draw of the boot is the first draw that declares a varying, and it arrives ~60 s in,
+when userland lights the surface. **306 is the number of sweep draws that happened to precede it**,
+identical across builds because a deterministic boot reaches the client's first present after a
+deterministic number of draws. b605's own note said exactly this — *"the very next draw … gets
+`fences 3/4`"* — and §7.151 turned that into a budget it never measured.
+
+**The correction, stated plainly: the declaration stalls the pipe AT THE DRAW THAT CARRIES IT.** It
+always did. There is no leak, no 306-slot pool and no accumulating resource; there is one draw that
+the GPU will not complete, and every build has been failing on it since b605. What b615 and b616
+bought is the elimination of two candidate causes — PSIZEREGID, and the VPC's declared slot count —
+not a new mechanism.
+
+**What survives from §7.151:** the three-build table (b612/b615 wedge, b614 passes) is still a real
+measurement of *which field* is fatal, and PSIZEREGID is still exonerated twice. **What does not:**
+"a resource consumed one draw at a time", and "306 is not a budget, it is a position". Both were
+readings of a coincidence that a wrap count and a VAR-line position dissolve in five minutes.
+
+**And the rule this earns, because it is the same mistake this project keeps making in new
+clothes:** *an identical number across builds is evidence of a fixed schedule, not of a shared
+resource, unless the builds' streams differ.* Here the streams were byte-identical, so the number
+was the clock — and the clock was the client's first present.
+
+## §7.153 — the reference emission, obtained: the varying path is TWO passes, and this driver has one
+
+`ref/mesa-22.3.6/` held the ISA but not the emitter, so every question about *which registers a
+varying needs* has been answered by inference. The emitter is now on disk at
+`ref/mesa-22.3.6/fd3_program.c` (18,024 bytes, fetched from the Android mirror of mesa `main`;
+`fd3_emit.c`, 38,265 bytes, alongside it). It is C, not XML, so the generation warning that applies
+to the ISA does not apply to it — and it answers b616's question in one read.
+
+**1. `TOTALATTR` is not a number you choose, and the value is not the same in both passes.**
+
+```c
+   if (emit->binning_pass) {
+      OUT_PKT0(ring, REG_A3XX_VPC_ATTR, 2);
+      OUT_RING(ring, A3XX_VPC_ATTR_THRDASSIGN(1) | A3XX_VPC_ATTR_LMSIZE(1) | ...);
+      OUT_RING(ring, 0x00000000);
+   } else {
+      ...
+      OUT_PKT0(ring, REG_A3XX_VPC_ATTR, 2);
+      OUT_RING(ring, A3XX_VPC_ATTR_TOTALATTR(fp->total_in) | ...);
+      OUT_RING(ring, A3XX_VPC_PACK_NUMFPNONPOSVAR(fp->total_in) |
+                        A3XX_VPC_PACK_NUMNONPOSVSVAR(fp->total_in));
+
+      OUT_PKT0(ring, REG_A3XX_VPC_VARYING_INTERP_MODE(0), 4);
+      OUT_RING(ring, vinterp[0]); ... OUT_RING(ring, vinterp[3]);
+      OUT_PKT0(ring, REG_A3XX_VPC_VARYING_PS_REPL_MODE(0), 4);
+      OUT_RING(ring, vpsrepl[0]); ... OUT_RING(ring, vpsrepl[3]);
+      OUT_PKT0(ring, REG_A3XX_SP_FS_FLAT_SHAD_MODE_REG_0, 2);
+      OUT_RING(ring, flatshade[0]); OUT_RING(ring, flatshade[1]);
+   }
+```
+
+**The binning pass is told `TOTALATTR` 0. The render pass is told `total_in`, and it is told three
+more register groups that the binning pass does not get.** b616 wrote `TOTALATTR` 1 with no pass
+distinction — the render-pass value applied to a driver that only has one pass — and it stalled. That
+is not a surprise any more: it was half of a two-pass protocol.
+
+**2. The three groups the render pass needs, and what this driver writes of them.**
+
+| register | offset | fd3 (render pass) | this driver |
+|---|---|---|---|
+| `VPC_ATTR` / `VPC_PACK` | 0x2280 / 0x2281 | `total_in`, `total_in` | written, band only (b616) |
+| `VPC_VARYING_INTERP[0..3]` | **0x2282..0x2285** | `vinterp[]` | **never written** |
+| `VPC_VARYING_PS_REPL[0..3]` | **0x2286..0x2289** | `vpsrepl[]` | **never written** |
+| `SP_FS_FLAT_SHAD_MODE[0..1]` | 0x22e8 / 0x22e9 | `flatshade[]` | written (0) |
+
+**The two missing groups are contiguous with the one the driver already writes.** 0x2280 through
+0x2289 is one run: ATTR, PACK, INTERP[0..3], PS_REPL[0..3]. The driver's existing packet writes 2
+dwords of that run; the reference writes 10.
+
+**3. What the values would be, for our one smooth vec2 varying.** From the component walk
+(`compmask & 0x1` and `& 0x2` → `SMOOTH`, `& 0x4` → `0b10` ZERO, `& 0x8` → `0b11` ONE; `loc++` per
+component), and `vpsrepl` stays zero unless a varying feeds a point coordinate: **all ten dwords are
+zero for this draw.** That is worth knowing before the boot, because it means the experiment is not
+"write the right values" — it is "write them at all", and a null then means the *reset* value of the
+interpolator's mode table is already zero and the table was never the problem.
+
+**4. The structural consequence, stated before b617 rather than after it.** The reference produces
+varying data in the binning pass and consumes it in the render pass. `docs/11` §7.126/§7.129 record
+that this driver runs **no binning pass at all** (`ENABLE_GMEM` clear, `BUF_BASE` a system address,
+"no binning pass, no resolve"). If the mode tables are the last render-pass difference and b617
+still stalls, then the varying is not blocked by a register — it is blocked by the absence of the
+pass that writes the data the interpolator reads, and that is a rung of a different size.
+
+## §7.154 — b617: the mode tables are not it, and the null is PROVED to have run
+
+**0 retires after the declaring draw.** Same signature as b615 and b616: `fences 3/4` x2, frozen rptr
+x10, 306 total retires, control page 1 distinct dword.
+
+**And this null is not a null about the build.** The band draw's `VPC_ATTR` packet grew from 2 dwords
+to 10, and the failing packet's own length moved with it:
+
+```
+b616  first failure  start=8161 w=163
+b617  first failure  start=8161 w=171      <- +8, exactly the 8 dwords added
+```
+
+So the ten-dword packet **reached the ring and was consumed**, and the pipe still stalled. That is the
+difference between "the change did not take" and "the change took and did not help", and it is the
+first time this series has had it for a varying experiment. It also settles an old confusion: the draw
+that fails **is** the band draw — the `control:` prefix on the line is the measurement's label, and the
+packet length is what proves which draw it belongs to.
+
+**§7.153's closing paragraph was wrong and this is the correction.** It said *"the reference produces
+varying data in the binning pass and consumes it in the render pass."* The reference says the opposite:
+
+```c
+   if (emit->binning_pass) {  ... VPC_ATTR: THRDASSIGN|LMSIZE ...  VPC_PACK 0 }
+   else                     {  ... VPC_ATTR: TOTALATTR(total_in) ... VPC_PACK(total_in) ... }
+```
+
+The **binning pass is told `TOTALATTR` 0** — it handles no attributes at all. The varying is declared
+and interpolated in the **render pass**, which this driver does have. So "no binning pass" was never
+an explanation of the stall, and the fact that b617 closed the render-pass register set without moving
+it does not point at the binning pass for the reason I gave.
+
+**What it does point at, and the distinction matters.** A varying is not only interpolated — it is
+**stored**. The VPC writes per-bin data to a buffer whose address, size and pipe layout come from
+registers this driver never writes, all of them belonging to the binning infrastructure
+(`ref/mesa-22.3.6/fd3_gmem.c`):
+
+```c
+   OUT_PKT0(ring, REG_A3XX_VSC_BIN_SIZE, 1);      /* bin_w, bin_h        */
+   OUT_REL0(ring, fd3_ctx->vsc_size_mem);         /* VSC_SIZE_ADDRESS    */
+   OUT_PKT0(ring, REG_A3XX_VSC_PIPE(i), 3);       /* config, DATA_ADDRESS, DATA_LENGTH */
+   OUT_PKT0(ring, REG_A3XX_VSC_BIN_CONTROL, 1);   /* BINNING_ENABLE      */
+```
+
+`grep -c "VSC_" OP2GPU8916.cpp` → **4, and every one of them is a comment or a register dump.** The
+driver writes none of these. That is a coherent reason a draw with no attributes completes and a draw
+with one does not: **position goes straight to the RB; an attribute has to be written somewhere, and
+the somewhere is unconfigured.** `fault 0`, `int0 0`, `parked at CP_WAIT_FOR_IDLE` is what a write
+into an unconfigured destination looks like from the CP's side — a wait, not a fault.
+
+**Stated as a hypothesis, not a finding.** It is consistent with every measurement in b605-b617 and it
+is *not* yet measured. The next boot has to be chosen so that it distinguishes it from the cheaper
+alternative below, rather than assuming it.
+
+### The cheaper question, which comes first
+
+The position **is** interpolated — every draw gets one, with `TOTALATTR` 0, and the band draws a flat
+colour from it. The driver's own convention says where it lives: `SP_VS_VPC_DST` is written as
+`loc + 8` because *"after r0 0..3 and clip 4..7"*. If that is right, then **l[0..3] already holds the
+interpolated position in the FS's local memory, and the FS can read it without declaring anything.**
+
+That is one dword of ISA. `kIr3FsVarTex`'s first pair is `0x02C00010, 0xC7C20004` = `ldlv.f32 r1.xy,
+l[8], 2`, whose OFF field is bits 1:13 → `(0x02C00010 >> 1) & 0x1fff` = 8. Setting OFF to 0 gives
+`0x02C00000` — `ldlv r1.xy, l[0], 2` — and every other dword stays byte-for-byte, so the program length,
+both length registers and the shape of the function do not move.
+
+**The prediction, pre-registered:** with `TOTALVSOUTVAR` 0 and no wiring (b614's known-good
+configuration) and only that one dword changed, the band's control page will hold **more than one
+distinct dword** — a gradient or a split — because the UV then comes from the pixel's own position.
+A single distinct value means l[0] is empty, the position is not delivered there, and the VSC
+hypothesis above is the next rung.
