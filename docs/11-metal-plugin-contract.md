@@ -10858,3 +10858,79 @@ attributions made before the field was read:
 
 Each has a reference in `ref/` and each is one grep away. The boot is cheap; a wrong attribution is what
 this project has paid for repeatedly.
+
+## §7.139 — the varying, derived as far as the tree allows
+
+§7.138 said four encodings must come from `ref/` before b603 is built. Three are there. Deriving them
+corrected the fourth, which is the point of deriving rather than recalling.
+
+### What the reference actually says
+
+`fd3_program.c:262-320` emits the whole linkage, and `a3xx.xml` gives the field layouts:
+
+```
+SP_VS_PARAM_REG   0x22c6   POSREGID 0:7 | PSIZEREGID 8:15 | POS2DMODE 16 | TOTALVSOUTVAR 20:24
+SP_VS_OUT[i]      0x22c7+i, 8 entries
+                           A_REGID 0:7 | A_HALF 8 | A_COMPMASK 9:12
+                           B_REGID 16:23 | B_HALF 24 | B_COMPMASK 25:28
+SP_VS_VPC_DST[i]  0x22d0+i, 4 entries
+                           OUTLOC0 0:6 | OUTLOC1 8:14 | OUTLOC2 16:22 | OUTLOC3 24:30
+SP_FS_FLAT_SHAD_MODE_REG_0  0x22e8   one bit per scalar: 1 flat, 0 smooth
+VFD_DECODE[i]     0x2266+i, 16 entries   ... | SWITCHNEXT 30   <- chains one decode into the next
+```
+
+**`SP_FS_IN_REG` does not exist in this ISA.** §7.138 listed it and that was a recollection, not a
+derivation. On a3xx the fragment stage gets varyings from the **VPC**, addressed by
+`SP_VS_VPC_DST[i].OUTLOC`, and reads them with a barycentric instruction. There is no input register to
+declare.
+
+### b603's state, as far as it can be pinned today
+
+One smooth `vec2` varying, carrying a UV. The VS side needs **no new ALU opcode** — only cat1 `mov`, which
+this file already encodes:
+
+```
+VFD_DECODE[0]   REGID regid(1,0)=4, WRITEMASK 0x3, SWITCHNEXT 1     position xy
+VFD_DECODE[1]   REGID regid(3,0)=12, WRITEMASK 0x3, SHIFTCNT 2      uv xy
+VS_CTRL_REG1    INITIALOUTSTANDING 4   (was 2)
+VS program      mov r0.x,r1.x  mov r0.y,r1.y  mov r0.z,c0.z  mov r0.w,c0.w
+                mov r2.x,r3.x  mov r2.y,r3.y  end                  7 instructions, was 5
+SP_VS_PARAM_REG POSREGID 0 | PSIZEREGID 0 | TOTALVSOUTVAR 1        = 0x00100000
+SP_VS_OUT[0]    A_REGID regid(2,0)=8 | A_COMPMASK 0x3              = 0x00000608
+SP_VS_VPC_DST[0] OUTLOC0 8                                        = 0x00000008
+PC_PRIM_VTX_CNTL 0x240 | STRIDE_IN_VPC 1                          = 0x00000241
+FLAT_SHAD_MODE_0  0 -- smooth, because a flat varying is one value and proves nothing
+```
+
+Two consequences that are easy to miss and would each cost a boot:
+
+1. **The VS program grows from 5 instructions to 7.** Every other program in this file was written to the
+   same length on purpose ("every length and offset register in the submission is untouched"), so
+   `A306_INSTRLEN` and the two length registers have to move with it. This is the one place b603 is not a
+   one-line change.
+2. **`STRIDE_IN_VPC` is 1, not 2.** It counts *vec4 slots* to the fragment stage (`align(total_in,4)/4`),
+   and one `vec2` varying is one slot.
+
+### The one hole, and it is not guessable
+
+The fragment shader must read the varying. In ir3 that is a barycentric instruction (`bary.f` / `bary.s`),
+and **this tree does not contain the ir3 ISA**: `ref/mesa-22.3.6/` holds `a3xx.xml`, `adreno_common.xml` and
+`adreno_pm4.xml` only. Every program in this driver today is cat1 `mov`, cat5 `sam`, or `end` — there is no
+ALU instruction anywhere to copy the form from.
+
+Attempts to obtain it, so the next reader does not repeat them:
+
+| route | result |
+|---|---|
+| `gitlab.freedesktop.org/.../ir3-cat2.xml` (raw) | verification wall |
+| `raw.githubusercontent.com/mesa3d/mesa/mesa-22.3.6/...` | 404 |
+| `cgit.freedesktop.org/.../plain/...` | fetch blocked by the tool's fallback policy |
+| web search | no relevant results |
+
+**So b603 is blocked on one encoding with no local reference, and it must be vendored rather than
+recalled.** The concrete step is to add mesa 22.3.6's `src/freedreno/isa/ir3-*.xml` to `ref/mesa-22.3.6/`
+alongside the three files already there — the same version, from the same tree, so the ISA and the register
+definitions cannot disagree.
+
+A boot built on a recalled `bary.f` encoding would be the b590 mistake in a new place: a measurement
+attributed to a field nobody had read.
