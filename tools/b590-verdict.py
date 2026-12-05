@@ -57,11 +57,25 @@ extent, then the cross-checks against the GPU's own `changed` and the map.
 
 import re
 import struct
+import struct
 import sys
 
 
 def u(s):
     return int(s, 16) if s.startswith("0x") else int(s)
+
+
+def fb(v):
+    """
+    The dword a float32 occupies, so a predicted constant can be COMPARED
+    with the one the kernel printed rather than eyeballed.
+
+    b566's rule: a predicted register word must be computed field by field,
+    never typed. 1/1242 and 1/256 are both written by the kernel from the
+    geometry it was given, so the prediction recomputes them from the same
+    numbers the capture prints.
+    """
+    return struct.unpack("<I", struct.pack("<f", v))[0]
 
 
 def is_ours(v):
@@ -648,6 +662,209 @@ def main():
     #     the same cyan every boot since b594 measured, so it MUST be `ours`;
     #   both are 1242 x 256, and 317952 + 317952 = 635904 = b596's extent.
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # (K) b603 -- THE VARYING IS INTERPOLATED, AND THE MIDPOINT IS IT.
+    #
+    # M6.1. Everything before this boot drew a COLOUR: a constant, chosen by
+    # an arm number or a tag. `kIr3SamTex` read its UV from c0.x/c0.y, which
+    # are constants, so every fragment in a draw sampled the same texel and
+    # no image could composite no matter what the texture address held
+    # (§7.138). This boot's fragment program reads a VARYING instead.
+    #
+    # THE INSTRUMENT IS A SPATIAL SPLIT, and that is what makes it one
+    # number instead of a value that could be a coincidence:
+    #
+    #   the texture page is 16x16, WHITE for texel x < 8 and BLACK above;
+    #   the varying is the vertex position in PIXELS, scaled by 1/w, 1/h;
+    #   so u runs 0..1 across the 1242 columns and texel 8 begins at
+    #   column ceil(1242 * 8/16) = 621.
+    #
+    # Layer B is the top 256 rows. So, with the sampler NEAREST on both
+    # filters (A306_TEXSAMP0, no bilinear blend), the prediction is exact:
+    #
+    #   other   0xffffffff  white, columns   0..620  621 x 256 = 158,976
+    #   zero    0x00000000  black, columns 621..1241 621 x 256 = 158,976
+    #   ours                layer A, untouched       1242 x 256 = 317,952
+    #   untouched                                   1242 x 512 = 0
+    #                                                ---------
+    #                                                 635,904 = b596's extent
+    #
+    # WHY THE THREE M4 LEVERS ARE AT ZERO ON THIS BOOT, AND WHY THAT IS NOT
+    # THREE MORE VARIABLES. None is under test and each would confound:
+    #   clip 0   b602 clipped at 621 of 1242 -- THE SAME COLUMN this boot
+    #            predicts the split at. A scissor there would produce the
+    #            identical `other 158976 / zero 158976`, and `untouched`
+    #            would be reading the scissor rather than the varying.
+    #   alpha 0  a blend would turn a two-valued test into a continuum.
+    #   tag 0    kIr3FsVarTex never reads c0.z, so a tag would be a lever
+    #            connected to nothing while its line claimed the colour.
+    # Layer A keeps b602's byte stream and is the control in the same boot.
+    # ------------------------------------------------------------------
+    vlines = [ln for ln in text.splitlines() if "b603 VAR" in ln]
+    if vlines:
+        w("")
+        w("    --- (K) the varying is interpolated, and the midpoint is it ---")
+        for ln in vlines[:2]:
+            w("      %s" % ln.strip())
+        if len(vlines) > 2:
+            w("      ... %d VAR lines in all" % len(vlines))
+
+        m = re.search(r"VAR (\d+)x(\d+)", vlines[0])
+        if not m:
+            w("")
+            w("    VERDICT  REFUSED -- a VAR line with no geometry in it.")
+            print("\n".join(out))
+            return 1
+        vw, vh = u(m.group(1)), u(m.group(2))
+
+        llines = [ln for ln in text.splitlines() if "b603 LINK" in ln]
+        slines = [ln for ln in text.splitlines() if "b603 SCALE" in ln]
+        if not llines:
+            w("")
+            w("      ** the VAR line printed but the LINK line did not. The state")
+            w("         that makes the varying exist was never emitted, so every")
+            w("         count below would be measuring a draw that could not have")
+            w("         had a varying at all -- an absence reported as a result.")
+            w("")
+            w("    VERDICT  REFUSED -- THE LINKAGE WAS NEVER EMITTED.")
+            print("\n".join(out))
+            return 1
+        if not slines:
+            w("")
+            w("      ** the VAR and LINK lines printed but the SCALE did not. The")
+            w("         varying would then be read in PIXELS and the UV would run")
+            w("         0..1242, which samples texel 15 for all but the first")
+            w("         column -- a flat colour from a correct varying.")
+            w("")
+            w("    VERDICT  REFUSED -- THE SCALE WAS NEVER WRITTEN.")
+            print("\n".join(out))
+            return 1
+
+        w("      %s" % llines[0].strip())
+        w("      %s" % slines[0].strip())
+
+        # The five state dwords, COMPUTED rather than typed (b566's rule):
+        #   SP_VS_OUT[0]    A_COMPMASK 0x6 at 0:3, A_REGID 4 at 8:15
+        #                   -> 0x6 | (4 << 8) = 0x608
+        #   SP_VS_PARAM_REG TOTALVSOUTVAR 1 at 20:24 -> 1 << 20 = 0x00100000
+        #   SP_VS_VPC_DST[0] 8 -- r0 is 0..3, the clip position is 4..7
+        #   FLAT_SHAD_MODE_0 0 -- smooth
+        #   PC_PRIM_VTX_CNTL 0x240 | STRIDE_IN_VPC 1 = 0x241
+        want = {"out": 0x608, "param": 0x00100000, "dst": 8, "flat": 0,
+                "pv": 0x241}
+        lm = re.search(r"VS_OUT0 (0x[0-9a-f]+) PARAM (0x[0-9a-f]+) "
+                       r"VPC_DST0 (\d+) FLAT (\d+) PRIMVTX (0x[0-9a-f]+)",
+                       llines[0])
+        if not lm:
+            w("")
+            w("    VERDICT  REFUSED -- a LINK line with no fields in it.")
+            print("\n".join(out))
+            return 1
+        got = {"out": u(lm.group(1)), "param": u(lm.group(2)),
+               "dst": u(lm.group(3)), "flat": u(lm.group(4)),
+               "pv": u(lm.group(5))}
+        link_ok = all(got[k] == want[k] for k in want)
+        for k, label in (("out", "SP_VS_OUT[0]"), ("param", "SP_VS_PARAM_REG"),
+                         ("dst", "SP_VS_VPC_DST[0]"),
+                         ("flat", "FLAT_SHAD_MODE_0"),
+                         ("pv", "PC_PRIM_VTX_CNTL")):
+            w("      %-18s predicted 0x%08x, printed 0x%08x -- %s"
+              % (label, want[k], got[k],
+                 "AGREES" if got[k] == want[k] else "DISAGREES"))
+
+        # The scale, recomputed from the geometry the capture prints.
+        sm = re.search(r"c0x (0x[0-9a-f]+) c0y (0x[0-9a-f]+)", slines[0])
+        if not sm:
+            w("")
+            w("    VERDICT  REFUSED -- a SCALE line with no constants in it.")
+            print("\n".join(out))
+            return 1
+        got_sx, got_sy = u(sm.group(1)), u(sm.group(2))
+        want_sx, want_sy = fb(1.0 / vw), fb(1.0 / vh)
+        w("      c0.x (1/%u)        predicted 0x%08x, printed 0x%08x -- %s"
+          % (vw, want_sx, got_sx,
+             "AGREES" if want_sx == got_sx else "DISAGREES"))
+        w("      c0.y (1/%u)         predicted 0x%08x, printed 0x%08x -- %s"
+          % (vh, want_sy, got_sy,
+             "AGREES" if want_sy == got_sy else "DISAGREES"))
+        scale_ok = (want_sx == got_sx and want_sy == got_sy)
+
+        half = b["h"] // 2
+        split = vw // 2                 # ceil(w * 8/16); exact for w = 1242
+        want_white = split * half
+        want_black = (vw - split) * half
+        want_ours = vw * (b["h"] - half)
+
+        w("")
+        w("      the page splits at texel 8/16, so column %u of %u" % (split, vw))
+        w("      predicted: other %u (white) + zero %u (black) + ours %u"
+          % (want_white, want_black, want_ours))
+        w("                 (layer A) + untouched 0 = %u"
+          % (want_white + want_black + want_ours))
+        w("      measured:  other %u, zero %u, ours %u, untouched %u"
+          % (other, zero, ours, b["sent"]))
+
+        if other:
+            w("      other: %s" % ", ".join("0x%s x%u" % (v, c)
+                                            for v, c in d["other"][0] if c))
+
+        exact = (ours == want_ours and other == want_white
+                 and zero == want_black and b["sent"] == 0)
+        if exact and link_ok and scale_ok:
+            w("")
+            w("    VERDICT  P10 -- THE VARYING IS INTERPOLATED, AND THE SPLIT")
+            w("             IS AT THE MIDPOINT.")
+            w("             %u px of white left of column %u and %u px of black"
+              % (want_white, split, want_black))
+            w("             right of it, in the SAME draw, from ONE texture page")
+            w("             sampled by ONE program -- so the coordinate reached the")
+            w("             fragment stage as a per-fragment value and not as a")
+            w("             constant. Layer A's %u px of cyan is the control." % want_ours)
+            w("             M6.1 is closed: this driver has an interpolated value.")
+            print("\n".join(out))
+            return 0
+
+        w("")
+        w("    VERDICT  P11 -- THE VARYING DID NOT LAND AS THE GEOMETRY SAYS.")
+        if not link_ok:
+            w("             The LINKAGE words disagree, so the varying was never")
+            w("             declared -- the counts below describe a draw whose")
+            w("             fragment stage had nothing to interpolate.")
+        elif not scale_ok:
+            w("             The SCALE words disagree, so the UV is not 0..1 and")
+            w("             the split cannot be at the midpoint whatever the")
+            w("             varying did.")
+        elif b["sent"] == want_white + want_black and other == 0 and zero == 0:
+            w("             Layer B's whole rectangle is still the SENTINEL: the")
+            w("             draw did not land. Check the b587 line above -- a")
+            w("             refused drawSurface() prints REFUSED and returns -2.")
+        elif other + zero == 0:
+            w("             Layer B wrote nothing and is not the sentinel either:")
+            w("             read its own `changed`/`first` line.")
+        elif zero == 0 and other >= want_white + want_black:
+            w("             Layer B wrote, but it is ONE COLOUR across the whole")
+            w("             width -- %u px, not %u + %u. A correct varying split"
+              % (other, want_white, want_black))
+            w("             cannot produce one colour, so the varying was FLAT:")
+            w("             every fragment read the same value. That is §7.138's")
+            w("             symptom arriving through a different program, and it")
+            w("             points at VPC_DST/ldlv reading the wrong slot rather")
+            w("             than at the sampler.")
+        elif want_white and other and abs(other - want_white) > want_white // 4:
+            w("             The split is at %u of %u px, not at the midpoint %u."
+              % (other // half if half else 0, vw, split))
+            w("             A split near 1/16 of the width means the UV is")
+            w("             UNSCALED -- the mul.f did not happen or c0.x is not")
+            w("             1/w -- so the varying is being read in pixels.")
+        elif ours != want_ours:
+            w("             Layer A moved (%u, not %u) and layer A passes no" % (ours, want_ours))
+            w("             varying, so the b603 state is leaking past its draw.")
+        else:
+            w("             The counts are near the prediction but not exact; the")
+            w("             differences are above and the map below shows where.")
+        print("\n".join(out))
+        return 1
+
     # ------------------------------------------------------------------
     # (J) b602 -- THE CLIP IS THE SCISSOR, AND THE SENTINEL COUNTS WHAT IT
     # EXCLUDES.
