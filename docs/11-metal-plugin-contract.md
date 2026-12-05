@@ -10203,3 +10203,170 @@ Two changes, both cheap:
 
 Point 1 is the one that must happen first, because without it the next boot cannot tell a silent success
 from a silent failure either.
+
+---
+
+## §7.132 — b598: the band's colour is the last arm's tag, and the page was never the lever
+
+b597 ended with two worlds and no way to separate them, and with a second defect that was mine: the
+sentinel was filled **before layer A**, so layer B's rectangle was already cyan when B ran. An instrument
+built to notice a colour that is not there cannot notice a draw that reproduces the colour that is.
+
+### The two changes, both instruments
+
+1. **The sentinel is re-filled between the layers** — after layer A, before layer B. Nothing about either
+   draw moves; only the order of the fill. Now `changed 0/4096` can only mean *wrote nothing* (the
+   sentinel survives) and a cyan result can only mean *wrote cyan*.
+2. **The draw prints what it reads**: `gOP2C3Prog`, `gOP2TexB`, and the first four dwords of the constant
+   block at the address the packet declares.
+
+### The result, 8/8 reps
+
+```
+b587 M3 surface 2 box 64 ... changed 4096/4096 first 0xff78ffff ... band 1242x512
+b598 READS prog 1 texB 0 const 0x3e800000 0x3f000000 0x3ef10000 0x3f800000
+b587 M3 surface 2 box 64 ... changed 4096/4096 first 0xff78ffff ... band 1242x256
+```
+
+Both draws wrote (`changed 4096/4096`, `untouched 0`), so the fill did its job and layer B is not a
+no-op. And layer B is cyan — the same colour — because it runs **the same program with the same
+constants**. b597's `changed 0/4096` was a draw that succeeded at reproducing what was already there.
+
+### The decode, field by field
+
+```
+c0.x = 0x3e800000 = 0.250000000
+c0.y = 0x3f000000 = 0.500000000
+c0.z = 0x3ef10000 = 0.470703125
+c0.w = 0x3f800000 = 1.000000000
+
+0.470703125 x 255 = 120.029  ->  120 = 0x78
+0.470703125 x 256 = 120.500  ->  texel centre 120.5 = texel 120
+```
+
+`0x78` is the band's RED byte. The value is not a colour: it is `op2_b582_arm_const(120)`, computed the
+same way the sweep computes it —
+
+```
+m = ceil(120 * 512 / 255) = ceil(240.94) = 241
+j = 7   (241 -> 120 -> 60 -> 30 -> 15 -> 7 -> 3 -> 1)
+(127 + 7 - 9) << 23      = 125 << 23 = 0x3e800000
+(241 - 128)   << 16      = 113 << 16 = 0x00710000
+                           total       = 0x3ef10000   <- exactly what the draw read
+```
+
+— and the last line the sweep printed before the band drew is:
+
+```
+b584 C arm 120 off 0 c0z 0x3ef10000 expect 0xff78ffff -- the RED byte is the arm
+```
+
+The band's `first` is `0xff78ffff`. **The band renders the last arm's tag.** Not a texture, not a blend,
+not a page: the number the sweep left in `c0.z`, written into RED by the fragment program.
+
+`prog 1` is `kIr3FsProbe`, which is constants-only and has no sampler at all. That is why b597's page
+switch could not move the colour — there is nothing to sample — and it retires the page as a lever for
+this draw rather than leaving it "unexplained".
+
+### What this changes for M4
+
+The lever for a second, distinguishable layer is the **constant**, not the page: `c0.z` is the only field
+of `c0` that reaches a colour channel. And the mechanism cannot be a poke from outside `drawSurface()`:
+`drawPrepare()` writes `c0.z` itself on **every** draw, from `gOP2ArmN` (:6341), so a value written before
+the call is overwritten by the code that owns the field. It has to be an override that `drawPrepare()`
+reads — one writer, one reader, set and cleared under the draw lock, exactly like `gOP2M3BandW/H`.
+
+### The lesson, and it is the third time
+
+Three exclusions is one short of a mechanism. b597 argued "the band is none of three known colours,
+therefore its colour is unexplained"; four numbers that *name the value* ended the argument in one boot.
+The cheap instrument was not the clever one — it was the one that printed the field the program reads.
+
+## §7.133 — b599: two layers in one frame, and the second one is white
+
+b598 ended with a lever and no pull: `c0.z` is the only field of the constant block that reaches a colour
+channel, and `drawPrepare()` writes it on **every** draw from `gOP2ArmN` (:6341), so a value poked in
+before `drawSurface()` is overwritten by the code that owns the field. b599 changes exactly one thing —
+`op2_gpu8916_draw_band()` takes a fifth argument, a tag:
+
+```
+tag 0    no override -- the sweep's own tag, i.e. bit-identical to b596
+tag 255  this ONE draw renders arm 255's constant instead
+```
+
+`gOP2BandTag` (:5221) is read at the `c0.z` write and set/cleared on both exit paths of the draw, under
+`gOP2DrawLock` — one writer, one reader, the same shape as `gOP2M3BandW/H`. It cannot be a poke because
+the field has an owner; it can be an override because the owner can be taught to ask.
+
+**Why 255, and it is arithmetic rather than taste.** `op2_b582_arm_const(255)`: `m = ceil(255*512/255) =
+512 = 2^9`, so the exponent is `127 + 9 - 9 = 127` and the mantissa is zero — `0x3f800000`, i.e. `1.0`,
+i.e. RED `0xff`, i.e. **white**. White is the one colour `op2_fb_band_ours()` cannot absorb: it requires R
+in `0x60..0x90`, so layer B lands in `other` **by name**, not by luck of the threshold.
+
+### The result, 8/8 reps, 16 GPU lines
+
+```
+b599 TAG 1242x512 tag 0   -> no override, the sweep's tag: arm 120 -> c0z 0x3ef10000
+b599 TAG 1242x256 tag 255 -> c0z 0x3f800000
+b584 C arm 120 off 0 c0z 0x3f800000 expect 0xffffffff -- the RED byte is the arm
+written x 0..1241 y 0..511 (1242x512) -- ours 317952 zero 0 other 317952 untouched 0
+other first ffffffff/317952 00000000/0 00000000/0 00000000/0
+row 0/64/128/192     x 0..1241 ours 0    zero 0 sent 0
+row 256/320/384/448  x 0..1241 ours 1242 zero 0 sent 0
+```
+
+Predicted before the flash: `ours 317952` + `other ffffffff 317952` + `untouched 0`. Measured: the same
+numbers, on every rep. `317,952 = 1242 x 256` twice, and `2 x 317,952 = 635,904` — exactly the extent b596
+measured for a single 512-row layer. **The split is not a new measurement; it is the old one, partitioned.**
+
+### Three independent witnesses that the constant is the lever
+
+1. **The probe's buckets.** `ours` holds the cyan half, `other` holds `0xffffffff` and nothing else, and
+   `untouched 0` says neither layer left a hole. Two colours, one frame.
+2. **The sweep's own control.** `b584 C arm 120 off 0 c0z 0x3f800000 expect 0xffffffff` — the sweep, which
+   knows nothing about the band, computes the same expected colour from the same constant. The override
+   reached the fragment stage, and an instrument that was already there says so.
+3. **The panel.** "white and cyan band from left to right" — full width (1242 -> 480) with both colours
+   present, which a clipped or missing layer B could not produce. 512 rows of a 2208-row surface is 198
+   rows of 854: ~99 white above ~99 cyan, and the surface's own row evidence puts white at rows 0..255
+   (layer B, drawn second) and cyan at 256..511 (layer A).
+
+### The latch's price, counted
+
+16 GPU lines for 8 reps is not noise: **two layers are two submissions**, because §7.106's per-arm latch
+means one texture state per arm. The frame is correct and it is twice the work. That is the constraint M4
+lives under, now visible in a line count rather than in prose — and it is the reason the rung after this
+one is not "more layers" but "a descriptor block at a second address".
+
+### The defect this boot exposed, and it is in the map
+
+The eight-row map printed `#` for **every** cell, including the white half:
+
+```
+r0|################################################|
+...
+r7|################################################|
+```
+
+`#` means "ours", so the map claims a solid cyan band over a band that is half white. The cause is in the
+classifier, not the capture (:2863):
+
+```c
+line[x] = (nHit == 0U) ? '.' :
+    (nO >= nZ) ? ((nHit == 4U) ? '#' : '+') :
+    ((nHit == 4U) ? '0' : '-');
+```
+
+A sample that is neither the sentinel, nor zero, nor `ours` increments `nHit` and neither `nO` nor `nZ`,
+so `nO >= nZ` is `0 >= 0` and the cell prints `#`. **The map has three buckets and the probe has four;**
+`other` has no glyph. This is b596's fixed row list one level up — the classification predates the
+population it now covers — and it is worse, because the map is the artefact a reader compares against the
+panel. The next round adds the glyph (`other` must not render as `#`), and the fixture must prove it: a
+map of a half-white band that still prints solid `#` is the failing case.
+
+### The lesson
+
+b598 named the field and b599 pulled it, and the second layer cost one argument and no new pipeline. The
+expensive part of M4 was never the draw — it was finding which field the fragment program actually reads.
+**A lever you can name is a lever you can pull**; everything before b598 was looking for a lever in the
+texture, where there was nothing to sample.

@@ -177,6 +177,26 @@ The criterion that does work, and what M3 was measured against:
 
 Multiple layers, alpha, axis-aligned scaling, clipping.
 
+**Progress: 2 of 4 rungs, and the order is not the order they are listed in.** Scaling in y went first
+because it is a constant (`OP2_FB_BAND_ROWS` 256 -> 512, 635,904 px, b596), and layers second because
+b598 named the field that decides a layer's colour (`c0.z`, the only channel `kIr3FsProbe` writes).
+
+1. **Scaling (y) — done, b596.** The extent is the geometry's, not a coincidence of 256 landing on 99
+   panel rows.
+2. **Two layers — done, b599.** One frame, two colours, `ours 317952` + `other 0xffffffff 317952`,
+   `untouched 0`, and the second layer is white because arm 255's constant computes to `0x3f800000`. It
+   costs **two submissions**: §7.106's per-arm latch allows one texture state per arm, so N layers is N
+   submissions — correct, slower. §7.133.
+3. **Alpha — next.** Needs a third distinct value. The blend itself is already proven (b578: the overlap
+   is the BLEND, not a second write), so this is a question about the alpha channel, which the panel
+   cannot read (RULES: read back).
+4. **Clipping — after.** Needs a fourth value, and a scissor that survives the arm boundary; b590-b594 is
+   the cautionary tale (a 1242-px quad that wrote 32 px for five boots, attributed three times).
+
+**Open instrument defect, owed before the next layer round:** the band map's classifier has three buckets
+(`.` sentinel, `#`/`+` ours, `0`/`-` zero) and the probe has four — `other` prints as `#`, so a half-white
+band maps as solid cyan (§7.133). Fix the glyph before trusting the map for alpha.
+
 ### M5 — shaders (optional) → **D4**
 
 Only if M3/M4 prove a fixed blit insufficient. `ir3` targets a3xx natively; AIR
