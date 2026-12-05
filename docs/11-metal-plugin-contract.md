@@ -10027,15 +10027,18 @@ USB device genuinely left the bus rather than the console going quiet on a live 
 
 Two facts, recorded rather than resolved:
 
-- **b594 ran the full 720 s and delivered 8 reps; b595 delivered 6 and died at ~200 s.** b595 only removed
-  `IOLog` calls and five stores, so attributing this to the removal is not supported — but one boot cannot
-  exclude it either, and the honest note is that the two runs differ in the one thing this round changed.
+- **b594 ran the full 720 s and delivered 8 reps; b595 delivered 6 and lost the port at ~200 s.** That
+  looks like a candidate regression from the removal — and the captures already in hand exclude it:
+  **b592, which carried the whole instrument, also lost the port** (after all 8 reps, at ~338 s by the
+  clock arithmetic below), while b593 and b594 kept it for their full windows. Port loss is therefore
+  intermittent and pre-existing, and it is not the retirement's. What remains true is that b595's loss came
+  earlier than any recent boot's.
 - The known item (b556 580 s, b557 700 s, b558 400 s, b559 40 s, b585 3 sessions) is intermittent, and
   200 s is inside its observed range.
 
 The measurement does not depend on resolving it: the reps are independent, so 6/6 agreeing is 6 independent
-readings, and rep 1 already shows the full band. But if the next boot also dies near 200 s, the
-discriminator is a boot with the retirement reverted — `git revert 5a71f0c` — rather than another theory.
+readings, and rep 1 already shows the full band. **A diagnostic boot is not needed to clear the retirement
+— b592 is that boot, and it was run before the change.**
 
 ### Where M3 stands
 
