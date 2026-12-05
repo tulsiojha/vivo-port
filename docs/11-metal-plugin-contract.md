@@ -11046,3 +11046,75 @@ midpoint split      other 158976 + zero 158976, map `x` left / `0` right   -> th
 one colour          still `c0`, or the varying is flat                     -> `ldlv` did not deliver
 split at 1/16       UV arrived unscaled                                    -> SIZE or OFF is wrong
 ```
+
+## §7.141 — the varying is a register the fetch already wrote, so nothing grows
+
+§7.140 designed b603 with a second vertex attribute: `VFD_DECODE[1]` chained by `SWITCHNEXT`, a 7-instruction
+vertex shader, `TOTAL_IN` 2 -> 4, and both length registers moved. That is correct and it is the expensive
+way to do it. Reading `drawPrepare()` to place the state shows a cheaper one that is also the one this file
+is shaped for.
+
+### `r1` is already the varying
+
+`kIr3FetchVertex` is five instructions and its first two are:
+
+```
+mov.f32f32 r0.x, r1.x        <- HPOS.x from the fetched vertex
+mov.f32f32 r0.y, r1.y        <- HPOS.y
+```
+
+`r1` still holds the fetched vertex after the program ends, and `SP_VS_OUT[i].A_REGID` names **any** GPR —
+including one the program never wrote as an output. So:
+
+```
+SP_VS_OUT[0].A_REGID = regid(1,0) = 4     A_COMPMASK = 0x3
+```
+
+**The varying is the vertex position, in pixels, and the vertex program does not change by one dword.**
+
+### The scale moves to the fragment shader, which has room for it
+
+A pixel coordinate is not a UV. The scale is two multiplies — and the fragment slot is five instructions
+wide, which is exactly enough:
+
+```
+ldlv.f32 r1.xy, l[8], 2          { 0x02C00010, 0xC7C20004 }   the varying, in pixels
+mul.f32  r1.x, r1.x, c0.x        { 0x10000004, 0x40C00004 }   1/w
+mul.f32  r1.y, r1.y, c0.y        { 0x10010005, 0x40C00005 }   1/h
+sam.f32  r0.xyzw, r1.xy, s#0, t#0 { 0x00000009, 0xa0c01f00 }   kIr3SamTex's own dword
+end                              { 0x00000000, 0x03000000 }
+```
+
+Five instructions, ten dwords — **the same length as every other program in this file**, so
+`A306_INSTRLEN`, `SP_VS_LENGTH_REG`, `SP_FS_LENGTH_REG`, the OBJ_OFFSET and the HLSQ footprint all stay
+exactly where they are. That is the property b514, b561, b579 and b602 each relied on, and it survives.
+
+`mul.f` is derived from the same vendored file: cat2, `SRC1` 0:15, `SRC2` 16:31, `DST` 32:39, OPC 53:58 =
+`000011` = 3 -> `0x00c00000`; the constant source carries the same bit-12 marker that
+`#multisrc-const` gives (`11:13 = x10`).
+
+### What the state costs
+
+```
+SP_VS_OUT[0]      0x22c7 = 0x00000608   A_REGID 4, A_COMPMASK 3
+SP_VS_PARAM_REG   0x22c6 = 0x00100000   TOTALVSOUTVAR 1, POSREGID 0, PSIZEREGID 0
+SP_VS_VPC_DST[0]  0x22d0 = 0x00000008   OUTLOC0 8
+PC_PRIM_VTX_CNTL  0x21ec = 0x00000241   STRIDE_IN_VPC 1, polymode 0x240
+FLAT_SHAD_MODE_0  0x22e8 = 0x00000000   smooth
+```
+
+Five dwords, no second attribute, `TOTAL_IN` unchanged at 2, `VFD_DECODE[0]` unchanged. `c0.x`/`c0.y` in
+the fragment constant file carry `1/w` and `1/h`, computed once when the band asks — the same block whose
+`c0.z` `drawPrepare()` already writes on every draw.
+
+### Why this is worth writing down rather than just doing
+
+The §7.140 design would have worked and would have cost a page-layout change: every program in this file is
+five instructions, several comments say so explicitly, and a 7-instruction vertex program breaks the
+invariant that has made every program swap since b514 attributable. **The cheaper design is not a shortcut;
+it is the one that keeps the instrument clean.**
+
+The prediction does not change. Toy page white for `x < 8`, black for `x >= 8`, UV running 0 -> 1 across a
+1242-wide band: a correct varying splits the band at its midpoint, `other 158976` + `zero 158976`, map `x`
+left and `0` right. One colour means the varying did not arrive or is flat; a split at 1/16 means `OFF` or
+the scale is wrong.
