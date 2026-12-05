@@ -214,6 +214,26 @@ address), not another field.
 Only if M3/M4 prove a fixed blit insufficient. `ir3` targets a3xx natively; AIR
 translation is not on the table.
 
+**The gate has now been met, narrowly.** M4 closed with four levers and still cannot composite an image,
+for a reason that is shader-side rather than state-side: `kIr3SamTex` reads its UV from `c0.x`/`c0.y`, so
+every fragment of a quad samples the same texel, and `kIr3FetchVertex` emits no varying (§7.138). What is
+needed is **one interpolated value**, not a shader compiler — which keeps this milestone as small as
+docs/09 insisted it should be.
+
+### M6 — the client (docs/09's purpose) → **D3 continued**
+
+M3 and M4 built a compositor that nothing calls: CoreAnimation has been asking for a two-layer full-screen
+composite every boot, and `commit` answers with a canned fill (§7.137). The corrected order, because the
+primitive comes before the plumbing:
+
+1. **M6.1 — a varying.** One UV that changes across the quad, sampling the existing 16x16 page. The
+   prediction is countable with buckets that already exist: the page is white for `x < 8` and black for
+   `x >= 8`, so a correct UV splits the band at its midpoint into `other 158976` + `zero 158976`.
+2. **M6.2 — the descriptor.** Address, dimensions and pitch from the 16x16 toy to a real 1242x2208 surface
+   at pitch 5120. One line, once M6.1 works. Flush before sampling (§7.118).
+3. **M6.3 — the client's quad.** The render pass descriptor's colour attachment becomes the target,
+   `setFragmentTexture:atIndex:` is recorded, and the recorded draw is submitted instead of the canned box.
+
 ---
 
 ## 6. Decisions already made — do not re-litigate
@@ -244,13 +264,18 @@ translation is not on the table.
 
 ## 8. The next three actions
 
-1. **Flash `out/b486-b1.img` (`cpus=4`)** — one boot, independent of the GPU
-   work, and it makes every later boot cheaper. It is already built.
-2. **M1 refactor**: expose submit/wait from `OP2GPU8916` and back `ARENA`,
-   `ALLOC`, `SUBMIT`, `WAIT` in `OP2AGX.cpp`. Boot at `op2_gpu=6143` and assert
-   `FLAG_RING_UP`.
-3. **M2 skeleton**: the smallest `OP2Metal.bundle` that Metal will load and that
-   returns a non-nil device. Prove loading before proving drawing.
+*Rewritten 2026-12-05. The previous list — flash `b486`, the M1 refactor, the M2 skeleton — was written
+before any of those had happened, and by b602 all three were long done. A list of next actions that outlives
+its actions is the same defect as a diagnostic that outlives its question (§7.116): the next reader cannot
+tell a plan from a record.*
+
+1. **M6.1 — the varying.** Derive four encodings from `ref/` first (the VS varying output register and its
+   `SP_VS_OUT_REG`, the matching `SP_FS_IN_REG`, `STRIDE_IN_VPC` with the interpolator setup, and the ir3
+   form that reads a varying in a fragment shader). Then one boot: the band, the 16x16 page, a UV that runs
+   0 -> 1 across the quad. Prediction in §7.138 — split at the midpoint, `other 158976` + `zero 158976`.
+2. **M6.2 — the descriptor.** Address, dimensions, pitch to a real surface. One line, after M6.1.
+3. **M6.3 — the client's quad.** The pass descriptor's attachment as target, `setFragmentTexture:atIndex:`
+   recorded, the recorded draw submitted instead of the canned box (§7.137).
 
 ---
 

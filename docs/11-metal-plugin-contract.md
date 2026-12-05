@@ -10783,3 +10783,78 @@ they must all be printed, or the boot answers nothing:
 And one prerequisite that is not optional: the surface is written by the CPU, so it must be flushed
 (`dc civac`) before the GPU samples it. §7.118 measured what happens otherwise — 2/30 arms read stale, by
 the age of the line.
+
+## §7.138 — the sampler reads a constant, so no image can be composited yet
+
+§7.137 ended with M6.1 written as "point the texture descriptor at a real surface". Reading the two programs
+that would have to run shows that is the wrong next boot, and the reason is worth more than the boot.
+
+`kIr3SamTex`, the only program in this driver that samples:
+
+```
+mov.f32f32 r1.x, c0.x          <- the UV comes from a CONSTANT
+mov.f32f32 r1.y, c0.y
+sam.f32   r0.xyzw, r1.xy, s#0, t#0
+end
+```
+
+**Every fragment of the quad samples the same texel.** That is exactly what a probe wants — b565 stepped
+`c0.x`/`c0.y` and read the texel each coordinate landed in — and it is exactly what a composite cannot use.
+Moving the descriptor to the client's 1242x2208 surface would paint the whole band with ONE texel of it.
+
+The rest of the chain agrees, and it is three separate confirmations rather than one:
+
+| | |
+|---|---|
+| `kIr3FetchVertex` | writes HPOS (`r0.x`, `r0.y`) from the fetched vertex and `r0.z`/`r0.w` from `c0`; it emits **no varying** |
+| `PC_PRIM_VTX_CNTL` | `0x240` — `STRIDE_IN_VPC` is 0, which is fd3's value for "a shader with no varyings" (`fd3_emit.c:619`) |
+| the band's FS | `kIr3FsProbe`, which reads `c0.z`/`c1.x` and never touches the sampler at all |
+
+So there is no interpolated value anywhere in this driver, and **that — not the texture address — is what
+stands between M4 and a composited image.**
+
+### The corrected ladder
+
+| | | why here |
+|---|---|---|
+| **M6.1** | a **varying**: one UV that changes across the quad | the primitive. Nothing downstream can be composited without it. |
+| **M6.2** | the **descriptor**: address, dimensions, pitch -> a real surface | one line, once M6.1 works |
+| **M6.3** | the **client's quad**, from the pass descriptor's real attachment | the product step |
+
+### b603, designed before it is built
+
+One variable: the UV. The geometry, the program's length, the texture, the page and the band all stay.
+
+The toy texture is white for `x < 8` and black for `x >= 8` (§7.130's page A), so a UV that runs 0 -> 1
+across the quad must produce **a two-colour band split at the midpoint**, and the existing buckets already
+count it:
+
+```
+left half   u < 0.5 -> texel x < 8 -> white 0xffffffff -> R = 0xff -> `other`
+right half  u >= 0.5 -> texel x >= 8 -> black 0x00000000 -> R = 0x00 -> `zero`
+band 1242 wide -> 621 and 621 columns, 621 x 256 = 158,976 px each
+map: `x` for the left 24 glyph columns, `0` for the right 24
+```
+
+Three outcomes, all countable, and the boot is worth nothing unless it can tell them apart:
+
+- **split at the midpoint, 158,976 / 158,976** -> the varying arrives and the UV spans the texture;
+- **one colour across the band** -> the varying did not reach the FS, and the UV is still `c0`;
+- **a split at 1/16 of the width** -> the UV arrived but was not scaled to the texture's 16 texels, which is
+  a different defect with a different fix.
+
+The last one is the reason the prediction is a *position* and not a colour: a UV that is right in kind and
+wrong in scale still produces two colours.
+
+### What has to be derived before the boot, not recalled
+
+Four things must agree and **none of them may be written from memory** — the whole cost of b590-b594 was
+attributions made before the field was read:
+
+1. the VS's varying output register and the `SP_VS_OUT_REG` ncomp/regid that declares it;
+2. the matching `SP_FS_IN_REG`;
+3. `STRIDE_IN_VPC` = 1 in `PC_PRIM_VTX_CNTL`, and the interpolator's own setup;
+4. the ir3 form that reads a varying in a fragment shader.
+
+Each has a reference in `ref/` and each is one grep away. The boot is cheap; a wrong attribution is what
+this project has paid for repeatedly.
