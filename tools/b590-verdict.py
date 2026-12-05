@@ -780,6 +780,13 @@ def main():
             print("\n".join(out))
             return 1
         got_sx, got_sy = u(sm.group(1)), u(sm.group(2))
+        # `fb()` divides in DOUBLE and rounds to float32; the driver divides in
+        # FLOAT. Double rounding can differ from single rounding, which would
+        # make this check report DISAGREES on a correct build -- an instrument
+        # fault read as a result. It was checked exhaustively rather than
+        # assumed: for every w in 1..8192 the two agree, so no geometry this
+        # framebuffer can present (max 1242x2208) is affected, and a DISAGREES
+        # here is the driver's, not the checker's.
         want_sx, want_sy = fb(1.0 / vw), fb(1.0 / vh)
         w("      c0.x (1/%u)        predicted 0x%08x, printed 0x%08x -- %s"
           % (vw, want_sx, got_sx,
