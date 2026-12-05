@@ -10370,3 +10370,77 @@ b598 named the field and b599 pulled it, and the second layer cost one argument 
 expensive part of M4 was never the draw — it was finding which field the fragment program actually reads.
 **A lever you can name is a lever you can pull**; everything before b598 was looking for a lever in the
 texture, where there was nothing to sample.
+
+## §7.134 — b600: the map gets the fourth bucket, and no number moves
+
+b599's band was half white and its map printed `#` for every cell. The classifier (:2863) had three
+buckets — sentinel, zero, `ours` — and a sample that was none of them incremented `nHit` and neither `nO`
+nor `nZ`, so `nO >= nZ` was `0 >= 0` and the cell fell through to `#`. The probe above it had four
+buckets. **The map is the artefact a reader compares against the panel, so the blindness sat exactly
+where it could not be noticed.**
+
+The per-row line had the same defect and it is the worse of the two, because it reads as a measurement:
+
+```
+b599:  row 0 x 0..1241 ours 0 zero 0 sent 0        <- 1242 px of white, and none of it named
+```
+
+### The change: two fields and one glyph, no draw
+
+```
+row   ... ours %u zero %u OTHER %u sent %u     (four buckets, printed)
+map   'X' = other, 'x' = partial               (majority of four samples per cell)
++     a legend line, once per probe, so the capture says which glyph means what
+```
+
+No geometry, no constant, no tag moves. That is the round's own falsifier: **every total must be
+bit-identical to b599's**, and a total that moves means something other than the instrument changed.
+
+### Proven in both directions before the flash
+
+Re-reading b599's own capture with the new verdict:
+
+```
+** THE MAP CANNOT SEE `other`: 317952 px of it in the numbers, 0 glyph(s) for it in the map.
+VERDICT  REFUSED -- THE MAP'S OWN PRECONDITION FAILED.
+             legend line present: no
+```
+
+The numbers above the refusal survive it — refusing is not discarding. b590–b598 regress unchanged
+(P1/P1/P2/P2/P2/P2/P2, b591 and b593 rc=1). So the fix was falsifiable before it was ever flashed: the
+old capture is the fixture that must fail, and it does.
+
+### The result, 8/8 reps
+
+```
+b600 map legend . sentinel # ours X other 0 zero -- four buckets, like the probe
+b590 row 0/64/128/192    x 0..1241 ours 0    zero 0 other 1242 sent 0
+b590 row 256/320/384/448 x 0..1241 ours 1242 zero 0 other 0    sent 0
+b590 map r0..r3 |XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX|
+b590 map r4..r7 |################################################|
+b590 written ... ours 317952 zero 0 other 317952 untouched 0
+VERDICT  P4 ... map: 1536 `other` glyph(s), legend present
+```
+
+1536 = 8 reps x 4 rows x 48 columns, exactly. Every total is b599's, digit for digit: the instrument
+changed and the measurement did not. **The map now shows what the panel shows** — white above cyan — which
+is the first time the two artefacts a reader compares have agreed without arithmetic in between.
+
+### The first attempt was a null, and it is worth recording as one
+
+The first flash of b600 wrote cleanly (`Sending OKAY`, `Writing OKAY`) and produced a **0-byte** log over a
+full 720 s window; the verdict refused it as "NOT A b590 CAPTURE" and recovery could not reach fastboot.
+
+Zero bytes is not "the kernel died": the shim prints `[USB] core-only console initialized` **before XNU is
+entered**, so a crashed kernel still leaves a banner. No banner at all means the phone never booted the
+image — most likely it left fastboot on its own after `fb reboot`, the behaviour that already cost b595 and
+b597. That is an absence, and the block's own rule applies: **the cause of an absence is not inferred from
+the absence.** The discriminator was a power cycle and a re-flash, and the re-flash booted and captured
+8/8. Nothing about b600 was learned from the null, and nothing about b600 was concluded from it.
+
+### The lesson
+
+An instrument that cannot render the population it counts does not fail — it answers a different question
+confidently. This one answered "is the band cyan?" for a band that was half white, and it answered it in
+the one place a human looks first. The cheap fix is a fourth glyph; the expensive part was noticing that
+the map had never been able to disagree with itself.

@@ -187,15 +187,13 @@ b598 named the field that decides a layer's colour (`c0.z`, the only channel `kI
    `untouched 0`, and the second layer is white because arm 255's constant computes to `0x3f800000`. It
    costs **two submissions**: §7.106's per-arm latch allows one texture state per arm, so N layers is N
    submissions — correct, slower. §7.133.
-3. **Alpha — next.** Needs a third distinct value. The blend itself is already proven (b578: the overlap
-   is the BLEND, not a second write), so this is a question about the alpha channel, which the panel
-   cannot read (RULES: read back).
+3. **Alpha — next, and now unblocked.** Needs a third distinct value. The blend itself is already proven
+   (b578: the overlap is the BLEND, not a second write), so this is a question about the alpha channel,
+   which the panel cannot read (RULES: read back). **The blocker is gone as of b600 (§7.134):** the band
+   map and its row line both carry the fourth bucket now, and the verdict refuses a capture whose map
+   cannot render the `other` population it counts. Before b600 a half-white band mapped as solid cyan.
 4. **Clipping — after.** Needs a fourth value, and a scissor that survives the arm boundary; b590-b594 is
    the cautionary tale (a 1242-px quad that wrote 32 px for five boots, attributed three times).
-
-**Open instrument defect, owed before the next layer round:** the band map's classifier has three buckets
-(`.` sentinel, `#`/`+` ours, `0`/`-` zero) and the probe has four — `other` prints as `#`, so a half-white
-band maps as solid cyan (§7.133). Fix the glyph before trusting the map for alpha.
 
 ### M5 — shaders (optional) → **D4**
 
