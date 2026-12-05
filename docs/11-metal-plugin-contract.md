@@ -10697,3 +10697,89 @@ General compositing is four measured levers, each independent, each with its own
 one texture state per arm. A frame of N layers is N arms. That is a performance wall, not a correctness
 one, and the instrument that would move it is a descriptor block at a second ADDRESS (b436: fetches are
 cached per address), not another field.
+
+## §7.137 — what the client asks for, and what we answer
+
+b602's capture was read for the clip. A few hundred lines above it, the same capture holds the answer to a
+different question — the one docs/09 exists for. It was found by counting the plugin's own lines rather
+than by a new boot, and it is written down because it changes what "next" means.
+
+**backboardd loads the plugin and CoreAnimation composes a frame.** The whole sequence, in order, from
+`OP2 METAL:` in b602:
+
+```
+dev newLibraryWithFile:error:
+dev newTextureWithDescriptor:iosurface:plane:
+    texture pf=80 1242x2208 surface=0x115d1c1b0 id=2 plane=0
+dev newTextureWithDescriptor:
+    texture pf=80 1242x2208 surface=0x0 id=0 plane=0
+FUNCTION ca_uber_vertex_lp0
+FUNCTION ca_uber_fragment_lp0_cp0_fo0
+O  newRenderPipelineStateWithDescriptor:error:   -> dummy
+O  commandBuffer                                 -> dummy
+O  renderCommandEncoderWithDescriptor:           -> dummy
+    setViewport 0.0,0.0 1242.0x2208.0 z=0.00..1.00
+    setVertexBuffer idx=1 off=0 len=262144
+V  setScissorRect:                               -> 0
+    setRenderPipelineState 0x115d22510
+    setVertexBuffer idx=0 off=64
+    DRAW indexed type=3 count=6 itype=0 off=320
+    index bytes [12 B] 0 1 2 2 3 0
+    texture pf=80 194x237 surface=0x0
+V  replaceRegion:...                             -> 0
+    setVertexBuffer idx=2 off=336
+O  newSamplerStateWithDescriptor:                -> dummy
+V  setFragmentTexture:atIndex:                   -> 0
+V  setFragmentSamplerState:atIndex:              -> 0
+    setFragmentBuffer idx=1 off=352
+    setRenderPipelineState 0x115d31d10
+    setVertexBufferOffset idx=0 off=384
+    DRAW indexed type=3 count=6 itype=0 off=640
+V  endEncoding                                   -> 0
+```
+
+That is a CoreAnimation composite frame, and it is **the workload M4 was built for**: a 1242x2208 pass, a
+full-screen viewport, two quads of six indices each, a texture that is an IOSurface, a CPU-uploaded
+194x237 texture, a scissor, two pipeline states. Two layers, one frame — the thing b599 built, and the
+thing b602's scissor is called with.
+
+### The gap, stated as a measurement
+
+`commit` on the command buffer runs `op2_fill_once()`: eight 1-KB blue fills and one canned 64x64 box,
+once per process, into `gSurfaceId`. **The recorded frame above is traced and dropped.**
+
+Two specific defects, and both are visible in the trace rather than inferred:
+
+1. **The render pass descriptor is never read.** `renderCommandEncoderWithDescriptor:` receives the
+   descriptor whose colour attachment names the second texture — the 1242x2208 one created *without* an
+   IOSurface, i.e. the pass's actual target. The plugin ignores it and draws into `gSurfaceId`, which was
+   latched at texture creation from the *first* texture it saw. Those are different surfaces.
+2. **`setFragmentTexture:atIndex:` is not implemented.** It falls through the resolver and returns 0, so
+   the one bind that says *what to composite* is the one that leaves no record. The trace can name the
+   geometry, the viewport and the program, and cannot name the source.
+
+### What this means for the milestone ladder
+
+M3 and M4 built a compositor and **nothing calls it**. That is not a wasted month — the client's frame is
+two layers, one full-screen quad each, with a scissor and a texture, which is precisely what M4 measured —
+but it is a fact the ladder did not say out loud, and it should have.
+
+The next milestone is therefore not another kernel rung:
+
+| | |
+|---|---|
+| **M6.1** | the sampler reads a **surface the system wrote** — the texture descriptor's address, dimensions and pitch move from the 16x16 toy to a 1242x2208 IOSurface at pitch 5120. The read primitive. |
+| **M6.2** | **the client's own draw** reaches the ring — the render pass descriptor's colour attachment becomes the target, `setFragmentTexture:atIndex:` is recorded, and the recorded quad is submitted instead of the canned box. |
+| **M6.3** | the **program** the client names (`ca_uber_fragment_lp0_cp0_fo1`) is what runs, which is F5 test 4 applied to the real name. |
+
+M6.1 is one variable and is the right next boot. Its prediction has three distinguishable outcomes and
+they must all be printed, or the boot answers nothing:
+
+- **the surface's own content** in the band -> the sampler reads a real surface at a real pitch;
+- **the 16x16 toy pattern** -> the program moved and the descriptor did not;
+- **a solid colour** -> the address, the pitch or the UVs are wrong, and the line that printed them is the
+  only thing that can say which.
+
+And one prerequisite that is not optional: the surface is written by the CPU, so it must be flushed
+(`dc civac`) before the GPU samples it. §7.118 measured what happens otherwise — 2/30 arms read stale, by
+the age of the line.
