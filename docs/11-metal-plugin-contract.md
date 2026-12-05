@@ -11249,3 +11249,46 @@ flash: if it boots and the band's draws retire, the regid was the wedge and the 
 wedges identically, 8 was already r1, this reading of `a3xx_regid` is wrong, and the next suspect is whether
 the VPC accepts a register the *fetch* wrote rather than one an *instruction* wrote — which costs a sixth
 vertex instruction and breaks the length invariant.
+
+## §7.145 — b609: the register was not the wedge, and the stride is documented as 1-but-never-1
+
+b609 changed `SP_VS_OUT[0].A_REGID` 8 -> 4 and nothing else. The capture confirms the field moved —
+
+```
+b603 LINK VS_OUT0 0x00000604 PARAM 0x00100000 VPC_DST0 8 FLAT 0 PRIMVTX 0x241
+```
+
+— and the wedge is **byte-for-byte the same as b608**: `landed 4` ×1, `landed 0` ×11, `fences 0/4` ×30,
+`fences 3/4` ×2, `rptr 8400` frozen ×10, PANIC 0.
+
+**What that establishes.** The wedge does not depend on *which* register is exported. **What it does not
+establish** — and what b609's own runner claimed before this correction was written — is that the `a3xx_regid`
+reading was wrong. Both 4 and 8 name registers no *instruction* writes, so both fail for the same reason and
+the boot cannot discriminate the encoding. b392's measurement (REGID 0 read r0, 4 read r1) still stands.
+
+**Two readings survive**, and only one of them costs an instruction:
+
+- (a) the VPC refuses any register the vertex shader does not **write**. r1 and r2 both fail. The fix is a
+  sixth vertex instruction, which breaks the 5-instruction length invariant every swap since b514 depends on.
+- (b) the export is not the wedge, and another field of the wiring is.
+
+**The reference points at (b), and at one field.** `a3xx.xml:1072-1078`, `PC_PRIM_VTX_CNTL`:
+
+```
+STRIDE_IN_VPC: ALIGN(next_outloc - 8, 4) / 4
+(but, in cases where you'd expect 1, the blob driver uses 2,
+ so possibly 0 (no varying) or minimum of 2)
+```
+
+The formula gives 1 for one varying at OUTLOC 8: `next_outloc` 12, `ALIGN(12-8,4)/4 = 1`. This driver wrote
+the formula's answer — `0x241`, `STRIDE_IN_VPC` = 1, bits 0:4. **The reference then says the blob never
+writes 1**: 0 for no varying, and a minimum of 2 otherwise. A field whose legal values are `{0} ∪ [2,31]` was
+handed 1, and a VPC that cannot assemble its varying block *waits* — which is precisely the signature: no
+fault, `VPC,SP,HLSQ` busy, `rptr` frozen.
+
+It also explains the invariance b609 measured. A wrong stride is wrong for every register, so correcting
+`A_REGID` could not have helped.
+
+**b610** changes one field, `0x241` -> `0x242`, keeping `A_REGID` 4, `TOTALVSOUTVAR` 1, `VPC_DST` 8, the
+named FS and no scale. Prediction before the flash: boots -> the stride was the wedge and the varying exists;
+wedges identically -> (b) is dead, (a) survives, and the sixth instruction must be costed before it is spent.
