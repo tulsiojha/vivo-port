@@ -187,12 +187,11 @@ b598 named the field that decides a layer's colour (`c0.z`, the only channel `kI
    `untouched 0`, and the second layer is white because arm 255's constant computes to `0x3f800000`. It
    costs **two submissions**: §7.106's per-arm latch allows one texture state per arm, so N layers is N
    submissions — correct, slower. §7.133.
-3. **Alpha — next, and now unblocked.** Needs a third distinct value. The blend itself is already proven
-   (b578: the overlap is the BLEND, not a second write), so this is a question about the alpha channel,
-   which the panel cannot read (RULES: read back). **The blocker is gone as of b600 (§7.134):** the band
-   map and its row line both carry the fourth bucket now, and the verdict refuses a capture whose map
-   cannot render the `other` population it counts. Before b600 a half-white band mapped as solid cyan.
-4. **Clipping — after.** Needs a fourth value, and a scissor that survives the arm boundary; b590-b594 is
+3. **Alpha — done, b601 (§7.135).** The alpha is `c1.x` → `r0.w`, a **different constant file** from the
+   colour's `c0.z`, and the blend is gated separately by `gOP2BlendOn`. Layer B at alpha 0.5 over the
+   sentinel produced `0xbfd589e6` where the arithmetic predicted `0xbfd588e6`/`0xbfd589e6` — and the
+   COUNTS were unchanged from b600. The counts are the extent's witness; the value is the colour's.
+4. **Clipping — next.** Needs a fourth value, and a scissor that survives the arm boundary; b590-b594 is
    the cautionary tale (a 1242-px quad that wrote 32 px for five boots, attributed three times).
 
 ### M5 — shaders (optional) → **D4**

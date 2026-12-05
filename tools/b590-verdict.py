@@ -648,6 +648,159 @@ def main():
     #     the same cyan every boot since b594 measured, so it MUST be `ours`;
     #   both are 1242 x 256, and 317952 + 317952 = 635904 = b596's extent.
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # (I) b601 -- THE SECOND LAYER IS TRANSLUCENT, AND THE VALUE IS THE
+    # MEASUREMENT.
+    #
+    # The round moves ONE field: c1.x, which kIr3FsProbe puts in r0.w and the
+    # format's mapping sends to ALPHA. Layer B is drawn at 0.5 over a
+    # destination that b598's re-fill has set to the SENTINEL -- so the
+    # expected colour is arithmetic on two values the capture itself printed:
+    #
+    #   dst = the sentinel, src = white (0xffffffff), a = 0x80/255
+    #   out = src*a + dst*(1-a)      SRC_ALPHA / ONE_MINUS_SRC_ALPHA, ADD
+    #
+    # A value strictly between the fragment's colour and the destination's is
+    # one NO single-writer path can produce, which is what makes "the RB read
+    # the destination" a measurement rather than an inference. Note that the
+    # COUNTS do not change: ours stays 317952 and other stays 317952. If the
+    # value did not move, the counts would still agree -- which is exactly the
+    # shape of defect that made b594's acceptance criterion wrong, so the test
+    # here is the VALUE and the count is only its witness.
+    #
+    # The expected set is computed per channel with a 1-LSB tolerance at each
+    # end, because the RB's rounding at a .5 boundary is not something this
+    # port has measured. Claiming to know which way it rounds would be a
+    # prediction that cannot fail.
+    # ------------------------------------------------------------------
+    alines = [ln for ln in text.splitlines() if "b601 DRAW" in ln]
+    if alines:
+        w("")
+        w("    --- (I) the second layer is TRANSLUCENT: c1.x is the alpha ---")
+        for ln in alines[:4]:
+            w("      %s" % ln.strip())
+        if len(alines) > 4:
+            w("      ... %d DRAW lines in all" % len(alines))
+
+        a_val = None
+        a_blend = None
+        for ln in alines:
+            m = re.search(r"alpha (0x[0-9a-f]+) blend (\d+)", ln)
+            if m and u(m.group(1)) != 0:
+                a_val, a_blend = u(m.group(1)), u(m.group(2))
+                break
+
+        if a_val is None:
+            w("")
+            w("    VERDICT  REFUSED -- the capture has DRAW lines but not one")
+            w("             with a non-zero alpha, so no draw asked for this.")
+            print("\n".join(out))
+            return 1
+
+        half = b["h"] // 2
+        want_b = b["w"] * half
+        if not d["sent"]:
+            w("")
+            w("    VERDICT  REFUSED -- no sentinel line, so the destination")
+            w("             the blend must mix with is unknown.")
+            print("\n".join(out))
+            return 1
+        sent = d["sent"][0]["val"]
+        # 0x3f000000 is a FLOAT BIT PATTERN, not a byte: decode it rather than
+        # dividing it. b601's alpha is 0.5, i.e. 0x80 once the shader's output
+        # is quantised to eight bits, and the two are not interchangeable.
+        af = struct.unpack("<f", struct.pack("<I", a_val & 0xffffffff))[0]
+        a8 = af * 255.0
+        lo = hi = 0
+        for sh in (0, 8, 16, 24):
+            dv = (sent >> sh) & 0xff
+            # The ALPHA channel is not a third colour: SRC_ALPHA multiplies the
+            # source's own alpha, so the value blended there is a8 and not 0xff.
+            # Getting this wrong makes the expected alpha 0xff and rejects a
+            # correct frame -- a prediction that fails on the right answer.
+            sv = a8 if sh == 24 else 255.0
+            e = sv * af + dv * (1.0 - af)
+            l = int(e)
+            hh = l if e == l else l + 1
+            lo |= (l & 0xff) << sh
+            hi |= (hh & 0xff) << sh
+
+        # The LAST probe line, not the sum of them: every rep prints its own
+        # `other first`, so summing counts across reps doubles the extent and
+        # reads a correct frame as "the extent moved". The reps agreeing is
+        # (A2)'s job, not this section's.
+        pairs = {}
+        for v, c in (d["other"][-1] if d["other"] else []):
+            if c:
+                pairs[v.lower()] = c
+        w("      destination: the sentinel 0x%08x (b598 re-fills between layers)"
+          % sent)
+        w("      alpha 0x%08x = %.4f, blend %u; expected in 0x%08x .. 0x%08x"
+          % (a_val, af, a_blend, lo, hi))
+        w("      observed other: %s"
+          % (", ".join("%s/%d" % (k, v) for k, v in sorted(pairs.items()))
+             or "none"))
+
+        ok_one = (len(pairs) == 1)
+        ok_cnt = ok_one and (list(pairs.values())[0] == want_b)
+        got = int(list(pairs.keys())[0], 16) if ok_one else None
+
+        def in_box(g):
+            # PER CHANNEL, not `lo <= g <= hi` on the dword: the two ends are
+            # a bounding BOX, and a dword comparison accepts everything
+            # numerically between them, including values outside the box.
+            for sh in (0, 8, 16, 24):
+                gv = (g >> sh) & 0xff
+                if not (((lo >> sh) & 0xff) <= gv <= ((hi >> sh) & 0xff)):
+                    return False
+            return True
+
+        ok_rng = ok_one and in_box(got)
+
+        if ok_one and ok_cnt and ok_rng:
+            w("")
+            w("    VERDICT  P6 -- THE SECOND LAYER IS TRANSLUCENT, AND THE RB")
+            w("             READ THE DESTINATION. %d px of 0x%08x: not the"
+              % (want_b, got))
+            w("             fragment's white, not the sentinel, but the two")
+            w("             mixed at the alpha the program was given. The counts")
+            w("             are unchanged from b600 (ours %u, other %u) -- the"
+              % (ours, want_b))
+            w("             value is the whole of the measurement, which is why")
+            w("             this section tests the value and only uses the count")
+            w("             as its witness.")
+            w("             c1.x -> r0.w -> ALPHA is the second field of this")
+            w("             program that reaches the surface, and it is a")
+            w("             DIFFERENT constant file from the colour's c0.z.")
+            print("\n".join(out))
+            return 0
+
+        w("")
+        w("    VERDICT  P7 -- ALPHA DID NOT REACH THE BLEND, AND WHICH HALF")
+        w("             FAILED IS NAMED:")
+        if not ok_one:
+            w("             more than one `other` value (%d), so the frame is"
+              % len(pairs))
+            w("             not one colour and the split is not a layer.")
+        elif not ok_cnt:
+            w("             one value but %d px, not %u -- the extent moved."
+              % (list(pairs.values())[0], want_b))
+        elif got == 0xffffffff:
+            w("             the second layer is still OPAQUE WHITE: the alpha")
+            w("             byte did not take, so c1.x is not reaching r0.w.")
+        elif (got & 0x00ffffff) == 0x00ffffff:
+            w("             the alpha byte ARRIVED (A = 0x%02x) but the colour"
+              % ((got >> 24) & 0xff))
+            w("             is the fragment's own white: the RB wrote it and")
+            w("             never read the destination, i.e. the blend is off.")
+        else:
+            w("             the value is neither the blend, nor white, nor the")
+            w("             alpha byte alone -- so the destination is not the")
+            w("             sentinel, and the fill between the layers did not")
+            w("             run.")
+        print("\n".join(out))
+        return 1
+
     tags = [ln for ln in text.splitlines() if "b599 TAG" in ln]
     if tags:
         w("")

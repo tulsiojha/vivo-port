@@ -10444,3 +10444,92 @@ An instrument that cannot render the population it counts does not fail — it a
 confidently. This one answered "is the band cyan?" for a band that was half white, and it answered it in
 the one place a human looks first. The cheap fix is a fourth glyph; the expensive part was noticing that
 the map had never been able to disagree with itself.
+
+## §7.135 — b601: the second layer is translucent, and the counts hold still
+
+b600 ended with two layers that differ in one constant and every band pixel at alpha `0xff`. The reason
+was in the program, not the draw:
+
+```
+kIr3FsProbe, five instructions:
+  r0.x = 1.0            immediate
+  r0.y = 1.0            immediate
+  r0.z = c0.z           CONST 0, SWIZ 2   -> RED    (b542, b598)
+  r0.w = c1.x           CONST 1, SWIZ 0   -> ALPHA
+```
+
+**The colour and the alpha come from two different constant files.** The block is sixteen dwords,
+`c0 = [0..3]` and `c1 = [4..7]`, so `c1.x` is index 4 — one dword over from the `c0.z` that b599's
+override writes. A boot that moves only `c0.z` can never move the alpha byte, and every measurement up to
+b600 agrees with that.
+
+### One field, plus the blend that consumes it
+
+```
+layer A   tag 0    alpha 0            -> no override, kFsConst's own 1.0
+layer B   tag 255  alpha 0x3f000000   -> 0.5, and gOP2BlendOn goes with it
+```
+
+`gOP2BlendOn` is what puts `MRT0.CONTROL_BLEND` and `MRT0.BLEND_MIX` into the `0x20c0` packet (:10539).
+With it false the RB writes the fragment's colour and never reads the destination — so an alpha of 0.5
+would write `0x80ffffff` and prove only that a byte moved. The round asks whether the RB **uses** it, so
+the two travel together and the `b601 DRAW` line prints both, so neither can be assumed.
+
+### The prediction, and the destination that makes it arithmetic
+
+b598 re-fills the SENTINEL over layer B's rectangle between the layers, so the destination is
+`0xffab12cd` and not layer A's cyan. `SRC_ALPHA` / `ONE_MINUS_SRC_ALPHA`, ADD, on white at `a = 0x80`:
+
+```
+R = (0xff + 0xab)/2 = 0xd5      G = (0xff + 0x12)/2 = 0x88 or 0x89
+B = (0xff + 0xcd)/2 = 0xe6      A = (0x80 + 0xff)/2 = 0xbf
+```
+
+Predicted `other first` = `0xbfd588e6` or `0xbfd589e6`, count 317,952. Measured, 4/4 reps captured:
+
+```
+b601 DRAW 1242x256 tag 255 alpha 0x3f000000 blend 1
+b601 ALPHA c1x 0x3f000000 -> r0.w -> A, blend 1
+b590 other first bfd589e6/317952 ...
+b590 written ... ours 317952 zero 0 other 317952 untouched 0
+row 0/64/128/192 other 1242   row 256/320/384/448 ours 1242
+VERDICT P6
+```
+
+`0xbfd589e6` is one of the two predicted values, and the two differ only in the G channel's rounding at a
+.5 boundary — which is why the prediction was a SET and not a value. `A = 0xbf` is the alpha blend itself:
+`0.5*0.5 + 1.0*0.5 = 0.75`.
+
+**The counts did not move.** `ours 317952`, `other 317952`, `untouched 0` are b600's numbers exactly. Only
+the value changed. That is the inverse of b594's failure, where the numbers moved and the criterion could
+not see it:
+
+> **A criterion built on counts cannot see a colour change, and a criterion built on a value cannot see an
+> extent change. M3 needed the extent; M4 needs the value.**
+
+### Three defects in the new verdict section, all mine, all caught before they mattered
+
+1. **`0x3f000000` is a float bit pattern, not a byte.** Dividing it by 255 gave an alpha of 4 million.
+   `struct.unpack` is the decode; the shader's 0.5 is `0x80` once quantised.
+2. **The alpha channel is not a third colour.** `SRC_ALPHA` multiplies the source's own alpha, so the
+   value blended into A is `a8`, not `0xff`. Getting this wrong makes the expected alpha `0xff` and
+   rejects a correct frame — a prediction that fails on the right answer.
+3. **Summing `other` counts across reps doubles the extent.** Every rep prints its own `other first`;
+   summing them read a correct frame as "the extent moved". The reps agreeing is (A2)'s job.
+   And the range test compared whole dwords, which accepts everything numerically between the box's ends;
+   it is per channel now.
+
+None of the three survived to a verdict, and all three are the same shape: **the expected value was
+computed from something that was not the thing the GPU reads.**
+
+### The panel
+
+The top ~99 rows must now be a pale blue-lavender tint (`0xd5, 0x89, 0xe6`) rather than white, with cyan
+below. A pure white top would mean the alpha did not take; an unchanged flat cyan would mean layer B did
+not draw.
+
+### Scope
+
+4/8 reps: the console left the bus after rep 4 (the intermittent loss of §7.123, not this round). Four
+independent reps agree, `panic 0`, one session. The mechanism is measured; the population is smaller than
+planned and says so in (A2)'s bookkeeping line rather than being counted as eight.
