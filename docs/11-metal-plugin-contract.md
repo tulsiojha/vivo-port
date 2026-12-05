@@ -10046,3 +10046,29 @@ all-cyan top band, 480 × ~99, with no violet anywhere in it.**
 
 With the scaffolding gone, what remains behind `op2gt=1` is the minimum that can still fail: one band, one
 sentinel, one probe, one line of verdict input. That is the shape it should keep.
+
+### The panel witness, and M3 closed
+
+The last section above left one question to the eye. The answer, on b595:
+
+> **"currently i see cyan only 480x99"**
+
+Read against the prediction registered before the flash — *an all-cyan top band, 480 × ~99, and NO violet
+anywhere in it* — that is an exact match on both numbers, and it settles three things at once:
+
+- **The band reaches the panel.** 256 rows of the 1242 × 2208 surface is 256/2208 × 854 = **99.0 panel
+  rows**, and the measurement was 256 rows; the observed height is 99. A clip to 32 px would have been 99
+  rows tall and 12 panel columns wide, which is not what is there.
+- **The 1242 → 480 copy carries the full width.** 1242 px downsampled to 480 gives 480 — the whole panel
+  width — so a *narrow* draw and a *lossy* copy are now distinguished by the same observation. §7.124 used
+  the photograph to argue this; this is the same argument made by the finished draw.
+- **No violet anywhere** means the sentinel that filled rows 0..255 is entirely covered by cyan. The band
+  did not merely exist in memory; it covered the region it declared, which is the extent result arriving
+  through a second, independent path.
+
+**M3 is closed.** Its criterion in `docs/10` was written before the sentinel existed and has been corrected
+there: `panel_nz` is a large fraction of 43,056 *because the sentinel is*, and it read 49/412 in b590,
+b592, b593 and b594 alike while the band went from 32 px to 1242 px. The replacement is the extent
+(317,952 px of cyan, `untouched 0`, `changed 4096/4096`, 6/6 reps on two boots) **plus** the panel showing
+structure rather than a flat fill — which is what `docs/10` asked for in its second clause all along. The
+count was the clause that could not work.
