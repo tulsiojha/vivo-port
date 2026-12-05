@@ -10533,3 +10533,33 @@ not draw.
 4/8 reps: the console left the bus after rep 4 (the intermittent loss of §7.123, not this round). Four
 independent reps agree, `panic 0`, one session. The mechanism is measured; the population is smaller than
 planned and says so in (A2)'s bookkeeping line rather than being counted as eight.
+
+### The panel witness, measured rather than described
+
+The user's photograph of the panel, sampled in the image (1200x1600, screen at x 420..650):
+
+```
+cyan band   RGB (128, 247, 249)     surface 0xff78ffff -> (120, 255, 255)
+pink band   RGB (236, 196, 248)     surface 0xbfd589e6 -> (213, 137, 230)
+edges       pink 418..505, cyan 508..594 -- 88 px each, equal to within a pixel
+```
+
+Three things are established and one is not.
+
+1. **The top band is not white.** White is `(255,255,255)` -- three equal channels. The measured
+   `(236,196,248)` has G 40-50 below R and B, and the cyan band in the SAME photograph renders G at 247,
+   so the camera is not suppressing green. The top band is a tint.
+2. **The tint's channel order is the blend's.** `0xbfd589e6` is B `0xe6` > R `0xd5` >> G `0x89`, and the
+   photograph is B 248 > R 236 >> G 196. The order survives; that is the signature.
+3. **The geometry is exact.** Two bands of 88 px at this photograph's scale are 99 panel rows each --
+   `512/2208 x 854 / 2 = 99.0` -- so the split is the geometry's and neither band is clipped.
+4. **Not established: the absolute levels.** The photograph's G is lifted by ~59 counts against the
+   surface's 137. A gamma curve would do that, but the same curve applied to the cyan's R (120) would
+   give ~180, and it reads 128 -- so this is the camera and a glossy screen under a light source, not a
+   display transform. **The panel is a witness to presence, order and extent, not to level.** That is the
+   RULES line exactly: a measurement of the writer is not one of the reader, and the reader here is a
+   phone camera.
+
+The colour also explains itself: the sentinel is `0xab12cd`, so it has high R and B and almost no G. A
+half-white over it keeps R and B high and pulls G down -- which is why a 50% white layer reads as pink
+rather than as grey.
