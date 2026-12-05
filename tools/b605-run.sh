@@ -190,9 +190,11 @@ if (( $(grep -ac 'OP2 PANIC' "$L") > 0 )); then
     echo "    exonerated. Compare x0/x2 against b603's 0xfffffff007005490 /"
     echo "    0xfffffff00760cc1c: identical means the same fault."
 elif (( $(grep -ac 'b584 C arm 3' "$L") > 0 )); then
-    echo "    BOOTED -> the SCALE BLOCK is causal; the state words are"
-    echo "    exonerated. The band output below is a DIAGNOSTIC, not a varying"
-    echo "    measurement: the scale is still absent."
+    echo "    BOOTED -> the STATE WORDS are exonerated. The causal piece is"
+    echo "    whatever b605 still lacks against b603: the SCALE BLOCK *or*"
+    echo "    the GATE TERM. Two candidates, not one -- this runner named"
+    echo "    only the scale in its first draft and that was an overclaim."
+    echo "    The band output below is a DIAGNOSTIC: the scale is absent."
     echo "    Verdict section (K) is deliberately NOT run."
     grep -a 'written x\|ours ' "$L" | tail -3 | cut -c1-130 | sed 's/^/      /'
 else
