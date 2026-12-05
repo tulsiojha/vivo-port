@@ -10934,3 +10934,115 @@ definitions cannot disagree.
 
 A boot built on a recalled `bary.f` encoding would be the b590 mistake in a new place: a measurement
 attributed to a field nobody had read.
+
+## §7.140 — the blocker is cleared: `ldlv`, not `bary`, and the ISA is now vendored
+
+§7.139 ended with b603 blocked on a barycentric encoding that `ref/` did not carry. Both halves of that are
+now resolved, and the second half is the interesting one.
+
+### The ISA is in the tree, and it is the right generation
+
+Vendored from the GitLab API at `ref=mesa-22.3.6` — the same version as the three register XMLs already
+here — into `ref/mesa-22.3.6/`:
+
+```
+cbbdb85371f0f6089662fef49e139b9facc60cfbc62634835b3049deb91b8e2a  ir3-cat1.xml
+7702207d3142c2f2bac5a9a5d484f0d803a4d3ab068b2c15fb7f02b46b0e63ce  ir3-cat2.xml
+625911db63a8e24cd4d7412328ef789f6f9c19c41a15de94ce9fae6ce19d4c4e  ir3-cat5.xml
+362853cbde05ebf055bc1ecd90cf9dd2a5b09ca0c6bd75916a3dae7c3b80cd99  ir3-cat6.xml
+92d74379eea16366b7c06c4b09c49fbdf7538d3d23b98259bc31ca6e0e187921  ir3-common.xml
+```
+
+**The first file tried was the wrong generation, and that is worth recording.** AOSP's mirror
+(`platform/external/mesa3d`, `refs/heads/main`) serves an `ir3-cat2.xml` that is byte-for-byte the same size
+as 22.3.6's and decodes cleanly — and it would have produced a wrong program, because its cat1 `mov-const`
+moved the constant-source marker from bit 53 to bit 12 of the source field. On a gen-600+ ISA
+`mov r0.z, c0.z` and `mov r0.z, r0.z` differ by one bit.
+
+The check that settles it is the one this project already trusts — **the reference must reproduce an
+encoding that has been measured working**:
+
+| the driver's bytes | what the 22.3.6 ISA says | agrees |
+|---|---|---|
+| `0x20044000` for `mov r0.x, r1.x` | `mov-gpr`: SRC 0:7, bit 53 = 0 | yes |
+| `0x20244000` for `mov r0.x, c0.x` | `mov-const`: SRC 0:10, bits 11:31 = 0, **53:54 = 01** | yes — bit 53 = 1 |
+| `0x40000000` for cat2 | bits 61:63 = `010` | yes |
+| `0xa0c01f00` for `sam` | cat5 = `101`; OPC 54:58 = `00011` = 3 -> `0x00c00000` | yes |
+
+Three opcodes, four encodings, all matching bytes the hardware has already executed. That is what licenses
+using this file for an encoding that has *not* been executed yet.
+
+### `bary.f` is derivable, and it is not what we need
+
+```
+bary.f   cat2 (61:63 = 010), SRC1 0:15, SRC2 16:31, DST 32:39, bits 53:58 = 111001, bit 50 = 0
+```
+
+`ir3_compiler_nir.c:create_frag_input` shows what the two operands are:
+
+```c
+struct ir3_instruction *inloc = create_immed(block, n);
+instr = ir3_BARY_F(block, inloc, 0, ctx->ij[IJ_PERSP_PIXEL], 0);
+```
+
+SRC1 is an **immediate** carrying the varying's `inloc`; SRC2 is the **ij** — and the ij is a *sysval input*
+(`SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL`), which the backend assigns to a register by a path this tree does
+not contain. So `bary.f` trades one unknown for another.
+
+### The gen<6 path uses `ldlv`, and it removes the unknown entirely
+
+The same function, four lines down:
+
+```c
+} else if (ctx->compiler->flat_bypass) {
+    if (ctx->compiler->gen >= 6) {
+        instr = ir3_FLAT_B(block, inloc, 0, inloc, 0);
+    } else {
+        instr = ir3_LDLV(b, inloc, 0, create_immed(b, 1), 0);
+```
+
+**On gen < 6 — a3xx — mesa reads a varying with `ldlv`, not with a barycentric.** `ir3-cat6.xml` describes
+it as *"LoaD Local Varying - read directly from varying storage"*, and its whole encoding is in the file:
+
+```
+ldlv   cat6 (61:63 = 110), bit 0 = 0, OFF 1:13, bits 22:23 = 11,
+       SIZE 24:31, DST 32:39, bits 54:58 = 11111, TYPE 49:51
+```
+
+`ldlv` has no ij, no sysval, and no second unknown: the varying is addressed by `OFF` — the same `OUTLOC`
+that `SP_VS_VPC_DST` writes. And whether the storage holds an interpolated value is decided by
+`SP_FS_FLAT_SHAD_MODE_REG_0` (0x22e8): 1 flat, 0 smooth. That register was already derived in §7.139.
+
+### b603's fragment program, in full
+
+```
+ldlv.f32 r1.xy, l[8], 2      { 0x02C00010, 0xC7C20004 }
+sam.f32  r0.xyzw, r1.xy, s#0, t#0   { 0x00000009, 0xa0c01f00 }
+end                          { 0x00000000, 0x03000000 }
+```
+
+**One instruction is new.** The `sam` and `end` dwords are `kIr3SamTex`'s, byte for byte — the program the
+F5 arm sweep has already executed hundreds of times. So the boot introduces exactly one unexecuted
+encoding, and the two instructions around it are controls.
+
+`OFF` = 8 is `SP_VS_VPC_DST[0].OUTLOC0` = 8, so the VS's varying and the FS's read name the same slot.
+
+### The two things still assumed, stated as assumptions
+
+1. **`SIZE` = 2 for a vec2.** The field is fed from `srcs[1]` as an unsigned immediate and mesa passes 1
+   for the single-component flat case; 2 is the count of components, not a derived fact. If `SIZE` means
+   something else the UV arrives wrong and b603 says so — the prediction below is a position, not a colour.
+2. **Smooth interpolation reaches local storage.** This is the inference from `flat_bypass` being a
+   compiler flag while `SP_FS_FLAT_SHAD_MODE` is the hardware bit: interpolation happens before the FS
+   reads, and the FS only chooses where to read. b603 is the test of it, and it is a good test because a
+   flat varying and an interpolated one differ in exactly one observable: whether the band splits.
+
+### b603, unchanged in its prediction
+
+Toy page white for `x < 8`, black for `x >= 8`; UV running 0 -> 1 across a 1242-wide band:
+
+```
+midpoint split      other 158976 + zero 158976, map `x` left / `0` right   -> the varying arrives
+one colour          still `c0`, or the varying is flat                     -> `ldlv` did not deliver
+split at 1/16       UV arrived unscaled                                    -> SIZE or OFF is wrong
+```
