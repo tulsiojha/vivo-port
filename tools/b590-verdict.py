@@ -649,6 +649,106 @@ def main():
     #   both are 1242 x 256, and 317952 + 317952 = 635904 = b596's extent.
     # ------------------------------------------------------------------
     # ------------------------------------------------------------------
+    # (J) b602 -- THE CLIP IS THE SCISSOR, AND THE SENTINEL COUNTS WHAT IT
+    # EXCLUDES.
+    #
+    # b590's band was clipped to 32 px by a leaked `gOP2C3ScissorW`, and b593
+    # found it by printing the band's own submission. This round sets the same
+    # register on purpose, to half the width, and the measurement is the
+    # `untouched` bucket -- which has been 0 on every boot since b594.
+    #
+    # Three numbers, all arithmetic, all from the geometry the capture prints:
+    #
+    #   ours      layer A, no scissor      w * (h - half)
+    #   other     layer B, inside the clip clipW * half
+    #   untouched layer B, outside it      (w - clipW) * half
+    #
+    # and they must sum to the extent b596 measured. A scissor that does not
+    # take puts everything in `other` and leaves `untouched` at 0 -- which is
+    # b601's result exactly, so the two outcomes are one number apart.
+    #
+    # The BR word is CHECKED FIELD BY FIELD against the printed one, because a
+    # typed register word is b566's defect: the kernel was right and the
+    # prediction was wrong, and only the comparison said so.
+    # ------------------------------------------------------------------
+    clines = [ln for ln in text.splitlines() if "b602 CLIP" in ln]
+    if clines:
+        w("")
+        w("    --- (J) the clip is the scissor, and the sentinel counts it ---")
+        for ln in clines[:3]:
+            w("      %s" % ln.strip())
+        if len(clines) > 3:
+            w("      ... %d CLIP lines in all" % len(clines))
+
+        m = re.search(r"scissor (\d+) tl (0x[0-9a-f]+) br (0x[0-9a-f]+)",
+                      clines[0])
+        if not m:
+            w("")
+            w("    VERDICT  REFUSED -- a CLIP line with no scissor in it.")
+            print("\n".join(out))
+            return 1
+        clip_w = u(m.group(1))
+        tl_got = u(m.group(2))
+        br_got = u(m.group(3))
+
+        half = b["h"] // 2
+        want_a = b["w"] * (b["h"] - half)
+        want_b = clip_w * half
+        want_s = (b["w"] - clip_w) * half
+        br_want = (clip_w - 1) | ((half - 1) << 16)
+
+        w("      scissor %u of %u columns; predicted BR 0x%08x, printed 0x%08x -- %s"
+          % (clip_w, b["w"], br_want, br_got,
+             "AGREES" if br_want == br_got else "DISAGREES"))
+        w("      predicted: ours %u (layer A) + other %u (inside the clip) +"
+          % (want_a, want_b))
+        w("                 untouched %u (outside it) = %u" % (want_s, want_a + want_b + want_s))
+        w("      measured:  ours %u, other %u, untouched %u"
+          % (ours, other, b["sent"]))
+
+        if tl_got != 0:
+            w("      ** the TL is 0x%08x, not 0: the clip does not start at x 0,"
+              % tl_got)
+            w("         so the columns it excludes are not the ones predicted.")
+
+        ok_all = (ours == want_a and other == want_b and b["sent"] == want_s
+                  and br_want == br_got)
+        if ok_all:
+            w("")
+            w("    VERDICT  P8 -- THE CLIP IS THE SCISSOR, AND IT IS EXACT.")
+            w("             %u px of layer A, %u px of layer B inside a %u-column"
+              % (want_a, want_b, clip_w))
+            w("             scissor, and %u px of SENTINEL where the clip cut it"
+              % want_s)
+            w("             away -- the bucket that has been 0 on every boot since")
+            w("             b594. The same register that clipped this band to 32 px")
+            w("             for five boots now clips it to a number we chose, and")
+            w("             the exclusion is counted rather than inferred.")
+            print("\n".join(out))
+            return 0
+
+        w("")
+        w("    VERDICT  P9 -- THE CLIP DID NOT LAND AS THE GEOMETRY SAYS.")
+        if b["sent"] == 0 and other == want_b + want_s:
+            w("             untouched is 0 and `other` holds the whole of layer")
+            w("             B: the scissor did not take at all. That is b601's")
+            w("             frame, so the register write is the variable.")
+        elif ours != want_a:
+            w("             layer A moved (%u, not %u) -- and layer A passes no"
+              % (ours, want_a))
+            w("             scissor, so the clip is leaking past its own draw.")
+        elif other != want_b:
+            w("             the clipped layer wrote %u px, not %u: the scissor"
+              % (other, want_b))
+            w("             took, but not at the width the line declares.")
+        else:
+            w("             the three counts agree and the BR word does not, so")
+            w("             the register is not built the way the emitter builds")
+            w("             it -- a comparison defect, not a draw defect.")
+        print("\n".join(out))
+        return 1
+
+    # ------------------------------------------------------------------
     # (I) b601 -- THE SECOND LAYER IS TRANSLUCENT, AND THE VALUE IS THE
     # MEASUREMENT.
     #

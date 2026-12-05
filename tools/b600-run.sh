@@ -349,9 +349,9 @@ preflight() {
     if (( bad )); then
         return 1
     fi
-    echo "    preflight: sha256 matches the b600 build; the row line's `other`"
+    echo "    preflight: sha256 matches the b600 build; the row line's other"
     echo "               field and the b600 map legend are IN, and the OLD row"
-    echo "               format (three buckets, no `other`) is OUT -- which is"
+    echo "               format (three buckets, no other) is OUT -- which is"
     echo "               the whole of this round. b599's TAG lines and the"
     echo "               tagged b584 control are still IN: the draw did not move."
     echo "               cpus=2 + metal=2, op2_gpu=2047, op2gt=1"

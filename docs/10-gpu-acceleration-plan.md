@@ -177,9 +177,11 @@ The criterion that does work, and what M3 was measured against:
 
 Multiple layers, alpha, axis-aligned scaling, clipping.
 
-**Progress: 2 of 4 rungs, and the order is not the order they are listed in.** Scaling in y went first
-because it is a constant (`OP2_FB_BAND_ROWS` 256 -> 512, 635,904 px, b596), and layers second because
-b598 named the field that decides a layer's colour (`c0.z`, the only channel `kIr3FsProbe` writes).
+**Progress: 4 of 4 rungs — CLOSED at b602.** The order is not the order they are listed in. Scaling in y
+went first because it is a constant (`OP2_FB_BAND_ROWS` 256 -> 512, 635,904 px, b596), layers second
+because b598 named the field that decides a layer's colour (`c0.z`, the only channel `kIr3FsProbe`
+writes), and clipping last because it is the only rung that **removes** pixels — and the record of this
+driver answering "why is this draw narrower than I asked" (b590-b594) is three wrong attributions deep.
 
 1. **Scaling (y) — done, b596.** The extent is the geometry's, not a coincidence of 256 landing on 99
    panel rows.
@@ -191,8 +193,21 @@ b598 named the field that decides a layer's colour (`c0.z`, the only channel `kI
    colour's `c0.z`, and the blend is gated separately by `gOP2BlendOn`. Layer B at alpha 0.5 over the
    sentinel produced `0xbfd589e6` where the arithmetic predicted `0xbfd588e6`/`0xbfd589e6` — and the
    COUNTS were unchanged from b600. The counts are the extent's witness; the value is the colour's.
-4. **Clipping — next.** Needs a fourth value, and a scissor that survives the arm boundary; b590-b594 is
-   the cautionary tale (a 1242-px quad that wrote 32 px for five boots, attributed three times).
+4. **Clipping — done, b602 (§7.136).** `GRAS_SC_SCREEN_SCISSOR_TL/BR` (0x2074/0x2075), set to 621 of
+   1242 columns on layer B only. `br 0x00ff026c` as computed, and the band partitioned exactly:
+   `ours 317952` + `other 158976` + **`untouched 158976`** = 635,904. `untouched` had read 0 on every boot
+   since b594 — an absence that is counted is a measurement. The same register b590 blamed for the 32-px
+   band is now the lever, which is the only way to tell a field that is read from one that merely exists.
+
+**What M4 closed, and what it did not.** Four levers, each independent and each with its own instrument:
+a constant (extent), a tag (identity), a constant in a different file (value), a register (exclusion).
+The value survives a change to the clip and the clip survives a change to the value, which is what
+"independent" has to mean operationally.
+
+**Not answered: the cost.** Every layer is a submission, because §7.106's per-arm latch allows one texture
+state per arm — a frame of N layers is N arms. That is a performance wall, not a correctness one, and the
+instrument that would move it is a descriptor block at a **second address** (b436: fetches are cached per
+address), not another field.
 
 ### M5 — shaders (optional) → **D4**
 

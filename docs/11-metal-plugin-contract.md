@@ -10563,3 +10563,137 @@ Three things are established and one is not.
 The colour also explains itself: the sentinel is `0xab12cd`, so it has high R and B and almost no G. A
 half-white over it keeps R and B high and pulls G down -- which is why a 50% white layer reads as pink
 rather than as grey.
+
+## §7.136 — b602: the clip is the scissor, and the sentinel counts it
+
+b601 closed the third rung of M4 by moving a value. The fourth rung is different in kind: it does not add a
+field, it **removes pixels** — and the whole of b590–b594 is the record of how badly this driver used to
+answer "why is this draw narrower than I asked for".
+
+The register pair was never the problem. `GRAS_SC_SCREEN_SCISSOR_TL/BR` (`0x2074`/`0x2075`) is written on
+every draw and read back as:
+
+```
+sw = gOP2C3ScissorW ? gOP2C3ScissorW : gOP2C3Geom->w
+BR = (X + sw - 1) | ((sh - 1) << 16)
+```
+
+`gOP2C3ScissorW` was the field b590 blamed for the 32-px band, and b592 dissociated it — the 32 px was
+`gOP2Overlap` sticky with no arm test, a second quad of F5 test 3b. The register was innocent then. b602
+makes it **guilty on purpose**, which is the only way to know the difference between a field that is read
+and a field that merely exists.
+
+### One number, and what it must partition
+
+```
+layer B   rows 0..255, 1242 wide, tag 255, alpha 0x3f000000, clip 621
+layer A   rows 256..511, 1242 wide, tag 0,   alpha 0,          clip 0
+```
+
+The clip goes on **layer B only**, so the boot is still one variable: the top half must lose 621 columns
+and the bottom half must not move. Predicted before the flash:
+
+```
+BR        = (0 + 621 - 1) | ((256-1) << 16) = 0x00ff026c
+other     = 621 * 256                       = 158976   (inside the clip, blended)
+untouched = (1242 - 621) * 256              = 158976   (outside it, still sentinel)
+ours      = 1242 * 256                      = 317952   (layer A, unclipped)
+                                              635904   (the full band, partitioned)
+```
+
+### Measured — every field, 8/8 reps
+
+```
+b602 CLIP 1242x256 scissor 621 tl 0x00000000 br 0x00ff026c
+b590 written x 0..1241 y 0..511 (1242x512)
+     ours 317952  zero 0  other 158976  untouched 158976
+b590 other first bfd589e6/158976
+row   0/64/128/192   x 0..620   ours 0    zero 0 other 621 sent 621
+row 256/320/384/448  x 0..1241  ours 1242 zero 0 other 0   sent 0
+map r0..r3 |XXXXXXXXXXXXXXXXXXXXXXXX........................|
+map r4..r7 |################################################|
+VERDICT P8
+```
+
+Four independent things agree at once, and each one is a different kind of claim:
+
+1. **The word.** `br 0x00ff026c` is the value the arithmetic produces, field by field — `X`=0, `Y`=0,
+   `W`=621, `H`=256. The register took what the packet declared.
+2. **The partition.** `317952 + 158976 + 158976 = 635904`, which is the band b596 established and b599
+   split in two. The clip did not shrink the frame; it **moved 158,976 pixels from one bucket to another**.
+3. **The value.** `other first 0xbfd589e6` is b601's colour exactly. A scissor cuts geometry, not shading
+   state — so the alpha and the blend survived a change to the clip, which is what you want from an
+   independent lever and what you would not get if the three were one field.
+4. **The rows.** Rows 0..191 stop at column 620 and are sentinel beyond it; rows 256..448 still run to
+   1241. The clip is in the row line at both halves, in the same submission.
+
+**`untouched` is the interesting bucket.** It has read `0` on every boot since b594, because the band
+covered everything it asked for. It is now 158,976 px of `0xffab12cd` — the sentinel, sitting where the
+GPU was told not to draw. An absence that is *counted* is a measurement; the whole reason b594 could not
+see its own 32 px is that nothing counted what was missing.
+
+### (A3) cannot see this, and that is the correct answer
+
+The declaration check compares the width `drawSurface` was asked for with the width the probe found
+written, and this boot it printed:
+
+```
+drawSurface was asked for width 1242 and wrote width 1242: the declaration and
+the pixels agree, so nothing clipped this draw.
+```
+
+Both halves of the band are in one draw, layer A is unclipped, and layer A is full width — so the union
+extent is 1242 and (A3) is right to say nothing clipped *it*. The check measures the union; the clip is a
+property of a member. **A check on a sum cannot see a change in one term**, which is b594's lesson with
+the sign flipped: there, a criterion on the wrong quantity passed a broken frame; here, a criterion on the
+right quantity correctly declines to speak about a thing it does not measure. (J) is the section that
+does, and it was written for this boot.
+
+### The map was corrupted in one row, and the verdict survived it
+
+One rep's `map r2` line reads:
+
+```
+OP2 FB: b590 map r2|XXXXXXXXXXXXXXXXXXXXXXXX....................S.E.R|FATAL_ABORT: pid=226[loPd Bc ...
+```
+
+The console interleaved a userspace `FATAL_ABORT` line into the middle of the map row, so five glyph
+columns are garbage in one row of one rep. b600's refusal only asks whether the map can render `other` at
+all; it does not and cannot detect a row overwritten after the fact. The verdict still stands because
+**the counts are the measurement and the map is a picture of it** — the row line for the same rows is
+intact, and the arithmetic never touches a glyph. The residual hazard is worth naming: a corrupted map
+that still contains an `X` would render as a plausible map. If a future round ever needs the map as
+evidence rather than as illustration, it needs a checksum, not a parser.
+
+### Scope
+
+8/8 reps, 16 GPU lines, `panic 0`, one session, `lock 1 waited 0`. Two things outside the verdict, both
+recorded rather than folded in:
+
+- **`abort() called` 71 times** this boot, against 5 (b600) and 14 (b601) — all userspace `lsd`/`logd`
+  restarts, `panic 0`, no kernel frame in any of them. The rate is rising across three boots and nothing
+  in this round explains it; it is on the open list, not in the verdict.
+- **The console stayed up the whole 720 s**, which the last three boots did not. That is luck, not a fix,
+  and the intermittent loss of §7.123 is unchanged.
+
+### The panel prediction
+
+The top ~99 rows should now be **pink on the left half and dark violet on the right half** — the sentinel
+`0xab12cd` is a deep magenta with almost no green, so the split is not subtle — with the cyan band below
+it unchanged and full width. Pink across the whole top would mean the scissor was not read; a narrower
+cyan band would mean the clip leaked into layer A.
+
+### M4 is closed
+
+| rung | boot | what moved | witness |
+|---|---|---|---|
+| scaling (y) | b596 | `OP2_FB_BAND_ROWS` 256 -> 512 | extent 635,904 |
+| two layers | b599 | `gOP2BandTag` | `other 0xffffffff 317952` |
+| alpha | b601 | `c1.x` + `gOP2BlendOn` | `0xbfd589e6` |
+| clipping | b602 | `gOP2C3ScissorW` | `other 158976` + `untouched 158976` |
+
+General compositing is four measured levers, each independent, each with its own instrument. What M4 has
+**not** answered is the cost question: every layer is a submission, because §7.106's per-arm latch allows
+one texture state per arm. A frame of N layers is N arms. That is a performance wall, not a correctness
+one, and the instrument that would move it is a descriptor block at a second ADDRESS (b436: fetches are
+cached per address), not another field.
