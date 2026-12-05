@@ -10142,3 +10142,64 @@ submission per layer rather than one submission for the frame.
 99 for the previous boot. A band still 99 rows tall would mean the panel is showing a cached or
 independently-sized region rather than the layer, and that would be a different defect from any in
 b589–b595 — one where the copy, not the draw, decides the size.
+
+## §7.131 — b597: the other texture page changes nothing, and the instrument cannot say why
+
+b597 added a second band on page B (rows 0..255 of the 512-row band) and predicted a 1:1 split. **The
+split did not happen, and the result is a negative one worth keeping.**
+
+```
+b597 LAYER page 1 1242x256                                   8/8 reps -- the draw RAN
+b587 M3 surface ... changed 0/4096 first 0xff78ffff rows 0..0 cols 0..0 outside 0 band 1242x256
+b587 M3 surface ... changed 4096/4096 first 0xff78ffff rows 0..63 cols 0..63 outside 1 band 1242x512
+b590 written x 0..1241 y 0..511 (1242x512) -- ours 635904 zero 0 other 0 untouched 0
+b590 other first 00000000/0
+```
+
+Layer B executed on every rep — the `LAYER page 1` line is unconditional and printed before the draw, and
+the GPU line for it carries `band 1242x256`, so the geometry reached the stream. What it did not do is
+change a single sampled pixel.
+
+### What this boot cannot say, and that is the finding
+
+`changed` counts samples that **differ from what was there before the draw**. Layer A reads 4096/4096
+because the sentinel (violet) was there and cyan replaced it. Layer B reads 0/4096 — and that value is
+produced by **two different worlds**:
+
+1. page B produced the same cyan layer A had already written there, or
+2. page B produced nothing at all.
+
+The sentinel fill happens **before layer A**, so by the time layer B runs the region under it is already
+cyan. Both worlds leave cyan. **The instrument was built to detect a colour that was not there; it cannot
+detect a draw that reproduces the colour that is.** That is my defect, not the driver's, and it is the
+same shape as §7.124's label error: the number is right and the question is wrong.
+
+### What it does say, and it excludes the page as the colour source
+
+`other first 00000000/0` and `other 0` say no pixel anywhere in the band holds a colour other than the
+cyan `0xff78ffff`. So **page B does not change this band's colour.** Two readings survive:
+
+- `gOP2TexB` is not honoured on the band's path (the descriptor is built from something else), or
+- the band's fragment program does not sample the texture at all, in which case no page can change it.
+
+The second is supported by the colour itself. `kIr3FsProbe` is documented as constants-only and yields
+`0xffbfffff`; page A is green with alpha `0x80`; page B is magenta `0xffff00ff`. The band is
+`0xff78ffff` — **none of the three.** So the band's cyan comes from something this file does not name, and
+until that is named, no second layer can be given a different colour by choosing a page.
+
+That is now the open question, and it is a better question than the one b597 asked: not "does the page
+switch work" but "what is this draw reading".
+
+### The next instrument, and it needs no new buckets
+
+Two changes, both cheap:
+
+1. **Fill the second layer's rectangle with the sentinel AFTER layer A and BEFORE layer B.** Then
+   `changed 0` can only mean "wrote nothing" (`untouched 317952` survives) and a cyan result can only mean
+   "wrote cyan" (`ours` covers it). The buckets already exist; only the order of the fill moves.
+2. **Print what the band's draw reads**: `gOP2C3Prog`, `gOP2TexB`, and the first four dwords of the
+   constant block at the address the packet declares. That is four numbers on one line, and it answers
+   "where does `0xff78ffff` come from" rather than inferring it from three exclusions.
+
+Point 1 is the one that must happen first, because without it the next boot cannot tell a silent success
+from a silent failure either.
