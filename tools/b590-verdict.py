@@ -363,6 +363,46 @@ def main():
             w("      is not a one-off, it is what this driver does every time.")
 
     w("")
+    w("    --- (A3) ASKED FOR vs WRITTEN: the declaration, checked ---")
+    # b595 -- (G) is retired with the DECL/EMIT layer, and this is what
+    # replaces it. The two lines that survive carry the same two facts:
+    # `band WxH` in the GPU line is what drawSurface was ASKED for (it is
+    # gOP2M3BandW/H, read at the draw), and the probe's extent is what was
+    # actually written. A clip is exactly those two disagreeing, which is
+    # b592's signature: declared 1242, written 32.
+    #
+    # (C) cannot catch it and never could: (C) predicts `changed` from the
+    # MEASURED extent, so a clipped draw agrees with itself. The declaration
+    # is the only second opinion, which is why (G) had to exist and why its
+    # replacement has to be this comparison rather than a stricter (C).
+    #
+    # Reported, not refused: a clipped draw is a TRUE measurement of a clipped
+    # draw, and b592's P1 was a correct reading of one. What the refusal would
+    # destroy is the ability to read the historical captures that established
+    # the mechanism. A regression is still caught, by P2: it requires
+    # b["w"] >= want, so a clipped band can never reach it.
+    declw = sorted(set(g["bw"] for g in d["gpu"] if g["bw"] > 0))
+    measw = sorted(set(x["x1"] - x["x0"] + 1 for x in d["written"]))
+    if not declw or not measw:
+        w("      one side is missing (%s declared, %s measured), so no comparison"
+          % ("no" if not declw else "a", "no" if not measw else "a"))
+        w("      is made -- an absent line is not agreement.")
+    elif declw == measw:
+        w("      drawSurface was asked for width %s and wrote width %s: the"
+          % ("/".join(str(v) for v in declw),
+             "/".join(str(v) for v in measw)))
+        w("      declaration and the pixels agree, so nothing clipped this draw.")
+    else:
+        w("      CLIPPED: asked for width %s, wrote width %s."
+          % ("/".join(str(v) for v in declw),
+             "/".join(str(v) for v in measw)))
+        w("      The draw did not get the geometry it declared. This is b592's")
+        w("      signature exactly, and the reason (G) existed: a measurement of")
+        w("      a clipped draw says nothing about the quad that was asked for.")
+        w("      The verdict below still reports what was WRITTEN, which is true,")
+        w("      and cannot reach P2, which requires the full declared width.")
+
+    w("")
     w("    --- (B) WHAT THE DRAW WROTE, in pixels ---")
     if not d["gpu"]:
         w("      NO GPU-SIDE LINE. drawSurface refused or the service was not up;")
@@ -567,7 +607,20 @@ def main():
             print("\n".join(out))
             return 1
 
-    # The answer. Four states, and each names the mechanism it leaves standing.
+    elif d["plain"]:
+        w("    --- (G) the declaration check, retired at b595 ---")
+        w("      b593's DECL/EMIT/PAGE layer is gone from this build. It answered a")
+        w("      question that is closed -- which of five fields said 32 -- and")
+        w("      §7.116's lesson is that a diagnostic which outlives its question")
+        w("      becomes the next reader's false lead.")
+        w("      The check it existed for did NOT go with it. It moved to (A3)")
+        w("      below, which compares the width drawSurface was ASKED for -- the")
+        w("      `band WxH` field of the GPU line, which survives -- against the")
+        w("      width the probe found written. That pair is the whole of (G)'s")
+        w("      finding; only the five-field breakdown is lost, and that is worth")
+        w("      one boot when a clip appears, not a line per draw on every boot.")
+        w("")
+
     full = (b["w"] >= want)
     if full and zero == 0 and other == 0:
         # b594 -- this branch fired for the first time, and the text it carried
