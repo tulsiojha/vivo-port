@@ -11382,3 +11382,35 @@ both are nonzero. If it wedges, the four writes stall the pipe and the first to 
 nowhere in this driver. The interp default is `SMOOTH = 0` and therefore valid, but `a3xx_repl_mode` has
 **no zero value** (`S = 1`, `T = 2`, `ONE_T = 3`), so `VPC_VARYING_PS_REPL` = 0 is an undefined mode. That is
 a candidate only if b612 fails, and it is recorded here so it is not rediscovered as new.
+
+## §7.148 — b612: PRIMVTX is innocent, the four writes are the wedge, and the six-build identity problem
+
+b612 reverted `PC_PRIM_VTX_CNTL` to `0x240` — the value all 14 retiring band draws use — and kept the four
+state words. The capture confirms `PRIMVTX 0x240`, and the wedge is unchanged: `landed 4` ×1, `landed 0` ×11,
+`fences 0/4` ×30, `fences 3/4` ×2, `rptr 8400`.
+
+So `PC_PRIM_VTX_CNTL` is **innocent**, and the four register writes are what stall the pipe. That is the only
+suspect left, and it is a set of four.
+
+| build | changed from the previous | result |
+|---|---|---|
+| b608 | varying FS out, wiring in | WEDGE |
+| b609 | `A_REGID` 8 -> 4 (r1) | WEDGE |
+| b610 | `STRIDE_IN_VPC` 1 -> 2 | WEDGE |
+| b611 | `A_REGID` 4 -> 0 (r0, instruction-written) | WEDGE |
+| b612 | `PRIMVTX` -> 0x240 | WEDGE |
+
+**b613 splits the four in two**, which identifies it in two boots rather than up to four: kept is the
+declaration (`SP_VS_OUT[0]`, `SP_VS_PARAM_REG`); dropped is the destination and the mode
+(`SP_VS_VPC_DST[0]`, `SP_FS_FLAT_SHAD_MODE_0`). A boot names the dropped pair, a wedge names the kept pair,
+and b614 finishes either way.
+
+**The identity problem, and the fix.** From b605 to b612 — seven builds — every image was
+**string-identical to its neighbours**. `0x604`, `0x242`, `0x240`, `0x600` are code constants, not strings,
+so no check on the image could tell them apart and the sha256 was the entire identity. Every runner carried
+a paragraph saying so, and every runner had to refuse the previous builds by hash.
+
+b613 emits a new line — `-- b613: VPC_DST and FLAT_SHAD NOT emitted` — so the capture itself names the
+build. That is worth doing on purpose: **a build that changes only a constant should also change a string**,
+even a diagnostic one, because the string is the only identity a flash can be verified against. Seven
+consecutive hash-only builds is seven chances for a wrong image to look like a right one.
