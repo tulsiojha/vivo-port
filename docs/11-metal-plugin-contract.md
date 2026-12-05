@@ -9925,3 +9925,124 @@ sentinel fill/probe, the DECL/EMIT/PAGE instrument, the rep loop and `b591 BAND 
 draw and a console line per rep and they answered a question that is closed. They should be removed in one
 deliberate round — after the panel is confirmed — rather than left to accumulate as the next reader's
 false lead, which is what §7.116 and §7.127 both warn about.
+
+## §7.129 — b595: the retirement round, and the clock item closed
+
+§7.128 ended with M3's draw whole and one instruction: retire the scaffolding that answered the 32-px
+question, in one deliberate round, once the panel confirms. b595 removes and adds nothing to the draw. It
+also closes §7.126's open clock discrepancy, because that needed one line and this was the boot to spend.
+
+### What was removed, and what was deliberately kept
+
+| removed | why it could go |
+|---|---|
+| `b593 DECL` / `EMIT` / `PAGE` (3 lines per submission, 2 per rep) | it named the field that said 32 (§7.127). That question cannot be asked again, and §7.116's lesson is that a diagnostic which outlives its question becomes the next reader's false lead. |
+| `b591 BAND SCISSOR` | b594 removed the *mechanism* it watched for: the pair block cannot run for a non-arm draw, so the state it printed cannot be wrong in the way it existed to catch. |
+
+| kept | why it is not scaffolding |
+|---|---|
+| b590 sentinel fill + probe | **the fill is not optional.** Without it a later rep reads the previous rep's cyan, so rep 1 would be a real measurement and reps 2..8 would be echoes of it. Eight reps would silently become one, and the agreement check would pass by construction. |
+| `b592 rep` × 8 | the console lost b591's single draw and has now lost b595's last two; a repetition is the only defence that does not depend on the console. |
+| `b594 BAND PLAIN` | one line, and it is the statement of *which branch ran*. The two failure modes — a 1242-wide band with a correct scissor, and a 32-wide one — are identical without it. |
+| `b587 M3 surface ... changed` | the guard. A band clipped to 32 again reads `2048/4096`, so the regression is caught by the measurement rather than by a witness to the state that causes it. |
+
+### The result: indistinguishable from b594, which is the whole point
+
+Six of the eight reps were captured before the console went away (§ below). All six are identical:
+
+```
+b592 rep 1..6 of 8 at vsync 2261 / 3610 / 5410 / 7210 / 9010 / 10810
+b594 BAND PLAIN geom 1242x256 pitch 5120
+b590 written x 0..1241 y 0..255 (1242x256) -- ours 317952 zero 0 other 0 untouched 0
+b587 M3 surface 2 ... changed 4096/4096 first 0xff78ffff rows 0..63 cols 0..63 band 1242x256
+```
+
+`written x 0..1241`, ours 317,952, zero 0, other 0, untouched 0, `changed 4096/4096` — every field the
+same as b594, and **zero occurrences of `b593` or `BAND SCISSOR` in the capture**. The map is solid `#` on
+all eight rows and every sampled row reads `x 0..1241 ours 1242 zero 0`. Verdict P2, rc=0, no panic, one
+session.
+
+That is what a retirement round has to show: deleting five stores and two print blocks from the stream
+builder changed no number. If `changed` had moved, one of those stores would have been load-bearing, and
+that is exactly what this boot existed to rule out.
+
+Rep 1 fires at vsync **2261**, not 1810. The gate is a lower bound (`count >= at + n*period`) and also
+requires a present to have happened, so the first qualifying tick is the first one after 1810 with a
+surface to draw into. Not a defect — but it is why the rep deltas are 1349 then 1800, and a later reader
+comparing them to the period should know that before concluding anything.
+
+### The clock item, closed — and the earlier inference was wrong
+
+§7.126 recorded that rep 8 fired at vsync 14410 while the capture's `timer tick` read 191000 at port-loss,
+"implying ≥75 Hz against `OP2_FB_VSYNC_US` 16667", with two counters in two files and no boot that printed
+both. b595 prints both on the rep line, and adds a third, independent clock: `no swap for N s` is
+`idleTicks / 19200000` — the 19.2 MHz architected timebase, which is neither of the two counters.
+
+| | value |
+|---|---|
+| `no swap for 13/23/34/44 s` preceded by `timer tick` 33000/39000/45000/50500 | **~565 vtimer interrupts per second** |
+| rep deltas, ticks per 1800 vsyncs | 16958, 16179, 16602, 16843 → **9.25 ticks per vsync** |
+| therefore | 565 / 9.25 = **61 Hz** |
+
+**The vsync is 60 Hz, `OP2_FB_VSYNC_US` 16667 is correct, and the "≥75 Hz" was an artifact of reading
+`timer tick` as milliseconds.** The counter increments per vtimer interrupt at ~565 Hz, so 191000 ticks is
+≈ 338 s, not 191 s — and 338 s comfortably contains rep 8 at vsync 14410 (= 240 s). Two counters that
+disagree in silence usually means one of them is not in the units it looks like.
+
+The arithmetic also confirms §7.128's wall-clock column rather than correcting it: 1800 ticks at 60 Hz is
+30 s, so the eight reps span 30 s to 240 s, which is what that section said. The rep deltas are noisy by
+about 5 % (16958 vs 16179 for the same nominal 1800) because `op2_timer_tick_count` is read live at print
+time rather than sampled atomically with `count` — so the per-rep ratio should not be read to three
+decimals, and the mean is the number.
+
+### What (G) became, and what it can no longer do
+
+(G) paired each submission's `DECL` with its own `EMIT` and refused when a submission declared one width
+and clipped to another. With those lines gone it moved to **(A3)**: the width `drawSurface` was *asked*
+for — `band WxH` in the GPU line, which survives — against the width the probe found *written*.
+
+- b594 and b595: `asked 1242, wrote 1242` — nothing clipped this draw.
+- b592: `CLIPPED: asked for width 1242, wrote width 32` — the same finding (G) made, from two lines
+  instead of six.
+
+**(C) could never have covered this**, and it is worth stating because it was the first thing I reached
+for: (C) predicts `changed` from the *measured* extent, so a clipped draw agrees with itself. The
+declaration is the only second opinion, which is why (G) had to exist and why its replacement has to be
+this comparison rather than a stricter (C).
+
+(A3) **reports rather than refuses**. A clipped draw is a true measurement of a clipped draw, and b592's
+P1 was a correct reading of one; refusing would destroy the ability to read the captures that established
+the mechanism. A regression is still caught, by P2, which requires the full declared width.
+
+What is genuinely lost is the ability to name *which* of the five fields disagreed. That is worth one boot
+when a clip appears, and not worth a line per draw on every boot in between — and it is recoverable: the
+five stores are four lines of code, in git at `5a71f0c`.
+
+### The console went away at about 200 s, and that item is still open
+
+Session 1 ran 08:30:27 → ~08:34 and the port disappeared after rep 6 (vsync 10810 = 180 s). No panic:
+`panic 0`, `abort() 22`, one session. The capture tool classified it correctly — `SILENCE: the port went
+away`, which is the *reset* branch, not the `SILENCE > 90 s: the port is still here` stall branch — so the
+USB device genuinely left the bus rather than the console going quiet on a live device.
+
+Two facts, recorded rather than resolved:
+
+- **b594 ran the full 720 s and delivered 8 reps; b595 delivered 6 and died at ~200 s.** b595 only removed
+  `IOLog` calls and five stores, so attributing this to the removal is not supported — but one boot cannot
+  exclude it either, and the honest note is that the two runs differ in the one thing this round changed.
+- The known item (b556 580 s, b557 700 s, b558 400 s, b559 40 s, b585 3 sessions) is intermittent, and
+  200 s is inside its observed range.
+
+The measurement does not depend on resolving it: the reps are independent, so 6/6 agreeing is 6 independent
+readings, and rep 1 already shows the full band. But if the next boot also dies near 200 s, the
+discriminator is a boot with the retirement reverted — `git revert 5a71f0c` — rather than another theory.
+
+### Where M3 stands
+
+`docs/10`'s M3 is satisfied as an extent: a textured quad drawn over the full 1242-px width of the surface
+the compositor copies, measured at 317,952 px, on every rep of two consecutive boots. The one thing no
+counter in this port can answer is whether the panel shows it, and that is answered by looking: **an
+all-cyan top band, 480 × ~99, with no violet anywhere in it.**
+
+With the scaffolding gone, what remains behind `op2gt=1` is the minimum that can still fail: one band, one
+sentinel, one probe, one line of verdict input. That is the shape it should keep.

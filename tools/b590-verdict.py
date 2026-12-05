@@ -636,7 +636,7 @@ def main():
         w("             the 1242-wide quad is rasterised whole and `changed`")
         w("             agrees. The 32 px b589..b593 measured was the F5 pair")
         w("             block's scissor applied to the band's own draw; b594's")
-        w("             arm gate removed it (see (G): scr now equals win).")
+        w("             arm gate removed it (see (A3): asked 1242, wrote 1242).")
         w("             The panel this boot must show is an ALL-CYAN top band")
         w("             and NO violet anywhere in it.")
         print("\n".join(out))
