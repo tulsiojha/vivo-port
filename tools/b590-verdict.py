@@ -56,6 +56,7 @@ extent, then the cross-checks against the GPU's own `changed` and the map.
 """
 
 import re
+import struct
 import sys
 
 
@@ -91,6 +92,7 @@ def parse(text):
         before=[], sent=[], after=[], written=[], nothing=[], other=[],
         rows=[], map=[], gpu=[], ctl=[], copy=[], tl=[], scissor=[],
         unlocked=[], panics=[], sessions=0, rep=[],
+        decl=[], emit=[], page=[], plain=[],
     )
     for i, ln in enumerate(lines):
         m = re.search(r"OP2 FB: b590 before: surface (\d+) (\d+)x(\d+) bpr "
@@ -174,6 +176,29 @@ def parse(text):
         m = re.search(r"b592 rep (\d+) of (\d+) at vsync (\d+)", ln)
         if m:
             d["rep"].append((u(m.group(1)), u(m.group(2)), u(m.group(3))))
+        # b593 -- what the submission DECLARED, and what the page held. Kept as
+        # ordered groups so the table pairs a DECL with its own EMIT rather than
+        # pairing by index across the capture (b578's shape of error).
+        m = re.search(r"b593 DECL #(\d+) geom (\d+)x(\d+) pitch (\d+)", ln)
+        if m:
+            d["decl"].append(dict(n=u(m.group(1)), w=u(m.group(2)),
+                                  h=u(m.group(3)), pitch=u(m.group(4))))
+        m = re.search(r"b593 EMIT #(\d+) fbdim (0x[0-9a-f]+) scr (0x[0-9a-f]+) "
+                      r"win (0x[0-9a-f]+) rbrc (0x[0-9a-f]+) buf (0x[0-9a-f]+)", ln)
+        if m:
+            d["emit"].append(dict(n=u(m.group(1)), fbdim=u(m.group(2)),
+                                  scr=u(m.group(3)), win=u(m.group(4)),
+                                  rbrc=u(m.group(5)), buf=u(m.group(6))))
+        m = re.search(r"b593 PAGE #(\d+) phys (0x[0-9a-f]+) d0-5 "
+                      r"([0-9a-f]{8}) ([0-9a-f]{8}) ([0-9a-f]{8}) "
+                      r"([0-9a-f]{8}) ([0-9a-f]{8}) ([0-9a-f]{8})", ln)
+        if m:
+            d["page"].append(dict(n=u(m.group(1)), phys=m.group(2),
+                                  d=[m.group(k) for k in range(3, 9)]))
+        m = re.search(r"b594 BAND PLAIN geom (\d+)x(\d+) pitch (\d+)", ln)
+        if m:
+            d["plain"].append(dict(w=u(m.group(1)), h=u(m.group(2)),
+                                   pitch=u(m.group(3))))
         if "b588 drawSurface(" in ln and "WITHOUT" in ln:
             d["unlocked"].append(ln)
         if re.search(r"OP2 PANIC:|panic\(cpu|Kernel data abort", ln):
@@ -485,6 +510,62 @@ def main():
         w("             A boot that dies has an incomplete measurement.")
         print("\n".join(out))
         return 1
+
+    if d["decl"] or d["emit"]:
+        w("    --- (G) what each submission DECLARED, and what its page held ---")
+        w("      A DECL is paired with the EMIT that follows it in the capture, not")
+        w("      with the same index across the file: the counter restarts per rep.")
+        for de, em in zip(d["decl"], d["emit"]):
+            sx = (em["scr"] & 0xffff) + 1
+            wx = (em["win"] & 0xffff) + 1
+            note = ""
+            if sx < de["w"] and wx >= de["w"]:
+                note = "   <- SCREEN SCISSOR CLIPS THE DECLARED GEOMETRY"
+            w("      #%u geom %ux%u pitch %u" % (de["n"], de["w"], de["h"],
+                                               de["pitch"]))
+            w("         fbdim 0x%08x  scr 0x%08x (x<%u)  win 0x%08x (x<%u)  "
+              "rbrc 0x%08x%s"
+              % (em["fbdim"], em["scr"], sx, em["win"], wx, em["rbrc"], note))
+        for pg in d["page"]:
+            v = []
+            for h in (pg["d"][2], pg["d"][3]):
+                try:
+                    v.append("%.1f" % struct.unpack("<f", bytes.fromhex(h))[0])
+                except Exception:
+                    v.append("?")
+            w("      page #%u phys %s  vertex1 = (%s, %s)  d0 %s d1 %s"
+              % (pg["n"], pg["phys"], v[0], v[1], pg["d"][0], pg["d"][1]))
+        if d["plain"]:
+            for p in d["plain"]:
+                w("      b594 BAND PLAIN %ux%u pitch %u -- the band took the"
+                  % (p["w"], p["h"], p["pitch"]))
+                w("         surface path, not the F5 pair block")
+        else:
+            w("      no `b594 BAND PLAIN` line: this boot predates b594's gate, so")
+            w("      the band may have been drawn as the overlap test's second quad")
+        w("")
+
+        # The refusal this section exists for: a submission that declares 1242
+        # and clips to 32 is not measuring its own geometry. b593 is that boot,
+        # and reading its extent as a property of the band is the error b594
+        # was built to end.
+        clipped = [(de, em) for de, em in zip(d["decl"], d["emit"])
+                   if (em["scr"] & 0xffff) + 1 < de["w"]
+                   and (em["win"] & 0xffff) + 1 >= de["w"]]
+        if clipped:
+            de, em = clipped[0]
+            w("    REFUSED -- THIS SUBMISSION DECLARES %u px AND CLIPS TO %u."
+              % (de["w"], (em["scr"] & 0xffff) + 1))
+            w("             fbdim and the window scissor both say %u, and the"
+              % de["w"])
+            w("             screen scissor says %u, so the width measured below is"
+              % ((em["scr"] & 0xffff) + 1))
+            w("             a property of the DECLARATION, not of the geometry. The")
+            w("             override is gOP2C3ScissorW set inside `if (gOP2Overlap)`")
+            w("             by the F5 pair block; b594 gates that block on")
+            w("             gOP2FsArm so the band gets its own draw.")
+            print("\n".join(out))
+            return 1
 
     # The answer. Four states, and each names the mechanism it leaves standing.
     full = (b["w"] >= want)

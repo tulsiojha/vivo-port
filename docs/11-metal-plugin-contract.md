@@ -9735,3 +9735,124 @@ the current table has one side computed from source and the other side absent.
 
 The panel is the second witness and it is unchanged: 49/412 with a narrow cyan strip on violet, which is
 what a 32-px draw downsampled to 480 looks like and is not what a 1242-px draw looks like.
+
+## §7.127 — b593: the band has never had a draw of its own
+
+§7.126 ended with a list of five computed fields and the instruction to print them for the band *and* the
+control in one boot. b593 does that, and the answer is not in any of the five.
+
+### What the boot printed
+
+Eight reps, each producing two submissions — the control, then the band. Every rep is identical, so one
+rep is the table:
+
+```
+b593 DECL #1 geom 64x64    pitch 256   numIdx 6 idxMax 5 verts 6
+b593 EMIT #1 fbdim 0x00100040 scr 0x003f003f win 0x003f003f rbrc 0x00000020 buf 0x00100008
+b593 PAGE #1 phys 0x91b70000 d0-5 00000000 00000000 449b4000 00000000 00000000 43800000
+
+b593 DECL #2 geom 1242x256 pitch 5120  numIdx 6 idxMax 5 verts 6
+b593 EMIT #2 fbdim 0x004004da scr 0x00ff001f win 0x00ff04d9 rbrc 0x00000260 buf 0x01400008
+b593 PAGE #2 phys 0x91b70000 d0-5 00000000 00000000 449b4000 00000000 00000000 43800000
+```
+
+Read against the prediction written in `tools/b593-run.sh` before the flash:
+
+| field | predicted | measured | |
+|---|---|---|---|
+| control fbdim / scr / win / rbrc / buf | `00100040 003f003f 003f003f 00000020 00100008` | identical | ✓ |
+| band fbdim | `0x004004da` | `0x004004da` | ✓ |
+| band **win** scissor | `0x00ff04d9` | `0x00ff04d9` | ✓ |
+| band rbrc / buf | `0x00000260` / `0x01400008` | identical | ✓ |
+| band **scr** scissor | `0x00ff04d9` | **`0x00ff001f`** | ✗ |
+| vertex page d2/d3 | `449b4000` / `00000000` | `449b4000` / `00000000` | ✓ |
+
+**Four of the five declared values are exactly right and the fifth is exactly the defect.** `0x00ff001f` is
+`y2 = 255, x2 = 31`. The geometry is 1242 wide, `RB_FRAME_BUFFER_DIMENSION` says 1242, the window scissor
+says 1241, and the vertex page holds `449b4000` = 1242.0 — the page was built from the arguments, which was
+the open question §7.126 could not answer.
+
+### The one line that produces it
+
+```c
+const uint32_t sw = (gOP2C3ScissorW != 0U) ? gOP2C3ScissorW : gOP2C3Geom->w;
+const uint32_t br = (gOP2C3ScissorX + sw - 1U) | ((sh - 1U) << 16);
+```
+
+`br` has x2 = 31, so `sw` was **32** — while `gOP2C3Geom->w` was 1242 in the same submission (DECL #2 says
+so, and DECL is printed in the same function, a few hundred lines later). The override was therefore
+**non-zero for this draw**, and there is exactly one writer of it: `gOP2C3ScissorW = A306_OVERLAP_SPLIT`
+(32), inside the F5 overlap test's pair block.
+
+### Why the band entered that block
+
+`gOP2Overlap` is **sticky**. It turns on at the first arm past `A306_OVERLAP_ARM` (`:4197`) and is never
+cleared, because the F5 test owns every draw for the rest of the boot. The M3 band draws after the sweep,
+from the framebuffer's vsync workloop, on `gOP2FsArm == 0` — and the pair block's condition was
+`if (gOP2Overlap)`, with no arm test. So the band was drawn **as the overlap test's second quad**, and that
+quad is clipped to 32 px on purpose: the whole point of F5 test 3b is "draw 2 covers only the left half".
+
+**The band has never had a draw of its own.** The 32 px was never a leak, a latch, a driver bug or a
+rasteriser fault. It is the F5 experiment's own scissor, applied to a draw that had nothing to do with F5.
+
+### What this corrects, in place
+
+- **§7.124's mechanism was wrong.** `gOP2C3ScissorW` was not inherited from `arm 120 pair 1`; it was set by
+  the band's own submission, one line before the scissor was written. The observation ("the value was 32")
+  and the measurement (8,192 px, 309,760 untouched) both stand; the attribution does not.
+- **§7.126's dissociation was right and its conclusion was one step short.** The control *did* move from
+  2048 to 4096 when b591 cleared the global, and the band *did not* — because the control runs **before**
+  the pair block and the band runs **inside** it. "The clip is a property of the band's own draw" was
+  correct; "and therefore downstream of the declaration" was not.
+- **b591's clear is kept.** It is correct hygiene — a draw must not leave state the next draw did not ask
+  for — and it is what made the control full. It simply cannot reach the band, which sets the global again
+  after entering.
+- **b590's falsifier reading needs one more clause.** "A clip identical on a 1242-wide and a 64-wide target
+  cannot be a property of either" is sound in general, but here the two draws were not clipped by the same
+  thing: the control was clipped by the leaked global at entry, the band by the same global set again
+  inside. Two writers, one value, one boot. That is why clearing one writer moved one draw.
+
+### The fix, and it is one condition
+
+```c
+if (gOP2Overlap && gOP2FsArm) {     /* was: if (gOP2Overlap) */
+```
+
+This is the gate the F5 name test twelve hundred lines above already uses (`:21218`), and it is the
+semantics both experiments actually have: a pair is two **arms**. With it, the band falls to the plain
+`surface` branch with `gOP2DrawGeom` 1242×256 and the override at 0, so the screen scissor becomes 1241 —
+the window scissor's value. Nothing about the sweep changes: arms run with `gOP2FsArm` true.
+
+The boot also prints `b594 BAND PLAIN geom WxH pitch P` on that branch, so the capture says which branch ran
+rather than requiring it to be inferred from a number.
+
+### The prediction for b594
+
+```
+b594 BAND PLAIN geom 1242x256 pitch 5120          every rep
+b593 EMIT #2 ... scr 0x00ff04d9 win 0x00ff04d9    (31 becomes 1241)
+b590 written x 0..1241 y 0..255 (1242x256)        ours 317952 zero 0 other 0 untouched 0
+b587 M3 surface ... changed 4096/4096             (was 2048/4096)
+panel   an all-cyan top band, 480 x ~99, and NO violet anywhere
+```
+
+If `BAND PLAIN` appears and `scr` is still `0x00ff001f`, a second writer of the override exists and the next
+instrument is to print `gOP2C3ScissorW` at the scissor write itself. If `BAND PLAIN` does not appear, the
+gate did not take and the image is not the one this section describes.
+
+### Instrument notes
+
+`gOP2DbgN < 6U` limits **six groups per submission**, and the counter is reset per rep — so all eight reps
+print two groups each, not the first three. §7.126's arithmetic ("6 groups = 3 reps") was wrong about this
+and is corrected here rather than left to mislead a later reading.
+
+`tools/b590-verdict.py` gained section (G), which pairs each `DECL` with the `EMIT` that follows it and
+**refuses** when a submission declares one width and clips to another:
+
+```
+REFUSED -- THIS SUBMISSION DECLARES 1242 px AND CLIPS TO 32.
+```
+
+b593's capture trips it (rc=1) and b590's does not. That check is the one that would have caught this class
+of error three boots earlier: a pixel count is a measurement of the declaration that produced it, and a
+verdict that reads the count without the declaration is reading the wrong object.
