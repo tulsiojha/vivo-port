@@ -236,9 +236,18 @@ echo "=== the ring: does the read pointer move? ==="
 grep -a 'control: fences' "$L" | sed 's/.*rbbm \([^ ]*\) busy.*rptr \([0-9]*\) wptr \([0-9]*\)/rbbm \1 rptr \2 wptr \3/' | tail -6 | sed 's/^/      /'
 echo
 echo "=== reading it ==="
-if ! grep -aq "b613: VPC_DST and FLAT_SHAD NOT emitted" "$L"; then
-    echo "    THE IMAGE WAS NOT b613. The capture carries no b613 marker, so"
-    echo "    nothing below is a b613 result."
+# THE MARKER CHECK MUST NOT FIRE ON A DEAD BOOT. The marker is printed in the
+# band path; a build that panics before the band cannot print it, and its
+# absence is then NOT evidence of a wrong image. Gate the check on the band
+# path having been reached at all -- this is the precondition the first
+# version of this runner forgot, and it reported "THE IMAGE WAS NOT b613" for
+# a boot that had simply died earlier.
+if [[ -z "$VSOUT" && "$P" == "0" && "$V" -gt 0 ]]; then
+    echo "    THE IMAGE MAY NOT BE b613: the band path ran ($V VAR lines) but"
+    echo "    no link line was printed. Treat the result as unverified."
+elif [[ -n "$VSOUT" ]] && ! grep -aq "b613: VPC_DST and FLAT_SHAD NOT emitted" "$L"; then
+    echo "    THE IMAGE WAS NOT b613. It printed a link line WITHOUT the b613"
+    echo "    marker, so nothing below is a b613 result."
 elif [[ -n "$VSOUT" && "$VSOUT" != "00000600" ]]; then
     echo "    THE IMAGE WAS NOT b613. VS_OUT0 read 0x$VSOUT, not 0x00000600."
 elif (( P > 0 )); then

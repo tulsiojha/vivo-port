@@ -11414,3 +11414,53 @@ b613 emits a new line — `-- b613: VPC_DST and FLAT_SHAD NOT emitted` — so th
 build. That is worth doing on purpose: **a build that changes only a constant should also change a string**,
 even a diagnostic one, because the string is the only identity a flash can be verified against. Seven
 consecutive hash-only builds is seven chances for a wrong image to look like a right one.
+
+## §7.149 — b613: the panic is not the scale, it is any change to this function's SHAPE
+
+b613 removed two of the four state writes — `SP_VS_VPC_DST[0]` and `SP_FS_FLAT_SHAD_MODE_0` — to split the
+set in two. It **panicked**, and the frame is b603's, b606's and b607's:
+
+```
+OP2 PANIC: Kernel data abort. (saved state: 0xfffffff004302b30)
+   x0: 0xfffffff007005490   x2: 0xfffffff00760cc1c
+```
+
+— the identical pair, differing only in the stack address, immediately after an arm's verdict. **A build with
+nothing to do with the scale reproduced the scale panic.**
+
+**So the panic is not about the scale block. It is a latent fault that any change to the compiled SHAPE of
+this path triggers, and immediate-only changes do not:**
+
+| build | change | shape | result |
+|---|---|---|---|
+| b603 | scale block added | changed | **PANIC** |
+| b606 | scale block, gate term removed | changed | **PANIC** |
+| b607 | scale block moved to a noinline helper | changed | **PANIC** |
+| b613 | **two calls removed** | changed | **PANIC** |
+| b608 | ternary -> constant | immediate | BOOT |
+| b609 | `A_REGID` 8 -> 4 | immediate | BOOT |
+| b610 | `STRIDE_IN_VPC` 1 -> 2 | immediate | BOOT |
+| b611 | `A_REGID` 4 -> 0 | immediate | BOOT |
+| b612 | `PRIMVTX` -> 0x240 | immediate | BOOT |
+
+The b607 result is what makes this precise: moving the block into its own function *removed* a body from
+`drawPrepare()` and added a call, and it still panicked. So it is not frame growth in one direction — it is
+that the function does not survive being recompiled differently. Removing code panics exactly as adding it
+does, which is why "make the block smaller" was never going to work.
+
+**The consequence for the bisect, which is the reason this section exists.** Splitting the four writes by
+removal is impossible: every "write three instead of four" build is a shape change and dies before it can
+answer anything. **Values are the only available axis.** That is a hard constraint on the remaining work, and
+it would have been discovered five boots earlier by removing one call instead of editing constants.
+
+**And a defect in the instrument, found the same boot.** b613's runner checked for the build's marker string
+and, not finding it, printed *"THE IMAGE WAS NOT b613"* — for a boot that had simply died before reaching the
+band path that prints the marker. The marker check was gated on nothing. It is now gated on the band path
+having run at all, and a dead boot falls through to the panic branch. **A check that cannot distinguish "the
+feature is absent" from "the boot never got there" reports the wrong one confidently** — the same defect the
+verdicts have been fixed for, reappearing in a runner written the same day as the fix.
+
+**b614** therefore restores the four writes at b612's shape and changes **one immediate**: `SP_VS_PARAM_REG`
+from `0x00100000` to `0x0000FC00`, which is exactly what the base state writes at :7427 and exactly what all
+14 retiring band draws use. The per-draw value had been setting `TOTALVSOUTVAR` 1 *and* dropping
+`PSIZEREGID` to 0, which b341 showed means "the point size lives in r0.x" — the clip position's x, negative.
