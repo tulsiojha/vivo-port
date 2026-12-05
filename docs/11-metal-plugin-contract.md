@@ -11292,3 +11292,46 @@ It also explains the invariance b609 measured. A wrong stride is wrong for every
 **b610** changes one field, `0x241` -> `0x242`, keeping `A_REGID` 4, `TOTALVSOUTVAR` 1, `VPC_DST` 8, the
 named FS and no scale. Prediction before the flash: boots -> the stride was the wedge and the varying exists;
 wedges identically -> (b) is dead, (a) survives, and the sixth instruction must be costed before it is spent.
+
+## §7.146 — b610: the stride is not it, and b604 is the control that makes the wiring causal
+
+b610 changed `STRIDE_IN_VPC` 1 -> 2 and nothing else. The capture confirms it moved —
+`b603 LINK VS_OUT0 0x00000604 PARAM 0x00100000 VPC_DST0 8 FLAT 0 PRIMVTX 0x242` — and the wedge is
+identical to b605, b608 and b609: `landed 4` ×1, `landed 0` ×11, `fences 0/4` ×30, `fences 3/4` ×2,
+`rptr 8400` frozen, PANIC 0.
+
+**The control that makes the wiring causal was already in hand and had not been read.** b604 carries no
+varying wiring at all:
+
+| build | wiring | reps | `landed 4` | `landed 0` | `fences 0/4` | rptr frozen |
+|---|---|---|---|---|---|---|
+| b604 | **none** | 7 | **14** | **0** | **0** | **0** |
+| b605b | all five | 6 | 1 | 11 | 30 | 10 |
+| b609 | all five, regid 4 | 6 | 1 | 11 | 30 | 10 |
+| b610 | all five, stride 2 | 6 | 1 | 11 | 30 | 10 |
+
+b604 retired **14 of 14** band draws, and those reps are the same two heights (512 and 256) that the wedging
+builds die on. So the height is not a variable, and **the wiring is causal** — established by a control, not
+by subtracting a difference in the source.
+
+**Two fields have now been varied with no effect**, and the invariance is itself the evidence:
+
+- b609: `A_REGID` 8 -> 4 (r2 -> r1)
+- b610: `STRIDE_IN_VPC` 1 -> 2
+
+Whatever wedges is wrong for **every** register and **every** stride. The one property r1 and r2 share is
+that **no instruction writes them**: `kIr3FetchVertex` is `mov r0.x, r1.x` and three more — r1 is the fetched
+attribute, r2 is written by nothing at all, and r0 is the only register an instruction in this driver
+produces.
+
+**b611** therefore exports **r0** (`A_REGID` 4 -> 0, `0x604` -> `0x600`) with every other field held. This is
+the positive form of the test: deleting `SP_VS_OUT[0]` would test the same idea negatively while leaving
+`TOTALVSOUTVAR` 1 describing a varying that is not declared — two faults at once. The varying this produces
+is the clip position, not a UV: a wrong value in a correct shape, which is what the question needs.
+
+**One defect noted and deliberately not fixed yet.** The base state writes `SP_VS_PARAM_REG` inside a
+3-dword block from 0x22c4 (:7427), with `PSIZEREGID` = `0xFC` — the value b341 identified as the difference
+between a draw that covers nothing and one that covers its target. The per-draw block then rewrites
+`0x00100000`, which sets `PSIZEREGID` back to **0**, i.e. "the point size lives in r0.x", which is the
+position's x and negative. That is a real defect, it is not the wedge (a negative point size covers nothing
+without stalling the pipe), and it must not be bundled with this boot.
