@@ -10075,3 +10075,70 @@ b592, b593 and b594 alike while the band went from 32 px to 1242 px. The replace
 (317,952 px of cyan, `untouched 0`, `changed 4096/4096`, 6/6 reps on two boots) **plus** the panel showing
 structure rather than a flat fill — which is what `docs/10` asked for in its second clause all along. The
 count was the clause that could not work.
+
+## §7.130 — b596: 512 rows, and the layer's height is the geometry's
+
+M3 checked 1242 × 256 → 480 × 99 once. One check cannot distinguish "the height follows the vertex
+page" from "256 happened to land on 99 rows", and the second would mean the extent is produced somewhere
+other than where this driver thinks it is — a doubt every M4 layer would inherit. So b596 changes one
+constant, `OP2_FB_BAND_ROWS` 256 → 512, and nothing else.
+
+**Every prediction matched, on all eight reps** (this boot's console survived its full window, unlike
+b595's):
+
+```
+b592 rep 1..8 of 8 at vsync 2257 / 3610 / 5410 / 7210 / 9010 / 10810 / 12610 / 14410
+b594 BAND PLAIN geom 1242x512 pitch 5120
+b590 written x 0..1241 y 0..511 (1242x512) -- ours 635904 zero 0 other 0 untouched 0
+b587 M3 surface 2 ... changed 4096/4096 first 0xff78ffff rows 0..63 cols 0..63 band 1242x512
+```
+
+| predicted | measured | |
+|---|---|---|
+| `BAND PLAIN geom 1242x512` | `1242x512`, pitch 5120 | ✓ |
+| extent 1242 × 512 = 635,904 | `ours 635904`, `untouched 0`, `zero 0`, `other 0` | ✓ |
+| `changed` still 4096/4096 | `4096/4096` | ✓ |
+| panel ~198 rows | for the eye, below | — |
+
+**The height is the geometry's.** The vertex page, `RB_FRAME_BUFFER_DIMENSION`, both scissors, the pitch
+and the sentinel fill are all derived from `bh`; doubling `bh` doubled the extent exactly (317,952 → 635,904
+= 2 × 317,952), and `untouched 0` says the fill and the draw agree about the rectangle to the pixel. That
+is axis-aligned scaling in y as a property of the driver rather than an anecdote about one boot.
+
+`changed` staying at 4096/4096 is the second half of the prediction and it is the useful one: the
+measurement window is still 64 × 64, so a boot reporting 8192 would have meant the window moved — a
+different boot than this one. It did not.
+
+### The instrument this exposed, and it is mine
+
+`op2_fb_band_probe()` samples six fixed rows — `{0, 1, 63, 64, 128, 255}` — chosen when the band was 256
+rows. **On a 512-row band none of them is above 255**, so the row evidence stops halfway through the
+extent it is supposed to describe.
+
+This does not weaken the result — `untouched 0` is computed over the whole `bh` rectangle, and the panel is
+the second witness — but a reader comparing the row lines against `y 0..511` would be right to ask why no
+row past 255 appears, and the answer should be in the record rather than left to be rediscovered:
+
+- the row list is a **sample**, not the measurement; the measurement is the extent, which covers the
+  rectangle the fill covered;
+- the sample was sized for the rectangle it was written against, and the rectangle changed;
+- the next round that touches the probe should make the row list a function of `bh` (e.g. `bh/4`,
+  `bh/2`, `bh-1`) rather than a constant, so it cannot silently stop covering its own subject. **A sample
+  set that is fixed while the population grows is §7.116's shape one level down.**
+
+### What this does not establish
+
+It does not establish *scaling* in the compositor's sense — a layer whose content is resampled to a
+different size. It establishes that the extent of a layer is the geometry the driver declares, at a size
+it did not have before. That is the precondition for scaling, not scaling.
+
+It also says nothing about two layers. The band is still one quad, one texture state, one submission; M4's
+multiple layers need a second texture state in the same frame, and §7.106's per-arm latch means that is one
+submission per layer rather than one submission for the frame.
+
+### The panel, and what it must show
+
+**An all-cyan top band, 480 × ~198**, with no violet in it: 512/2208 × 854 = **198.0 panel rows**, against
+99 for the previous boot. A band still 99 rows tall would mean the panel is showing a cached or
+independently-sized region rather than the layer, and that would be a different defect from any in
+b589–b595 — one where the copy, not the draw, decides the size.
