@@ -11335,3 +11335,50 @@ between a draw that covers nothing and one that covers its target. The per-draw 
 `0x00100000`, which sets `PSIZEREGID` back to **0**, i.e. "the point size lives in r0.x", which is the
 position's x and negative. That is a real defect, it is not the wedge (a negative point size covers nothing
 without stalling the pipe), and it must not be bundled with this boot.
+
+## §7.147 — b611: r0 wedges too, and `busy` names the whole pipeline, not a stage
+
+b611 exported **r0** — `A_REGID` 4 -> 0, `0x604` -> `0x600` — the one register an instruction in this driver
+actually writes (`mov r0.x, r1.x` and three more). The capture confirms it moved
+(`VS_OUT0 0x00000600 PRIMVTX 0x242`) and the wedge is identical to b605/b608/b609/b610: `landed 4` ×1,
+`landed 0` ×11, `fences 0/4` ×30, `fences 3/4` ×2, `rptr 8400`, PANIC 0.
+
+**Three registers and two strides, five boots, one signature.** r2 (nothing writes it), r1 (the fetch writes
+it), r0 (an instruction writes it); stride 1 and stride 2. The exported register is therefore **not** the
+wedge, and the stride's *value* is not either.
+
+**The reading error, because it cost three boots.** Every stalled submission reports
+
+```
+busy HI,CP_ME,CP_NRT,PC_DCALL,VPC,SP,HLSQ,GPU_NOHC,GPU
+```
+
+That is the **entire pipeline**, and the log's own tail says "parked at `CP_WAIT_FOR_IDLE`: the PIPE never
+went idle". Reading "VPC and SP are busy" as "the interpolator is the fault" is over-reading a *global* stall
+as a *stage* identification — the same class of error as measuring the writer instead of the reader. It sent
+b609, b610 and b611 at the register field. **A busy bit says a block has not drained, not that it is the
+cause**; only removing an input names a cause.
+
+**The ring trace, which is worth having exactly.** In b611:
+
+| submission | start | fences |
+|---|---|---|
+| rep 1 layer B, 1242x512, no wiring | — | **4/4**, `landed 4 changed 4096/4096` |
+| rep 1 layer A, 1242x256, wiring | 8161 | **3/4** — one fence never fires |
+| rep 2 layer B | 8324 | **0/4**, `rptr` stops at **8400** |
+
+So the VAR draw is submitted, partially completes, and wedges the pipe; every later draw is written into a
+ring the CP has stopped reading. `rptr` freezing *inside* the next submission is collateral, not a second
+fault — the distinction matters because it is what makes the VAR draw the only suspect.
+
+**Two candidate causes remain, and they are the only untested split in the wiring:** the four state words,
+and `PC_PRIM_VTX_CNTL` being nonzero in `STRIDE_IN_VPC`. **b612** reverts that register to `0x240` — the value
+all 14 retiring band draws use, so a known-good state rather than a second new one — and keeps the four
+words. If it boots, nonzero `STRIDE_IN_VPC` is the wedge and the reason 1 and 2 both failed is simply that
+both are nonzero. If it wedges, the four writes stall the pipe and the first to bisect is
+`SP_VS_PARAM_REG`, the only one that clobbers a field b341 showed to be load-bearing.
+
+**Noted, not yet acted on:** `VPC_VARYING_INTERP` (0x2282) and `VPC_VARYING_PS_REPL` (0x2286) are written
+nowhere in this driver. The interp default is `SMOOTH = 0` and therefore valid, but `a3xx_repl_mode` has
+**no zero value** (`S = 1`, `T = 2`, `ONE_T = 3`), so `VPC_VARYING_PS_REPL` = 0 is an undefined mode. That is
+a candidate only if b612 fails, and it is recorded here so it is not rediscovered as new.
