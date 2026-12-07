@@ -249,9 +249,18 @@ else
         r=$(( (16#$v >> 16) & 0xff ))
         if (( r != 0x40 )); then BADR=$((BADR + 1)); fi
     done
+    # THE RAMP TEST IS MID != LEFT, NOT "ANY OF THE THREE DIFFERS".
+    # b624's data was "two equal, the last column different", and b626's is the
+    # same shape -- so a test that fires on any difference fires on the EDGE
+    # column, which is a boundary pixel and not a gradient. A linear ramp must
+    # change over half the width; that is the only difference a ramp cannot
+    # avoid. The right column is reported, not tested.
     RAMP=0
-    if [[ "$1" != "$2" || "$2" != "$3" ]]; then RAMP=1; fi
-    if [[ "$4" != "$5" || "$5" != "$6" ]]; then RAMP=1; fi
+    if [[ "$1" != "$2" ]]; then RAMP=1; fi
+    if [[ "$4" != "$5" ]]; then RAMP=1; fi
+    EDGE=0
+    if [[ "$2" != "$3" ]]; then EDGE=1; fi
+    if [[ "$5" != "$6" ]]; then EDGE=1; fi
     if (( BADR > 0 )); then
         echo "    VERDICT: control_not_varcol"
         echo "    $BADR OF THE SIX VALUES DO NOT CARRY R = 0x40, so they are not"
@@ -262,18 +271,25 @@ else
         echo "    to place, so the column comparison is vacuous this boot."
     elif (( RAMP == 1 )); then
         echo "    VERDICT: control_ramps"
-        echo "    THE COLUMNS OF A ROW DIFFER: $C6"
+        echo "    THE MIDDLE COLUMN DIFFERS FROM THE LEFT, which a linear ramp"
+        echo "    cannot avoid: $C6"
         echo "    -> INTERPOLATION WORKS IN THE CONTROL DRAW. The band's"
         echo "       flatness is therefore a property of the BAND DRAW's state,"
         echo "       not of the interpolator, and the work moves to M6.2."
     else
         echo "    VERDICT: control_flat"
-        echo "    EVERY COLUMN OF BOTH ROWS IS THE SAME DWORD: $C6"
-        echo "    -> The $DIST distinct values are a BIMODAL pattern, not an"
-        echo "       interpolation. The interpolator question is real at the only"
-        echo "       population that produces values at all."
-        echo "    -> NEXT: what makes a value bimodal over 4096 px -- the RB's"
-        echo "       dither, or the VPC delivering per-quad rather than per-pixel."
+        echo "    LEFT EQUALS MIDDLE IN BOTH ROWS: $C6"
+        echo "    -> No horizontal variation in the population that has values."
+        echo "       The $DIST distinct values are NOT a gradient across the box."
+        if (( EDGE == 1 )); then
+            echo "    The last column does differ (right != middle), and that is"
+            echo "    the same edge column b624 saw in the band -- a boundary"
+            echo "    pixel, not a gradient. It is reported, not tested."
+        fi
+        echo "    -> NEXT: WHERE the odd value sits. A per-row COUNT of"
+        echo "       0xff40ff00 separates the two remaining worlds: ~15 in every"
+        echo "       row is a DITHER (and the panel's speckle agrees); 64 in some"
+        echo "       rows and 0 in others is a STEP, i.e. geometry."
     fi
 fi
 echo

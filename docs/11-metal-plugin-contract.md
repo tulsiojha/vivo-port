@@ -12642,3 +12642,39 @@ own row. Printing those three dwords beside the histogram asks the question §7.
   draw's state**, not of the interpolator. That moves the work to M6.2, which is where it belongs;
 - **G is bimodal across the box** -> the four values are not an interpolation, and the interpolator question
   is real at the only population that produces values at all.
+
+## §7.166 b626: no horizontal variation in either population — and the criterion was wrong first
+
+b626 put the three columns on the control box, the population that produces values, and the first verdict was
+`control_ramps`. **That verdict was wrong, and the fault was the criterion, not the GPU.**
+
+```
+r0 0xff400000 0xff400000 0xff40ff00      rm 0xff400000 0xff400000 0xff40ff00
+buckets: 0xff400000 x3058 (74.7%)  0xff40ff00 x954 (23.3%)  0xff401d00 x8  0xff401700 x8
+```
+
+Left equals middle in **both** sampled rows. Only the last column differs. The test was "any of the three
+differs", which a boundary pixel always satisfies — so it fired on the edge column, exactly the column that
+made b624 ambiguous. **A ramp test must ask whether the value changes over half the width**, because that is
+the one difference a ramp cannot avoid; the right-hand column is reported, never tested.
+
+Corrected verdict: **`control_flat`.** There is no horizontal variation in the control box either.
+
+### What that closes
+
+§7.165's differential was "four values in the control draw, one in the band". b626 shows the four are not a
+gradient: they are `0xff400000` on 74.7 % of the box, `0xff40ff00` on 23.3 %, and two edge buckets of eight
+pixels each. **Neither population interpolates.** The interpolator does not produce a per-pixel coordinate in
+either draw, so the band's flatness is not a band-state problem — the earlier "move to M6.2" reading was an
+artefact of the same weak criterion.
+
+### The two worlds that remain, and one count separates them
+
+23.3 % is very close to a quarter, and the panel's own read of the band was **speckle**, not a band of one
+colour. A per-row count of `0xff40ff00` decides it:
+
+- **about fifteen in every row** -> the odd value is scattered: a **dither**, and the panel agrees;
+- **64 in some rows and 0 in others** -> a **step**, i.e. a property of the geometry.
+
+A count criterion needs its content check (§7.162), so the count must be printed beside the row's three
+columns, not instead of them.
