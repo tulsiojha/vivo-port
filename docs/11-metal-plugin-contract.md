@@ -13120,3 +13120,59 @@ the reader was never the wrong instruction. Byte-identical results at `l[8]` and
 **empty** varying storage looks like, and §7.171's conclusion ("`OFF` has no effect") is therefore not
 established — the observation stands, the attribution does not. `bary.f` (`ir3-cat2.xml:177`) is not the
 a3xx varying read and was rejected at zero boot cost.
+
+## §7.173 b631: the order changes and nothing moves — the register axis of M6.1 is closed
+
+### What the boot measured
+
+863,487 B, `PANIC 0`, one session. The order witness fired on both halves and proves the relocation
+reached the stream: `PC_PRIM_VTX_CNTL=0x242 at w=57`, `b631 VPC BLOCK at w=84` — the VPC state is 27
+dwords **after** the stride now, which is fd3's order and was not this driver's. The band's packet is the
+full 10 dwords with the reference's values (`ATTR 0x10001002 PACK 0x00020200`), and the non-band path still
+emits its 2-dword packet (`ATTR 0x10001000 PACK 0x00000000`), so the control draws moved with it exactly as
+designed.
+
+Every measured number is b630's:
+
+| | b630 | b631 |
+|---|---|---|
+| `control: fences 3/4, want` | 1 | **1** |
+| `control: fences 0/4, want` | 10 | **10** |
+| `NO SURFACE VERDICT` | 11 | **11** |
+| control page `changed` | 0/4096 | **0/4096** |
+| `control DISTINCT` | 4 | **4** |
+| `r0 / rm` | `ff400000 ff400000 ff40ff00` | **identical** |
+| `b623 SET COMPLETE` | 6 | **6** |
+
+**The order is not the axis.** The varying path is now complete, at the reference's values, in the
+reference's order, and it still deadlocks at the same submission.
+
+### The two hypotheses that died at zero cost while writing this
+
+- **`SP_SP_CTRL_REG.BINNING`** (bit 19) would have explained everything: `fd3_program.c:255` sets it during
+  the binning pass, `:326` skips the varying setup there, `fd3_emit.c:615` skips `STRIDE_IN_VPC` and `:714`
+  skips the fragment emit. An SP that believes it is binning never consumes a varying, so a declaration
+  would deadlock and a zero `TOTALATTR` would not. The driver writes `0x22c0` as
+  `(1U << 16) | (1U << 18) | (1U << 20)` = RESOLVE, CONSTMODE, SLEEPMODE(1). **Bit 19 is clear.**
+- **`bary.f`** as the varying read: refuted in §7.172.
+
+### What the register axis being closed actually means
+
+Every register `fd3_program_emit` writes is written here, at the reference's values, in the reference's
+order. Six boots (b623, b627, b628, b629, b630, b631) have varied every field that could plausibly matter
+and the outcome has not moved by one byte. **No further register change can answer this**, and a seventh
+one would be a boot spent to re-measure b623.
+
+The remaining explanations are structural, and they are not state:
+
+1. **The binning pass.** `fd3_gmem.c:944` emits it only when `use_hw_binning(batch)` (`:131`) is true, which
+   §7.156 established is false at `nbins <= 2` — so fd3's own path for a single small target is the direct
+   one this driver already emulates. Adopting binning means raising the target count, which changes what is
+   being drawn, not just how.
+2. **Varying storage that this driver has never allocated.** The VPC delivers varyings into local memory
+   sized by `VPC_ATTR.LMSIZE`, and this driver sets it to the reference's 1 — but *allocating* that storage
+   is a render-pass property, and a3xx has no `VPC_VARYING_LM_TRANSFER_CNTL` (searched: absent from
+   `a3xx.xml`), so there is no register left to write for it.
+
+Both are larger than a field. **M6.1's existence question is therefore closed as far as state can take it**,
+and the ladder's next move is a decision about shape, not a register.
