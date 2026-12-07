@@ -12678,3 +12678,92 @@ colour. A per-row count of `0xff40ff00` decides it:
 
 A count criterion needs its content check (§7.162), so the count must be printed beside the row's three
 columns, not instead of them.
+
+## §7.167 b627: the declaration has a receiving half, and this driver has never written it
+
+Written before the flash. The change is one field on `SP_FS_CTRL_REG1`; the finding that produced it came out
+of the vendored references, not out of a boot, which is the point of §7.156's method.
+
+### The offset map, which the file had only in fragments
+
+`ref/mesa-22.3.6/a3xx.xml` puts the whole varying contract in one 10-dword window and one far-distant register:
+
+| offset | register | what it declares |
+|---|---|---|
+| `0x2280` | `VPC_ATTR` | `TOTALATTR` 0:8, `PSIZE` 9, `THRDASSIGN` 12:27, `LMSIZE` 28:31 |
+| `0x2281` | `VPC_PACK` | `NUMFPNONPOSVAR` 8:15, `NUMNONPOSVSVAR` 16:23 |
+| `0x2282..85` | `VPC_VARYING_INTERP[0..3]` | 2 bits per component: `SMOOTH` 0, `FLAT` 1, `ZERO` 2, `ONE` 3 |
+| `0x2286..89` | `VPC_VARYING_PS_REPL[0..3]` | point-sprite replacement |
+| `0x228a/b` | `VPC_VARY_CYLWRAP_ENABLE_0/1` | cylinder wrap |
+| `0x22c6` | `SP_VS_PARAM` | `POSREGID` 0:7, `PSIZEREGID` 8:15, `POS2DMODE` 16, `TOTALVSOUTVAR` **20:24** |
+| `0x22c7..ce` | `SP_VS_OUT[0..7]` | A and B in one dword: `A_REGID` 0:7, `A_HALF` 8, `A_COMPMASK` 9:12, `B_*` at 16/24/25 |
+| `0x22d0..d3` | `SP_VS_VPC_DST[0..3]` | four `OUTLOC`s per dword, 0:6 / 8:14 / 16:22 / 24:30 |
+| `0x22e1` | `SP_FS_CTRL_REG1` | `CONSTLENGTH` 0:9, `CONSTFOOTPRINT` 10:19, **`INITIALOUTSTANDING` 20:23**, `HALFPRECVAROFFSET` 24:30 |
+| `0x22e8/e9` | `SP_FS_FLAT_SHAD_MODE[0..1]` | one bit per scalar, `1` = flat |
+
+The four writes b603-b626 has been tuning are `0x22c7`, `0x22c6`, `0x22d0`, `0x22e8` — **the producer's half**.
+
+### The relation the reference states and this port never wrote down
+
+fd3 writes the component count into **four** registers from **one** variable, `fp->total_in`:
+
+- `VPC_ATTR_TOTALATTR(fp->total_in)` — `fd3_program.c:462`
+- `VPC_PACK_NUMFPNONPOSVAR/NUMNONPOSVSVAR(fp->total_in)` — `:466-467`
+- `stride_in_vpc = align(fp->total_in, 4) / 4`, floored at 2 — `fd3_emit.c:616-619`
+- **`SP_FS_CTRL_REG1_INITIALOUTSTANDING(fp->total_in)` — `:353-356`**
+
+b623 wrote the first three at 2 and the fourth at **0**, because this driver has never set bits 20:23 of
+`0x22e1`. All three of its sites (`:7817`, `:10739`, `:10856`) compute
+`CONSTLEN | CONSTFOOTPRINT << 10 | 63 << 24`, and a **drawing** submission emits none of them —
+`A306_D4_BIND_IN_DRAW` is 0, so `op2_c3_shader_bind` is skipped at `:12187` and the band's draw inherits the
+init stage's value. `INITIALOUTSTANDING` is 0 while `TOTALATTR` is 2.
+
+**The VPC is told to produce two components and the shader processor is told it is owed none.** That is the
+shape of `busy VPC,SP,HLSQ` with `fault 0` — a wait, never a rejection — and it is b350's fault on the other
+stage: there `SP_VS_CTRL_REG1.INITIALOUTSTANDING` was 0 while `VFD_CONTROL_0.TOTALATTRTOVS` said 1 (`:17719`).
+Same field, same handshake, the half this driver keeps forgetting.
+
+### Why not `TOTALVSOUTVAR` 2 — refuted at zero boot cost
+
+The tempting reading of b623 is "PARAM 0x0010FC00 is `TOTALVSOUTVAR` 1 where the set wanted 2". The reference
+refutes it: fd3 passes **`fp->varying_in`** to `TOTALVSOUTVAR` (`:276`) and **`fp->total_in`** to the other
+three. Two variables, two units — slots and components. b623's `1` is one slot, and the same submission's
+`VS_OUT0 0x00000600` is one A slot with `A_COMPMASK 3` = two components. **1 and 2 are consistent.** Only the
+component count was missing, and it is missing on the SP side.
+
+This is the class of error the port keeps paying for: §7.163 read "each value is plausible" as "the set is
+complete". The completeness test is not plausibility, it is *does every register the reference writes get
+written*. Here one did not.
+
+### The change, and its stated confound
+
+```
+SP_FS_CTRL_REG1 0x22e1 <- (CONSTLEN & 0x3ff) | (CONSTFOOTPRINT << 10)
+                          | (A306_D4_VAR_NCOMP << 20) | (63 << 24)      = 0x3F201404
+```
+
+emitted inside the `gOP2BandVar` block beside b623's four writes. **The confound:** the register is written
+whole, so `CONSTLEN`, `CONSTFOOTPRINT` and `HALFPRECVAROFFSET` also move from whatever the init stage left to
+the values the file's three other sites use. If b627 wedges, the next boot writes only bits 20:23
+(`0x00200000`) and isolates the field; the two boots together answer it.
+
+### Predictions, written before the flash
+
+- **`receiver_closed`** — no `control: fences 3/4`, the declaration still emitted (6 `SET COMPLETE`), the band
+  still drew, control page `changed` > 0. **The handshake was the missing half**, and the question becomes what
+  the varying *contains* — §7.166's corrected `mid != left` criterion, now on a population that arrives.
+- **`wedged`** — same 3/4 signature. The SP-side count is not the wedge either; **both halves of the
+  declaration are then exonerated** and what remains is structural: a render-pass submission cannot carry a
+  varying without the binning pass. That is the next rung, not the next field.
+- **`receiver_closed_but_empty`** — drained, `changed 0/4096`. A different fault.
+- **`no_reach`** — no wedge but the declaration never ran. "Absent" and "never got there" are different things.
+
+### The instrument error this build had to fix first
+
+`tools/mkimages.sh`'s `BASE_CMDLINE` carries `op2_gpu=1` and **no `op2gt=1`**. Built plainly, b627's image
+passed every string check except the ones that matter and would have booted with no band at all — the exact
+trap `out/cmdline-good.txt` exists to prevent. The image was rebuilt with `CMDLINE="$(cat out/cmdline-good.txt)"`
+(255/255 bytes) and the runner's preflight now refuses any image without `op2gt=1` **and** `op2_gpu=2047` **and**
+`metal=2`, so a default build cannot be flashed by accident.
+
+Image `out/b627-b1.img`, sha256 `b65a173d…ba02d5`. Runner `tools/b627-run.sh`.
