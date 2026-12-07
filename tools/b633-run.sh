@@ -265,7 +265,14 @@ SZ=$(wc -c < "$L" 2>/dev/null || echo 0)
 # A capture has to carry something before its contents can be a claim about the
 # image, so this is checked FIRST and refuses on its own token.
 CAPTURE_MIN=64
-P=$(grep -ac 'OP2 PANIC' "$L" 2>/dev/null || echo 0)
+# NOT `grep -c ... || echo 0`. `grep -c` prints "0" AND exits 1 when there are no
+# matches, so the fallback fires on the ordinary no-panic path and P becomes
+# "0\n0". `(( P > 0 ))` is then a syntax error, which returns non-zero and makes
+# the branch fall through -- so a panicking boot would have been reported as
+# whatever the next branch said. It never bit because P should be 0 there, but
+# the branch was skipped for the wrong reason and the harness printed an error.
+# A command substitution's EXIT STATUS is part of its VALUE.
+P=$(grep -ac 'OP2 PANIC' "$L" 2>/dev/null); P=${P:-0}
 DESCN=$(grep -ac 'b633 DESCRIPTOR page C' "$L")
 BANDN=$(grep -ac 'b633 BAND ' "$L")
 BAND=$(grep -ac 'b623 band ' "$L")

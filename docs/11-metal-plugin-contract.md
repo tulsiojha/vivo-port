@@ -13746,3 +13746,70 @@ absence of the string had two causes that the check could not tell apart.** Cove
 Nothing about pitch 5120, PITCHALIGN 0, or the padding instrument. The page, the descriptor and the
 predictions in §7.178 stand unchanged and untested. The device needs to be powered and re-enumerated before
 this boot can be read; until then the image is on the phone and unmeasured.
+
+## §7.181 — b633 r2: `pitch_5120`. The row stride is `TEX_CONST_2.PITCH`, and PITCH is now separated
+
+**`VERDICT: pitch_5120`.** 872,869 B, one session, `PANIC 0`, console alive at the end. 331 control
+submissions retired, `fences 3/4` 0, `fences 0/4` 0, `NO SURFACE VERDICT` 0, `changed 4096/4096`.
+
+| probe | uv | texel | observed | offset a correct fetch must have used |
+|---|---|---|---|---|
+| 1 | 0.15 | (9,0) | `0xff800009` | 36 — the same under **every** stride |
+| 2 | 0.55 | (35,2) | `0xff800223` | 10380 = 2·5120 + 35·4 |
+| 3 | 0.85 | (54,3) | `0xff800336` | 15576 = 3·5120 + 54·4 |
+
+### Why this is not the same answer wearing a new boot
+
+Three separations, and the third is the one b632 could not make:
+
+1. **The padding was never read.** `grep -c 0xff81` over the whole log is **0**. Under a 256-byte stride,
+   probes 2 and 3 address 652 and 984 — both inside row 0's padding — and the padding is an offset encoder,
+   so those rows would have carried `0xff8100a3` and `0xff8100f6`. Neither appears anywhere.
+2. **The y coordinate requires the stride.** `0xff800336` is texel (54,3). Byte 3·5120 + 54·4 = 15576 can
+   only hold that texel if the TP walked 5120-byte rows; at 256 it would have read byte 984, which is
+   padding. And y = 3 needs `v · 4` with `HEIGHT 4`, so HEIGHT is confirmed at a second value as well.
+3. **The attribution, which is what the verdict now rests on.** 56 of 56 rows matched the prediction of
+   **their own** band draw, checked by the runner and spot-checked by hand: in the probe-3 rep, layer B
+   (1242×256, probe 1) carries `0xff800009` in rows 0–192 and layer A (1242×512, probe 3) carries
+   `0xff800336` in rows 256–448. A set match cannot tell that from the same three dwords in the wrong
+   order; this one can.
+
+**The confound in §7.178 is therefore broken, and this is the first boot in the project that breaks it.**
+Every earlier texture had `PITCH == WIDTH × 4`, so "the TP decodes PITCH" was an untested claim; b633's page
+is 64 wide at pitch 5120, the two hypotheses predict different addresses, and the TP used 5120.
+
+**`PITCHALIGN 0` is harmless here**, and this is the first boot to carry 0 — b632 derived 4 from its pitch.
+The field could not have expressed 5120 anyway (`log2(320) = 8.32`), so the reading in §7.178 is now a
+measurement: for a single-level LINEAR texture the field does nothing, and the client's own bytesPerRow can
+be described as it stands.
+
+### r1 was a capture failure, not an image fault — and it is the flaky-boot pattern again
+
+r1 flashed `OKAY` and then the phone did not enumerate: 0 bytes, no port, no fastboot entry, nothing in the
+USB tree for 200 s and again minutes later (§7.180). r2 was `SKIP_FLASH=1` — **the same image, never
+rewritten** — and it booted and ran the full 240 s.
+
+So the image was correct throughout and r1 measured the harness, not the part. This is the third instance of
+the pattern already in the notes as *flaky boots are warm-reset poisoning*: a boot that follows a session
+ending in a wedged GPU draw can die before the console comes up. The discriminator that would have saved the
+round is the one now in the runner — `no_capture`, checked before anything is claimed about the image.
+
+### One defect in the harness itself, found by reading its own stderr
+
+`P=$(grep -ac 'OP2 PANIC' "$L" 2>/dev/null || echo 0)` — `grep -c` prints `0` **and exits 1** when there are
+no matches, so the fallback fired on the ordinary no-panic path and `P` became `"0\n0"`. `(( P > 0 ))` was
+then a syntax error, which returns non-zero, so the `panicked` branch **fell through** to the next test. It
+never produced a wrong verdict here because `P` should be 0 on that path — but the branch was skipped for the
+wrong reason, and a boot that really had panicked would have reached the next `elif` on the same error. Fixed
+to `P=$(...); P=${P:-0}`. **A command substitution's exit status is part of its value.**
+
+### What is closed, and what the next boot asks
+
+**Closed:** `TEX_CONST_1.WIDTH`, `.HEIGHT` and `TEX_CONST_2.PITCH` are all decoded, each at two distinct
+values, with PITCH separated from `4 × WIDTH`. `PITCHALIGN` at 0 is inert for this descriptor. The descriptor
+is understood well enough to describe the client's surface.
+
+**Next:** point `mb[0]` at the client's real IOSurface — 1242×2208 at pitch 5120, `WIDTH 1242`,
+`HEIGHT 2208` — and the sampler becomes the read primitive for the client's frame. The UV is still a
+constant per draw, so this samples one texel of the client's frame; compositing the whole thing still needs
+the varying, which is M6.1 and is parked (§7.175).
