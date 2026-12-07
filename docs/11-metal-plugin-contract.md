@@ -12905,3 +12905,58 @@ b629 was built and flashed; its first boot died in 167 bytes (USB init, two bus 
 recorded as not-evidence. **Three of the last four boots have now died early with the port gone, and each
 followed a boot that ended with a wedged GPU draw** — a warm reset may not clear the GPU's ring state, so one
 wedged boot may poison the next. The next runs should follow a **cold** boot rather than a fastboot reboot.
+
+## §7.170 b629: the export register is irrelevant — the declaration axis is exhausted
+
+One immediate, `SP_VS_OUT[0].A_REGID 0 -> 4`, with the declaration otherwise byte-identical to b628. The log
+confirms the value reached the stream (`VS_OUT0 0x00000604`, `PARAM 0x0020fc00`) and every measured number is
+b626/b627's: 12 band draws, 6 `SET COMPLETE`, `fences 3/4` = 1 draw, `fences 0/4` = 10, `NO SURFACE` = 11,
+`changed 0/4096`, `DISTINCT` 4, the same `r0 / rm`.
+
+So r1 wedges exactly as r0 did, and the argument b611 used to go back to r0 — that r1 is unwritten — is now
+moot either way: **whether the exported register holds the clip position or the fetched attribute makes no
+difference to the stall.**
+
+### What the four nulls together say
+
+| boot | varied | result |
+|---|---|---|
+| b623 | the producer's four registers, at fd3's values | wedge |
+| b627 | `SP_FS_CTRL_REG1.INITIALOUTSTANDING` (never written before) | wedge |
+| b628 | `SP_VS_PARAM.TOTALVSOUTVAR` 1 → 2 | wedge |
+| b629 | `SP_VS_OUT[0].A_REGID` 0 → 4 | wedge |
+
+Every register fd3 writes for a varying has now been either varied or written, and none of them removes the
+stall. **The declaration axis is exhausted by direct measurement, not by argument.** Any further poke at a
+value in that set is now blind, which is why b630 changes the instrument instead.
+
+### One logical hole this closes
+
+The 10 control draws at `fences 0/4` are **not evidence about the declaration**. They run in the same pipe
+*after* the declaring draw has already wedged it, so they cannot retire whatever their state says. Only the
+first declaring submission — `start=8002 w=173`, `RPTR=8175`, `fences 3/4` — carries information. Any future
+verdict that counts the `0/4` population as "draws that inherited the declaration and stalled" is counting
+draws that were already dead.
+
+### And the flakiness hypothesis held
+
+b625 r1, b628 r1 and b629 r1 all died early with the port gone, and each followed a boot that ended with a
+wedged GPU draw. b629's re-run, taken after a **cold** start, ran the full 240 s. That is one observation, not
+a proof, but it is consistent: a warm reset does not clear the GPU's ring state, so a wedged boot can poison
+the next one. **Cold-start between experiments.**
+
+### b630: the instrument, because four nulls say the axis is closed
+
+Every content claim since b624 — "`l[0]` is per-draw state", "the slot is not the explanation", "neither
+population interpolates" — is a reading of `ldlv`. b625 left one branch explicitly open: *either the `ldlv`
+OFF field is inert, or slots 0 and 8 hold the same data.* It was never closed, and the declaration axis is
+now exhausted, so it is the next thing that can still change the picture.
+
+`kIr3FsVarCol[0]`: `0x02C00010 -> 0x02C00040`, i.e. `ldlv.f32 r0.xy, l[8], 2` → `l[32]`. OFF is bits 1:13, so
+`l[8]` is `0x10` and `l[32]` is `0x40`. One immediate, in a constant array, no code shape change.
+
+- **the histogram changes** → OFF addresses local memory, the reader is sound, and every slot reading since
+  b624 stands. The declaration is still the wedge and b630 does not touch it.
+- **the histogram is byte-identical** → OFF is inert, b618's derived encoding is not addressing local memory,
+  and **every slot reading since b624 measured one fixed location.** The content half of b624/b625/b626 would
+  have to be retracted.
