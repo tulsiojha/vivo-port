@@ -12591,3 +12591,54 @@ So before any work on the interpolator, one immediate settles it: **read `l[8]` 
 program shape, same five instructions, same state. If `l[8]` ramps, the varying was always being interpolated
 and the last seven boots were reading the wrong address — which is the b602 trap in its general form: an
 instrument that reports faithfully on a subject that is not the one under test.
+
+## §7.165 b625: `l[8]` changes nothing — and the same program gives four values in one draw and one in another
+
+b625 changed one immediate: `kIr3FsVarCol`'s `ldlv` offset from `l[0]` to `l[8]`, the slot
+`SP_VS_VPC_DST` actually names. Same five instructions, same length, same registers, same state. Verified in
+the packaged image: exactly one `0x02C00010, 0xC7C20000` pair, zero `0x02C00000, 0xC7C20000` pairs.
+
+The first boot dropped off the bus at ~11.5 s with no panic (94,504 B, ends at `timer tick: 6500`). The
+second boot, same image, ran the full 240 s (785,407 B, 12 band draws, 306 control draws retired). **So the
+reset is not reproducible and it is not evidence about the slot** — it is a null about one boot.
+
+### The measurement is identical, to the byte
+
+```
+b624 (l[0])  row 256  left 0xff400000 mid 0xff400000 right 0xff40ff00
+b625 (l[8])  row 256  left 0xff400000 mid 0xff400000 right 0xff40ff00
+             rows 320/384/448: 0xff400000 at all three columns, both boots
+```
+
+And the control histogram is the same distribution in both:
+
+| boot | distinct | buckets |
+|---|---|---|
+| b624 | 4 | `0xff400000 x3090 0xff40ff00 x923 0xff401d00 x8 0xff400100 x8 other 67` |
+| b625 | 4 | `0xff400000 x3031 0xff40ff00 x964 0xff401d00 x8 0xff400100 x8 other 85` |
+
+So **the slot is not the explanation.** Two causes survive and this boot does not separate them:
+
+1. the `ldlv` OFF field is inert — the encoding derived in b618 is wrong, and every slot reads the same
+   place;
+2. slots 0 and 8 genuinely hold the same data in this configuration.
+
+### What the null did expose, and it is worth more than the slot question
+
+**In the same boot, with the same program, the ladder's 64x64 control draw produces four distinct values and
+the band produces one.** Every dword in both carries R = 0x40, so it is `kIr3FsVarCol` running in both —
+the program is not the difference. The difference is the draw.
+
+That is the first within-capture differential this project has had on the varying: the machinery is not
+uniformly dead, it produces values in one draw and the empty value in another. So "the VPC does not
+interpolate" (§7.164) is too broad — it does something in the control draw.
+
+### Next instrument: the same three columns on the population that varies
+
+The control draw's target is 64x64 at a 64-dword pitch, so "left, middle, right" is `x = 0, 32, 63` of its
+own row. Printing those three dwords beside the histogram asks the question §7.164 could not:
+
+- **G ramps across the box** -> interpolation works, and the band's flatness is a property of the **band
+  draw's state**, not of the interpolator. That moves the work to M6.2, which is where it belongs;
+- **G is bimodal across the box** -> the four values are not an interpolation, and the interpolator question
+  is real at the only population that produces values at all.
