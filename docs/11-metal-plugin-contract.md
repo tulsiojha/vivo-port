@@ -11780,3 +11780,732 @@ configuration) and only that one dword changed, the band's control page will hol
 distinct dword** — a gradient or a split — because the UV then comes from the pixel's own position.
 A single distinct value means l[0] is empty, the position is not delivered there, and the VSC
 hypothesis above is the next rung.
+
+---
+
+## §7.155 The verdict harness must emit exactly one token, and a checker must know what its input can bear
+
+b618's harness was written the way all the others were: a chain of `if`/`elif`, each branch printing a
+sentence in prose. Proving it exclusive meant reading the printed text, and the reading was wrong —
+`flat_notlanded` counted **two** branches. The cause was not a logic fault: the `DIST == 1` outcome
+*contains* a qualifier ("BUT THE BAND DID NOT LAND"), nested inside the branch rather than as a sibling,
+so a checker that counts labels counts the parent and the qualifier.
+
+That is an ambiguity in the *instrument*, and it is the same family as b600's map: **a checker that
+counts lines is answering a different question from the one the harness is answering.** The fix is not
+prose. Each outcome now prints exactly one `VERDICT: <token>` line, and the token is what is counted.
+
+Two properties then had to be separated, because only one of them is true of every input:
+
+- **EXCLUSIVITY** — one verdict per log. True of any log whatsoever. This is the property that makes a
+  reading reproducible instead of a judgement call.
+- **DISTINCTNESS** — every token differs. This is a property of a **coverage set**: a synthetic set
+  built to reach every outcome. Real logs are not a coverage set. Two real captures (b616, b617) both
+  reading `wrong_image` is the *correct* answer; demanding distinctness of them reports a fault that is
+  not there. `tools/verdict-exclusive.sh` asserts the first always and the second only under `--cover`.
+
+**A check that cannot fail is not a check**, so the checker is proved in three directions, not two:
+
+| direction | input | required |
+|---|---|---|
+| coverage | 8 synthetic fixtures, one per outcome | 8/8 exclusive, 8 distinct |
+| refusal | `/tmp/b616-live.log`, `/tmp/b617-live.log` | both `wrong_image`, and the harness prints *why* |
+| negative control | a deliberately ambiguous two-label harness | **FAIL** |
+
+The third one is the one that is usually skipped. Without it, "PASS" means only that the checker ran.
+
+The slice that makes this possible is `"=== the facts, measured from the log ==="` onward — the harness
+proper — with `$L` and `$MARK` supplied from outside. **`$MARK` must be supplied**: leaving it unbound
+makes `grep -F ""` match everything and every log look like the right image, which is how an earlier
+version of this proof reported a b616 log as "THE DECLARING DRAW RETIRED".
+
+## §7.156 The VSC destination is the binning pass's, not a varying's — the hypothesis in §7.154 is falsified
+
+§7.154 recorded, as a hypothesis, that *"a varying is also STORED … an attribute needs a destination,
+and the destination is unconfigured."* Reading the reference properly falsifies it at zero boot cost.
+
+`fd3_gmem.c:1007` gates the whole VSC consumption on `use_hw_binning(batch)`, and that is:
+
+```c
+return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) > 2);
+```
+
+so with **≤ 2 bins** — or with scissor optimization active, which returns false at line 149 — fd3 takes
+the `else` branch: `PC_VSTREAM_CONTROL` 0, `CP_SET_BIN_DATA` **not emitted**, no `BIN_DATA_ADDR`, no
+`BIN_SIZE_ADDR`, no VSC pipe read at all. And that path renders varyings correctly. Therefore:
+
+- **VSC is where the BINNING PASS puts the VS output it hoisted, so the render pass need not re-run the
+  VS per bin.** It is an optimization's storage, not the place a varying lives.
+- **"No VSC ⇒ no varying" does not follow.** The render pass can interpolate a declared varying with
+  every VSC register untouched.
+- The §7.154 wedge story — *a write into an unconfigured destination is what a wait looks like* — is
+  therefore **not** the explanation of the `TOTALVSOUTVAR` 1 stall. It was a coherent story, and
+  coherence is what made it worth writing down as a hypothesis; it is not evidence.
+
+What survives is the cheaper question, which is the one b618 asks, and its priority is now higher
+rather than lower: if a varying needs no external destination, then the interpolated position that
+every draw already produces is the most likely thing to be readable in the FS's local memory.
+
+Two corrections to the reference inventory itself, both found while checking this:
+`ref/fd3/` is where the C sources are (`ref/mesa-22.3.6/` holds only the XMLs), and four of the eight
+files in `ref/fd3/` are 14-byte `404: Not Found` stubs — `adreno_common.xml`,
+`freedreno_ringbuffer.c`, `freedreno_ringbuffer.h`, `msm_ringbuffer.c`. The three that matter are
+`fd3_program.c` 17,250 B, `fd3_emit.c` 33,180 B, `fd3_gmem.c` 36,974 B; the byte counts recorded at
+§7.153 (18,024 / 38,265 / 41,947) are wrong, so a later reader comparing sizes would suspect
+corruption where there is none.
+
+### §7.155a The gate the harness was missing, found by reading the code instead of the result
+
+Writing the exclusivity proof forced a read of `op2_c3_fs_select()`, and that read found a hole the
+harness had carried since it was written: **`kIr3FsPosTex` is reached only if the plugin's declared name
+resolves to index 1.** `gOP2FsProg` defaults to 0, so an unresolved name leaves the boot running
+`kIr3MovOne` — a constant, which reads **flat by construction**. b618's `flat_landed` branch would have
+said *"l[0] is NOT the pixel coordinate"* in that case, which is a fact about program 0, not about l[0].
+
+This is RULES' oldest failure — *a check must tell "the feature is absent" from "the boot never got
+there"* — and it was live in the harness that was about to be used. `op2_c3_fs_declare()` does print
+`b554 DECLARE "%s" -> prog %d`, so the discriminator already existed in the log; nothing was checking it.
+A ninth outcome, `prog_not_selected`, now gates every conclusion about the page.
+
+**And the gate's own value is known before the boot:** both b616 and b617 print
+`b554 DECLARE "ca_uber_fragment_lp0_cp0_fo1" -> prog 1, 0 draw(s) before this name`. So it reads 1 on
+this exact configuration, which is what makes a `prog_not_selected` verdict on b618 informative rather
+than noise — a gate whose expected value is unknown cannot distinguish a real anomaly from its own
+misfire.
+
+Fixture set is now 9, and the proof is 9/9 exclusive, 9 distinct, plus the two refusal logs and the
+ambiguous-harness negative control.
+
+---
+
+## §7.157 b618: the program ran, the pipe did not stall, and neither witness can see it
+
+b618 booted. `8c9bfeec…`, 256-byte CMDLINE with `op2gt=1`, preflight passed standalone and refused b617.
+The facts, all measured:
+
+| fact | value | what it settles |
+|---|---|---|
+| `PANIC` | 0 | no shape fault |
+| `b618 band draws` | 14 (7 frames) | the band path ran |
+| `b603 VAR` lines | **0** | nothing declared — the round's premise held |
+| `fences 3/4` | **0** | **no wedge** — the b615 stall is absent |
+| band `landed 4 / 0` | **14 / 0** | every band draw retired |
+| control retires | 332 | the control path ran |
+| `FS program selected` | **prog 1** | the gate of §7.155a passed |
+| `b552 FS PROG instr0` | **`02c00000 c7c20004`** | the new program is in place — `ldlv r1.xy, l[0], 2` |
+
+**The positive result is real and it is the first of its kind: reading `l[0]` with nothing declared does
+not stall the pipe.** b615/b616/b617 all wedged at the draw carrying the declaration, with
+`fences 3/4` and `landed 0`. b618 retires 14/14 with `fences 3/4` 0. So `ldlv` into the fragment stage's
+local memory is not itself the wedge, and the wedge is specific to declaring an output.
+
+**The negative result is that the round's criterion was blind.** The harness printed `flat_landed`:
+*"THE CONTROL PAGE HOLDS ONE DISTINCT DWORD — l[0] is NOT the pixel coordinate in a usable form."*
+That conclusion is not supported, and the reason is in the logs already on disk.
+
+### The criterion has been reading a constant since b582
+
+The control page's value across every capture that carries the histogram:
+
+| builds | control page | note |
+|---|---|---|
+| b564–b566 | `0x80808080` | FS wrote 0.5 in all four channels |
+| b567–b570, b573–b581 | `0xffff00ff` | the FS program's later instructions changed |
+| b571 | `0xaa1303e0` | a deliberate test pattern |
+| b572 | `0xdeadbeef` | a deliberate test pattern |
+| **b582 – b618** | **`0xff04ffff`** | **12 of 13 captures** |
+
+So the page *is* sensitive to the FS in general — it tracked a 0.5 output to `0x80808080`, and it carried
+two hand-placed patterns. But from **b582** it has read `0xff04ffff` in every capture, including:
+
+- b598, where `c0.z` was moved to reach a colour channel,
+- b604, with no varying wiring at all,
+- **b614 and b617, whose FS program provably wrote 0.5 to r0.xyzw** (`instr0 3f000000 20444000`),
+- **b618, whose FS program reads `l[0]` and samples** (`instr0 02c00000 c7c20004`).
+
+A program that writes a constant and a program that samples a texture cannot both produce `0xff04ffff`
+unless something between the FS and the page dominates the value. **So the distinct-dword count on this
+page has not been a measurement of the FS since b582.** The single exception, b606/b607 at `0xffff00ff`,
+is the pair whose added code panicked — a third state, not a counterexample.
+
+The band page is no better for this question: b618 reads `first 0xff78ffff changed 4096`, **byte-identical
+to b614**. It *is* FS-sensitive when the experiment is aimed at it (b599/b600 `0xffffffff`, b601/b602
+`0xbfd589e6` — the alpha experiments moved it), but for b618 it did not move, and its red channel is the
+arm TAG written from `gOP2ArmN` (§7.135), not a sampled texel.
+
+**This is M3's lesson again, one layer out.** §7.129: *"nz never measured the band; the EXTENT did."*
+Here: *the distinct-count never measured the FS; a constant did.* The criterion `distinct > 1` is
+satisfied by a page that holds any single value — **including one that no longer depends on the program
+under test** — so it cannot fail when the instrument dies. A criterion whose failure mode is
+indistinguishable from its success is not a criterion.
+
+### What b618 therefore establishes, and what it does not
+
+- **Establishes:** `ldlv r1.xy, l[0], 2` is a legal, non-wedging instruction in this pipeline with
+  `TOTALVSOUTVAR` 0; the band path runs it 14/14; no declaration is needed to reach it.
+- **Does not establish:** anything about the *contents* of `l[0]`. The prediction registered in
+  `tools/b618-run.sh` and in §7.154 — *"more than one distinct dword"* — **failed**, but it failed
+  against a witness that cannot move, so the failure is a fact about the witness, not about `l[0]`.
+
+### The next boot is differential, not absolute
+
+The absolute criterion is dead. What survives is a comparison the dead page cannot fake: **make a change
+that must move the page if `l[0]` is live, and ask whether the page MOVES**, rather than asking what
+value it holds.
+
+`c0.x`/`c0.y` are the UV scale, currently 1/w and 1/h. Setting them to 1.0 makes the UV the coordinate
+itself. If `l[0]` carries a live per-fragment coordinate, the UV changes and the sampled texel changes —
+the page moves. If `l[0]` is empty, the UV stays 0 and the page is bit-identical.
+
+**And the boot is its own positive control:** a page that cannot move for a known UV change is a blind
+witness and must be fixed before any further question is asked; a page that moves has answered the
+question and validated itself in the same capture. That is one constant, no program change, no new
+call — the shape rule of §7.149 is not touched.
+
+### §7.157a Two near-misses found while checking that verdict
+
+**1. `prog 0` is a literal, not a reading.** The control line ends
+`ARM where %u prog %u` in the `gOP2FsArm` branch but
+`ARM where 99 prog 0` — **a hardcoded string** — in the else branch. b618's line is the else branch, so
+`prog 0` says only "this was not an arm". For one step it looked like the control draw had run program 0
+while the DECLARE said 1, which would have explained the flat page as *the wrong program ran* and made
+the whole `page_blind` reading a misattribution. **A rendered number in a log is not a variable until
+its print site is read** — the same family as b561's format-string grep and b613's marker check.
+
+**2. The two lines the verdict compares are not the same draw.** The histogram is gated on
+`gOP2DrawSeen < 10U` (line 21590) and therefore describes an **early** draw; the
+`control into the driver's own page …` line prints on **every** draw. The runner takes `tail -1` of each
+independently, so it compares an early histogram against a late control line. In b618 those disagree on
+the page's first dword — `first 0xff78ffff` from the last control line, `0xff04ffff x4096` from the last
+histogram — and the disagreement is an artefact of the gating, not a property of the page.
+
+**A comparison of two `tail -1`s is only a comparison if both lines are emitted once per event.** The
+fix, for the next harness: print the histogram on the same draws as the control line (or print the
+histogram's own draw index and compare only matching indices). Until then, the *across-builds* comparison
+in §7.157 is still valid — every capture's histogram is the same early draw — but the *within-boot*
+comparison of histogram against control line is not.
+
+This also means the page is not frozen within a boot: it reads `0xff04ffff` at an early draw and
+`0xff78ffff` at a later one. What froze at b582 is the **early** draw's value, and that is the one the
+criterion has been reading.
+
+---
+
+## §7.158 b618 did not measure l[0] — the page printed the arm constant's own prediction
+
+§7.157 concluded that b618's control page was **blind**, on the evidence that it read `0xff04ffff` in
+12 of 13 captures including builds whose fragment programs provably differed. That conclusion was also
+wrong, and the log had been printing the refutation next to the measurement the whole time:
+
+```
+b584 C arm 120 off 0 c0z 0x3ef10000 expect 0xff78ffff -- the RED byte is the arm
+```
+
+`b618`'s band page read **`0xff78ffff`**. The log predicted exactly that dword, from the arm constant,
+before the draw. `0x3ef10000` is `0.470703125`, which is `0x78` after the unorm conversion, and the four
+bytes of `0xff78ffff` are `r0 = (1, 1, c0.z, c1.x)` — which is `kIr3FsProbe`, byte for byte.
+
+**There is exactly one program in the tree that computes `(1, 1, c0.z, c1.x)`: `kIr3FsProbe`.** And it is
+written to the same page the selected program is written to:
+
+```c
+/* op2_gpu8916_draw_arm, :22078 */
+const bool wantProbe = true;
+const uint32_t wantProg = wantProbe ? 1U : 0U;
+...
+const uint32_t *prog = (wantProg == 0U) ? kIr3SamTex : kIr3FsProbe;
+memcpy(gOP2ShaderFsVirt, prog, A306_INSTRLEN * 8U);
+```
+
+with the b582 comment directly above it explaining why it is a constant: *"here it must be a CONSTANT or a
+stale reading could be the program instead of the constant block."* That was right for b582 and it was
+never restored. **b618 therefore ran `kIr3FsProbe` for the thirty-seventh time and its `ldlv r1.xy, l[0], 2`
+never mattered.**
+
+This is b604's defect class exactly — a term that was correct for one experiment and outlived it. The
+project has now paid for it twice.
+
+### What this does to §7.157
+
+§7.157 said the witness was blind. It was not. The page was reading **a real value, and a value the log
+itself had predicted**. The fault was *which program ran*, not whether the page works. The distinction
+matters: "the instrument is dead" and "the instrument is measuring the wrong subject" have different next
+moves, and §7.157 would have spent the next boot rebuilding a page that was never broken.
+
+Both readings failed for the same reason, and it is worth naming: **neither round had a positive control
+for the witness.** b618 asked whether the page moved when the program changed, but never established that
+the page *could* move for a program whose output it knew. A witness that has never been shown to respond
+cannot have its flat reading believed, in either direction.
+
+### The rule this adds
+
+**When the log already contains a prediction, compare the measurement against it before inventing a new
+explanation.** `expect 0xff78ffff` was printed on every capture of every build since b598. The measurement
+matched it exactly and nobody read the two side by side — the harness grepped `control histogram` and
+`b587 M3 surface` and never looked at the line that says what those should hold. A prediction that is
+already in the log is the cheapest possible check and this project skipped it for 36 builds.
+
+### b619: the positive control, pre-registered
+
+The next question is not about `l[0]`. It is: **does a program's `r0` reach the page at all?** One program
+with four distinct immediates answers it and cannot be confused with the probe, a sampler, or any
+constant:
+
+| instr | source | byte | note |
+|---|---|---|---|
+| 0 | `mov r0.x, 0.25` | `0x40` | 63.75, exact |
+| 1 | `mov r0.y, 0.50` | `0x80` | 127.5, exact |
+| 2 | `mov r0.z, 0.75` | `0xbf` | 191.25, exact |
+| 3 | `mov r0.w, 1.00` | `0xff` | 255, exact |
+| 4 | `end` | | |
+
+The page must read **`0xffbf8040`**, a value that appears in no capture this project holds (checked against
+every `/tmp/b5*-live.log` and `/tmp/b6*-live.log`, not assumed). Three outcomes, three different worlds:
+
+- **`0xffbf8040`** — all four bytes: the program ran from instruction 0 and its `r0` reaches the page. The
+  witness is alive, b618's flat reading was the probe, and the `l[0]` question is **unanswered rather than
+  answered negatively**.
+- **`0xffbf????`** — high half only: the fetch enters at instruction 2. b546/b551 claimed this and b396
+  argued against it (a four-mov program at the FS page's offset 0 produced `0xffffffff`, which entry at 2
+  could not). b619 is the direct test, and if entry really is 2 then every program since b551 has been
+  running its last three instructions — including b618's `ldlv`, which sat at instruction 0.
+- **`0xff78ffff`** — unchanged: the probe is still winning, or the page the FS reads is not the page
+  `drawPrepare()` writes. The next rung is then the page identity (`fsObjStart = shaderPhys`, b543's
+  hard-code), not another program.
+
+One variable: the ten dwords. `OP2_FB_LAYER_B_VAR` 0, `gOP2BandTex` 1, no wiring, no declaration, same
+call count, same frame — §7.149's shape rule untouched. Image `7c70cab8…`, preflight proved both ways
+(b619 passes, b618 refused as *"its page read 0xff78ffff, which is the PROBE's output"*), verdict harness
+proved in three directions: 10 fixtures 10/10 exclusive and 10 distinct, real b618/b617 logs both refused,
+and a deliberately ambiguous harness still FAILS.
+
+---
+
+## §7.159 b619: the fragment program has been uncontrollable since b582, and the log said so in every boot
+
+b619 returned `probe_still_wins` — the third pre-registered world. Its gate passed
+(`b554 DECLARE "ca_uber_fragment_lp0_cp0_fo1" -> prog 1`) and the telltale was provably in the page at
+declare time (`b552 FS PROG ... instr0 3e800000 20444000` = `mov r0.x, 0.25`). Then the band's page read
+`0xff78ffff` on **all 14 draws**.
+
+### The mechanism, measured rather than argued
+
+Two lines, adjacent in time, same address:
+
+```
+b552 DEFERRED BIND ... prog 1 [ca_uber_fragment_lp0_cp0_fo1],
+     page virt 0xfffffff003446000 phys 0x91b45000
+b579 PROG at arm draw 2: FS page 0x91b45000 <- kIr3FsProbe, 1 write(s) so far.
+```
+
+The F5 arm block wrote `kIr3FsProbe` over the program the plugin had declared, on the first arm draw.
+`gOP2C3Prog` is assigned in **exactly one place** — that block (`:22140`) — and never by the declare, so it
+is 0 when the block runs, `wantProg` is 1, and `wantProg != gOP2C3Prog` is true on every boot. The write is
+not a leftover that fires sometimes; it is unconditional by construction.
+
+### What that means, and it is not about l[0]
+
+**Since b582 the fragment program has been uncontrollable.** Whatever the plugin declares, the arm block
+replaces it before the first draw. The evidence is in the captures, one line per boot, unread:
+
+| captures | `b579 PROG ... <- ` |
+|---|---|
+| b600 – b619, **21 of 21** | `kIr3FsProbe` |
+| `b579 REGIONS ... prog ` in b618, b619 | `PROBE`, 60/60 |
+
+b618 and b619 both measured the probe and reported it under another name. b618's `ldlv l[0]`, b619's four
+immediates — neither program ever ran.
+
+### This closes §7.157 and §7.158 as well, and they were both wrong in the same direction
+
+- §7.157 said the control page was **blind** because it read `0xff04ffff` in 12 of 13 captures. It was not
+  blind. `0xff04ffff` is `r0 = (1, 1, c0.z, c1.x)` with `c0.z = 4/255` — **the probe's own byte structure**,
+  which is why it was constant: the probe is a constant program and the control draw's `c0.z` is fixed.
+- §7.158 said the band page was the probe's output. That part was right, and it stopped one step short: it
+  attributed the probe to a *stale constant* rather than to an **unconditional writer**, so the fix it
+  proposed was to change the program, which the writer then overwrote again.
+- Both rounds failed for the reason RULES already names: **the log contained the refutation and it was
+  printed next to the measurement.** `b579 PROG ... <- kIr3FsProbe` has appeared in every capture since
+  b600. Nobody read it for 20 builds.
+
+### A new kind of evidence: reachability is checkable in the artifact, before a boot
+
+b620 changes `const bool wantProbe = true;` to `false`. That makes `wantProg` the compile-time constant 0,
+which equals `gOP2C3Prog` 0, so the guard is false — and because `gOP2C3Prog` is only ever assigned inside
+that guard, the compiler proves the whole branch unreachable and **deletes the `b579 PROG` string with it**.
+
+That was discovered by the preflight refusing the image: `b579 PROG at arm draw %u` is *absent from the
+string table of a build that still contains the source line*. It is the strongest form of the b616 lesson
+(a packet length proves a change ran) one step earlier in the chain: **a string's presence in the binary
+proves a branch is reachable, and its absence proves the compiler could not reach it — no boot required.**
+The preflight now refuses if that string is present, because its presence would mean the boolean did not
+reach the build.
+
+The live gate is therefore the neighbouring line, which prints straight from `gOP2C3Prog`:
+
+```
+b579 REGIONS arm 120 pair 1 prog PROBE ...     (b619, 60/60)
+b579 REGIONS arm 120 pair 1 prog DECLARED ...  (b620, required)
+```
+
+Its expected value in the previous build is known, which is what makes a `PROBE` reading on b620 an
+anomaly rather than noise.
+
+### b620: the pre-registration
+
+| band page first dword | world |
+|---|---|
+| `0xffbf8040` | the declared program ran and its `r0` reached the page — the fragment stage is controllable, and b618's flat page was the probe |
+| `0xff78ffff` | the guard did not take; something else places the probe |
+| `0xffbf????` | the fetch enters at instruction 2 — settles b546/b551 against b396, and every program since b551 ran its last three instructions |
+| anything else | `unclassified`; do not explain it from this build |
+
+One immediate. No call added or removed, no condition restructured — the b608-b612 class that boots. Image
+`52cf4b03…`, preflight proved both ways standalone (b620 passes, b619 refused as *"its page read
+0xff78ffff because the arm block still wrote"*), verdict harness proved in three directions: 11 fixtures
+11/11 exclusive and 11 distinct, real b619/b618 logs both refused as `wrong_image`, and a deliberately
+ambiguous harness still exits 1.
+
+---
+
+## §7.160 b620: removing one writer revealed the next — there were always two, and the panel and the page agreed
+
+b620 booted, and its gate passed on both sides: `b579 REGIONS ... prog DECLARED` **60/60** (b619 read
+`PROBE` 60/60), `b579 PROG` count **0**, and the `b579 PROG` string is not in the image at all because the
+compiler proved the branch unreachable. The probe write is gone.
+
+The band's page then read **`0x8000ff00`** on all six draws — and that is a dword this project already
+names:
+
+```c
+#define A306_TEX_A_HALF_DW      0x8000ff00U  /* green, alpha 0x80 */
+```
+
+`0x8000ff00` is **texture page A's texel**. A texel colour can only come from a `sam`, and the only sampler
+program in the tree is `kIr3SamTex`. The log says who put it there, and it is not the writer b620 removed:
+
+```
+b552 DEFERRED BIND ... prog 1 [...] page virt 0xfffffff0034e5000 phys 0x91b36000
+b578 FS SAMPLER at arm draw 1: page 0x91b36000 <- kIr3SamTex, slot 14 mip[0] <- page B
+```
+
+**Same page, and arm draw 1 — before the probe's arm draw 2.** So the page has had two unconditional
+writers since b574/b582, and they stack:
+
+| arm draw | writer | gate | payload |
+|---|---|---|---|
+| 1 | `:4365` | `!gOP2FsTex` (false-initialised, set true only there) | `kIr3SamTex` |
+| 2 | `:22136` | `wantProg != gOP2C3Prog` (always true, §7.159) | `kIr3FsProbe` |
+
+In b619 the probe was the *second* of the two, which is why only the probe appeared. b620 removed the second
+and the first took over. `b574 REFUSED` is 0 in the capture, so the block ran past its guard and executed
+the write.
+
+### The rule this adds
+
+**Removing one writer does not prove the writer was unique.** `grep -n gOP2ShaderFsVirt` returns three
+writes — `:4365` (the F5 sampler arm), `:20874` (the declare), `:22136` (the probe) — and the declare is one
+of three, not the owner of the page. Every "the declared program now runs" conclusion needs all three
+accounted for. b620 accounted for one and asserted the conclusion; the page refuted it in the same capture.
+
+### The positive result, and it is a first
+
+**The panel and the page agreed, exactly.** The operator reported a **green** band; the page read
+`0x8000ff00`, which the source names *"green, alpha 0x80"*. Every previous round had a page value that no
+observer could confirm — `0xff78ffff` (cyan-ish), `0xff04ffff` — and readings were argued from the log
+alone. Here the two independent witnesses matched to the byte, which validates the whole chain: program →
+page → panel. It also shows the sampler path works end to end, which M6.2 needs.
+
+### b621: make the second writer serve the declaration instead of fighting it
+
+The block at `:4365` must **not** be deleted. It is what sets `gOP2FsCacheInv`, `gOP2FsRewrite` and
+`gOP2FsFlipPending` — the re-arm protocol of §7.106 without which a rewritten page is never re-fetched. Its
+**protocol** is needed; only its **payload** is wrong. So b621 changes one expression:
+
+```c
+memcpy(gOP2ShaderFsVirt, kOp2FsProgs[gOP2FsProg].prog, A306_INSTRLEN * 8U);
+```
+
+The writer then writes what was declared, and the re-arm runs over it. Prediction: the band page reads
+**`0xffbf8040`** (the telltale), and the panel turns **orange** (R 0xbf, G 0x80, B 0x40 as BGRA) — a
+prediction the operator can check by eye independently of the log, which is the thing b620 bought.
+
+---
+
+## §7.161 b621: the fragment stage is controllable — and the panel settled the channel order
+
+b621 changed one expression: the F5 block at `:4384` now writes `kOp2FsProgs[gOP2FsProg].prog` instead of
+`kIr3SamTex`. Everything else was b620's.
+
+The boot, all measured:
+
+| fact | value |
+|---|---|
+| `PANIC` | 0 |
+| `b603 VAR` | 0 (nothing declared) |
+| `fences 3/4` | **0** (no wedge) |
+| band `landed 4 / 0` | **6 / 0** |
+| control retires | 316 |
+| `b579 REGIONS ... prog` | **DECLARED**, 60/60 |
+| `b579 PROG` writes | **0** (string not in the image at all) |
+| `b578 FS SAMPLER ... <- ` | **the DECLARED program** (b620 said `kIr3SamTex`) |
+| band page first dword | **`0xffbf8040`** on all 6 draws |
+| `FS program selected` | prog 1 |
+
+**`0xffbf8040` is the telltale, byte for byte:** `mov r0.x, 0.25` → 0x40, `r0.y, 0.5` → 0x80, `r0.z, 0.75` →
+0xbf, `r0.w, 1.0` → 0xff. All four instructions executed from instruction 0, and `r0` reached the page.
+
+### The panel, and what it settled
+
+The operator reported an **orange** band. Under BGRA that is R 0xbf, G 0x80, B 0x40 — the dword's three
+colour bytes in exactly the order the page holds them.
+
+That closes an ambiguity the source itself had flagged at `:5105`: *"0x8000ff00 is R=00 G=ff B=00 under
+byte 0 = R AND under byte 0 = B"* — the b620 texel could not distinguish the two orders because R and B
+were both zero. **The telltale has four different bytes, so it can, and it did: the order is BGRA.** Every
+colour experiment from M4 onward should be read that way.
+
+It is also the second consecutive round in which panel and page agreed to the byte, and the first in which
+the panel confirmed a *predicted* value rather than merely matching one after the fact.
+
+### What this closes
+
+**The fragment stage is controllable.** For the first time since b582, the program the plugin declares is
+the program that executes. The four-round chain, each step measured rather than argued:
+
+| round | question | answer |
+|---|---|---|
+| b618 | which program ran? | not the declared one — the page held `kIr3FsProbe` |
+| b619 | is the probe a stale constant? | no — an **unconditional writer** at arm draw 2 |
+| b620 | is that the only writer? | no — **a second** at arm draw 1, gated `!gOP2FsTex` |
+| b621 | can the writer serve the declaration? | **yes** — it writes what was declared and re-arms over it |
+
+### The rule this adds
+
+**A writer that must exist should be made to write what the caller asked for, not deleted.** The F5 block
+is the re-arm of §7.106 — `CacheInv`, `Rewrite`, `FlipPending` — and deleting it would have removed the
+mechanism by which a rewritten page is ever re-fetched, trading a visible fault for an invisible one. b620
+deleted the probe write because that block's whole purpose was the probe; b621 *retargeted* this one because
+its purpose is the protocol.
+
+### b618's criterion is valid only now
+
+b618 asked whether the control page held more than one distinct dword and read `1`, which was reported as
+"l[0] is empty". That reading was worthless — the probe was running, and a constant program reads flat by
+construction (§7.157, §7.159). **A flat reading is evidence only once the program under test is the program
+that runs**, which is what b621 established. So the l[0] question is not answered negatively; it is
+**unasked until now**.
+
+### b622: the l[0] question, asked properly
+
+`kIr3FsPosTex` goes back at index 1 — `ldlv r1.xy, l[0], 2 / mul r1.x, c0.x / mul r1.y, c0.y / sam / end`,
+with `c0.x`/`c0.y` = 1/w, 1/h. If `l[0]` carries the interpolated position, the UV varies across the band
+and the sampler walks the texture; if it is empty, every fragment reads UV (0,0) and the band is one colour.
+
+The texture is **split** (b565 measured a boundary at `floor(u*16+0.5)`), so the prediction is two-tone with
+the boundary at the middle of the band — checkable by eye, and the distinct-dword count on the band page
+carries the same fact in the log. This is the last rung before M6.3.
+
+---
+
+## §7.162 b622: the criterion fired and the values did not match — do not call this l[0]
+
+b622 put `kIr3FsPosTex` back at index 1 (`ldlv r1.xy, l[0], 2` → `mul c0.x` → `mul c0.y` → `sam` → `end`)
+with the stage now controllable (§7.161). Everything else was b621's.
+
+Measured:
+
+| fact | value |
+|---|---|
+| PANIC / `b603 VAR` / fences 3/4 | 0 / 0 / 0 |
+| band draws, landed | 14, **14 / 0** |
+| gate `b579 REGIONS ... prog` | **DECLARED** |
+| F5 payload | **the DECLARED program** |
+| histogram line / sampler line | 1938 / 1846 — the ordering precondition holds |
+| **control histogram** | **4 distinct** — `0xffffffff` x3930, `0xffffff00` x150, `0xffffffce` x8, `0xffffff0c` x8 |
+| b621's positive control | **1 distinct** — `0xffbf8040` x4096 |
+
+The pre-registered criterion was `DIST > 1`, and it fired: **4, against a control of 1**. So the page is no
+longer uniform, and something varies per fragment.
+
+### But the values are not the texture, and that is the whole question
+
+The texture is 16x16, **white `0xffffffff` left of x=8, black `0x00000000` at and right of it**, uniform in
+y, with one green `0x8000ff00` at (4,8). A walk driven by `UV = l[0] * 0.25` would have to show those
+dwords. b622 shows:
+
+- **no `0x00000000`** — the UV never reached the black half, so the walk is narrow (u stayed below 0.5);
+- **no `0x8000ff00`** — the one texel this project has *measured* this sampler returning (b620, UV =
+  c0.xy = (0.25, 0.5), page read `0x8000ff00` uniformly) never appears;
+- `0xffffff00`, `0xffffffce`, `0xffffff0c` — three dwords that are **not in the texture at all**.
+
+`0xffffff00` is white with B=0. It is not a texel, not a blend of the texels present, and not the value
+b620 measured for the green texel. So the variation is **not a texture walk**, and the four dwords have no
+attribution to `l[0]` that survives the values.
+
+### What this round therefore establishes, and what it does not
+
+- **Establishes:** the control page varies per fragment in a boot where the declared program runs, the
+  gate is `DECLARED`, nothing is declared, and the previous boot's identical instrument read exactly 1.
+  The instrument is live and the stage is controllable.
+- **Does not establish:** that `l[0]` carries the position. The pre-registered criterion was necessary and
+  is not sufficient — a page that varies for *any* reason satisfies `DIST > 1`, and §7.157's lesson is
+  exactly that a criterion whose failure mode is indistinguishable from its success is not a criterion.
+
+**The rule, restated because it has now bitten twice:** a count criterion needs a *content* check. The
+distinct-dword count says "not uniform"; only the dwords themselves can say "these are texels". b622's
+harness now prints that check rather than asserting the conclusion.
+
+### The decisive datum is spatial, and it costs no boot
+
+The histogram cannot say whether the 150 `0xffffff00` pixels form a **stripe** (a walk crossing one texel
+boundary, which is what a coordinate would produce) or are **scattered** (noise, a sampler fault, or a
+partial write). The panel can: a thin vertical band of a different colour inside a white field is a walk;
+speckle is not. That observation is the next measurement, and it decides whether b623 asks about `l[0]`'s
+*range* or about the sampler.
+
+### §7.162a The panel says white, and that is the answer: `l[0]` is empty
+
+The operator reported a **uniform white band** — no stripe. That closes §7.162's open question: the four
+dwords are not a texture walk, and the count criterion's extra three values are not structure.
+
+Two boots now agree, and they are complementary:
+
+| boot | UV source | page | what it proves |
+|---|---|---|---|
+| b620 | `c0.xy` = (0.25, 0.5) | `0x8000ff00` = texel (4,8) | **the sampler is correct** |
+| b622 | `l[0] * 0.25` | white = texel (0,0) | **`l[0]` is ~0** |
+
+A sampler that returns the right texel for a known UV, and returns texel (0,0) for a UV taken from `l[0]`,
+leaves one consistent reading: **`l[0]` is empty.** The band is white because white is texel (0,0).
+
+### And the vertex program says why
+
+```c
+static const uint32_t kIr3FetchVertex[10] = {
+    0x00000004U, 0x20044000U,   /* mov r0.x, r1.x */
+    0x00000005U, 0x20044001U,   /* mov r0.y, r1.y */
+    0x00000002U, 0x20244002U,   /* mov r0.z, c0.z */
+    0x00000003U, 0x20244003U,   /* mov r0.w, c0.w */
+    0x00000000U, 0x03000000U,   /* end            */
+};
+```
+
+It writes **r0 only** — the clip position — and emits **no varying output at all**. So the two observations
+that have bracketed this problem for twenty builds are the same fact seen from both ends:
+
+- `TOTALVSOUTVAR` **0** → the VPC allocates no varying space → `l[0]` is empty → the FS reads 0 (b622);
+- `TOTALVSOUTVAR` **1** → the VPC waits for a varying the VS never writes → the pipe stalls at the draw that
+  carries the declaration (b615–b617).
+
+**The declaration and the writer must match, and neither half exists yet.** That is why the wedge survived
+every attempt to fix it from the fragment side: b616 told the VPC the count, b617 gave it the mode tables,
+and neither could matter because nothing on the vertex side ever produces a value.
+
+### What this changes about M6.1
+
+M6.1 was framed as "the FS needs a varying". It is now **"the VS must write one, and only then may the FS
+declare one"** — and the fragment-side work of b616/b617 is not wasted, it is the half that runs once the
+vertex half exists. The next rung is a vertex program that writes a varying, which is a different axis from
+every round since b603, and it must be designed against the VS output-register convention rather than
+guessed.
+
+## §7.163 b623: the complete set still wedges — and the same capture refutes "l[0] is empty"
+
+b623 assembled the varying configuration in full for the first time. Six boots had each supplied one half of
+one configuration; b623 supplied the set:
+
+| boot | stride | TOTALATTR | VPC_PACK | outcome |
+|---|---|---|---|---|
+| b610 / b611 | 2 | 0 | 0 | wedge |
+| b615 | 0 | 0 | 0 | wedge |
+| b616 / b617 | 0 | 1 | 0x10100 | wedge |
+| **b623** | **2** | **2** | **0x20200** | **wedge** |
+
+### The configuration is right and the pipe still stalls
+
+811,263 bytes, 1 session, `PANIC 0`, 12 band draws, 6 wiring blocks, 6 `b623 VAR` lines, 306 control
+draws retired. The wiring block wrote exactly what the reference's arithmetic gives, and the line proves it:
+
+```
+b623 SET COMPLETE VS_OUT0 0x00000600 PARAM 0x0010fc00 PRIMVTX 0x242 VPC_ATTR 0x10001002 VPC_PACK 0x00020200
+```
+
+`STRIDE_IN_VPC` 2, `TOTALATTR` 2, `PACK` 2/2 — `align(total_in,4)/4` floored at 2, with `total_in` = 2
+components. And the draw that inherits it does not retire:
+
+```
+5218  control: fences 3/4, want 1342178536..1342178539, have 0x500004e8 0x500004e9 0x500004ea 0x500004e7
+      (prefill 0xdeadbeef) RPTR=8173 WPTR=8173 fault=0x00000000 int0=0x00000000
+5219  control: fences 3/4 rbbm 0xe1474003 busy HI,CP_ME,CP_NRT,TSE,RAS,RB,VPC,SP,HLSQ,GPU_NOHC,GPU
+```
+
+One event, and its position is the whole finding: the wiring is at line 5196, the stalled draw at 5218.
+**The stall is the first draw that inherits the declaration** — the band draws before it retire, the ring
+drains afterwards, and the signature is b615's byte for byte (`fences 3/4`, `VPC,SP,HLSQ` busy, `fault 0`).
+
+**So no member of this set is the wedge.** Six boots spent one field each on a set that has no valid subset,
+and the set, once assembled, is not the answer either. The render-pass VPC state axis is CLOSED from both
+ends: a subset wedges and the whole set wedges.
+
+### The same capture also refutes §7.162a
+
+The control histograms all precede the first wiring line, so they describe draws with **no declaration at
+all**:
+
+```
+1891..1971  control histogram: 4 distinct in 4096 changed dwords --
+            0xff400000 x3018  0xff40ff00 x995  0xff401d00 x8  0xff407700 x8   other 67
+```
+
+All four listed dwords carry R = 0x40, the marker `kIr3FsVarCol` writes into `r0.z`. An empty `l[0]` can
+produce exactly one dword, `0xff400000`. So **`l[0]` is not zero even with `TOTALVSOUTVAR` 0.**
+
+§7.162a's "l[0] IS EMPTY" was an instrument limitation, not a measurement. Its UV was `l[0] * 0.25` and the
+texture is white for `u < 0.5`, so `l[0] = 0` **and** `l[0] = 0.25` both return texel (0,0) — two worlds, one
+colour, the b602 trap a register over. `kIr3FsVarCol` separates them because the value IS the output.
+
+### The panel is the second witness, and it agrees
+
+The operator's photograph shows two bands with a sharp boundary: layer A (1242×512, `var 0`) **violet and
+uniform**, layer B (1242×256, `var 1`) **green with pixel-scale dark speckle**.
+
+Under BGRA `kIr3FsVarCol` writes `B = l[0].x`, `G = l[0].y`, `R = 0x40`, `A = 0xff`:
+
+- violet needs **B ≠ 0** — and the 64-wide control box reads `B = 0` on every dword. The only difference
+  between the two is the quad's horizontal extent, which is exactly what a position-derived varying does;
+- the green band's speckle is the page's **bimodal G** (`0` on 73.7 %, `0xff` on 24.3 %) seen at pixel
+  scale. Page and panel agree on the presence of a varying and on its bimodality.
+
+**What is NOT established:** 4 distinct dwords is not a ramp. A per-pixel interpolated coordinate over a
+4096-pixel box would give tens of values, not four. The value is varying, geometry-dependent and not a
+smooth coordinate — and the cause of the bimodality is not established by this capture.
+
+### What this changes about the next rung
+
+§7.162a's conclusion was "the VS must write a varying, and only then may the FS declare one". b623 says the
+data is already in `l[0]` **without** a declaration, and that the declaration is the thing that wedges. So
+the next rung is the cheap route b618 proposed, now with two independent witnesses behind it:
+
+> **read the position out of `l[0]` with the declaration removed.** The declaration is what stalls the VPC;
+> the slots below it (`r0` 0..3, clip 4..7) are interpolated anyway — that is what `VPC_DST = loc + 8` means.
+
+### The harness refused a correct boot, twice, for arithmetic reasons
+
+The first run printed `VERDICT: wiring_values_wrong` while printing the three values it wanted:
+`VPC_PACK` is rendered `0x00020200` and compared against the string `20200`. The first fix converted the
+*got* values from hex and left the *wanted* ones as bare decimals, so `0x20200` was compared with
+ten-thousand-two-hundred and refused again. Both are the same defect one layer down.
+
+Four more defects were fixed in the same pass, all of them "a measurement of the wrong subject":
+
+- the content check printed `1 over 4`, which reads as "one of four passed" but meant `CONTENT_OK=1` over
+  four dwords — the label was the defect, not the check;
+- `landed 0` lines that also say `phys 0x0` are **probes with no bound surface**, not dropped draws; 11 of
+  11 were of that kind, and counting them together turns "nothing to read yet" into "the draw failed";
+- a wedge prints two lines and only the first carries `, want`, so `fences 3/4` counted one event twice;
+- there was no way to re-read a capture, so a verdict defect cost a boot. `RESLICE=1` now reads the existing
+  log first, before the image check and before waiting for fastboot.
+
+The harness was proved in both directions: one `VERDICT:` token per run, and a real b622 capture is refused
+as `wrong_image`.
