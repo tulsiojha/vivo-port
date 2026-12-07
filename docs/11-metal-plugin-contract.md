@@ -12838,3 +12838,70 @@ That fits every observation better than any value theory: **six builds, six diff
 identical stall.** The declaration is emitted mid-submission, immediately before a draw; fd3 emits it from
 the program bind. The next experiment is to write the same values at the base-state position instead of
 per-draw, which is a placement change and carries the known shape-panic risk (§7.149).
+
+## §7.169 b628: `TOTALVSOUTVAR` is inert at 2 — the invariant is binary, not numeric
+
+### The result
+
+The first b628 boot died in the launchd bootstrap (34,088 B, `PANIC 0`, zero band draws — recorded and
+discarded, §7.168's protocol). The re-run reached the band and the log says it plainly:
+
+```
+b623 SET COMPLETE VS_OUT0 0x00000600 PARAM 0x0020fc00 PRIMVTX 0x242 VPC_ATTR 0x10001002 VPC_PACK 0x00020200
+```
+
+`TOTALVSOUTVAR` **2** was in the stream, twice, and the declaring draw wedged at the **identical submission** —
+`start=8002 w=173`, `RPTR=8175 WPTR=8175`, `fences 3/4` — with the control draws still hanging at `0/4`.
+So `TOTALVSOUTVAR` is inert at 0, 1 **and** 2. §7.167's slots-vs-components reading was right, b615's
+isolation of the field was measuring the *declaration becoming real*, not the field's value, and the field
+axis is now closed for the second and last time.
+
+### The invariant that survives is a binary
+
+Read all seven wedges by value and no number is common to them:
+
+| build | stride | ATTR | PACK | VSOUTVAR | INIT | result |
+|---|---|---|---|---|---|---|
+| b610/b611 | 2 | 0 | 0 | 1 | — | wedge |
+| b614 | 0 | 0 | 0 | 0 | — | **drew** |
+| b615 | 0 | 0 | 0 | 1 | — | wedge |
+| b616/b617 | 0 | 1 | 0x10100 | 1 | — | wedge |
+| b623 | 2 | 2 | 0x20200 | 1 | — | wedge |
+| b627 | 2 | 2 | 0x20200 | 1 | 2 | wedge |
+| b628 | 2 | 2 | 0x20200 | **2** | 2 | wedge |
+
+What *is* common: **every build that declares any varying hangs; every build that declares none draws.** That
+is a binary, and a binary cannot be fixed by a value. Combined with b623 (producer) and b627 (consumer), every
+register fd3 writes for a varying has now been varied or written and none of them is the fault.
+
+### What that leaves: the export
+
+The one thing never tested with a *consistent* declaration is which register the VS exports.
+`SP_VS_OUT[0].A_REGID` was varied once — b609/b610, `0 -> 4` — but with `TOTALATTR 0` and `PACK 0` around it,
+i.e. a contradictory set, which §7.163 established hangs identically for its own reasons and therefore proves
+nothing. b611 then went back to r0 on the argument that "r1 and r2 are never written by an instruction".
+
+**That argument is wrong about r1.** `kIr3FetchVertex` does not write r1 — the **vertex fetcher** does, from
+`VFD_DECODE(0).REGID = regid(1,0) = 4`. r1 holds the fetched attribute, per vertex, and nothing overwrites
+it. It is the only register in the file carrying real per-vertex data that is **not** the clip position.
+
+And r0 is the position, already claimed by `SP_VS_PARAM.POSREGID 0`. A VPC asked to consume the position
+register a second time as an attribute is a configuration fd3 never produces, because in fd3 a varying's
+source is `ir3_find_output(vp, slot)` and the position is a different slot with a different regid.
+
+### b629, one immediate
+
+`SP_VS_OUT[0]`: `0x00000600 -> 0x00000604` (A_REGID 0 → 4). Same `A_COMPMASK` 3, same `A_HALF` 0, same B 0.
+The register set, the call count and the frame are b628's byte for byte.
+
+- **draws** → the position register cannot double as a varying source. The declaration was never the fault;
+  the export was, and it stayed invisible because r0 was the only register ever exported. The FS would read
+  `r1.xy` = the fetched attribute — the first thing in this port that can ramp.
+- **wedges identically** → the export register is irrelevant, the VPC cannot produce *any* declared
+  attribute, and the fault is below the declaration: `VPC_ATTR.LMSIZE`/`THRDASSIGN`, or b611's untested
+  per-draw placement fallback.
+
+b629 was built and flashed; its first boot died in 167 bytes (USB init, two bus resets, port gone) and is
+recorded as not-evidence. **Three of the last four boots have now died early with the port gone, and each
+followed a boot that ended with a wedged GPU draw** — a warm reset may not clear the GPU's ring state, so one
+wedged boot may poison the next. The next runs should follow a **cold** boot rather than a fastboot reboot.
