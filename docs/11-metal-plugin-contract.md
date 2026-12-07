@@ -13517,3 +13517,193 @@ one field whose correct value for the client's surface may be "leave it alone".
 
 **Still open, and unchanged by this:** the UV is a constant per draw, so the band is one texel. Compositing
 the client's frame still needs a varying, which is M6.1 and is parked (§7.175).
+
+## §7.178 — What the reference reading settled, at zero boot cost, and the confound it exposed
+
+Two things were to be read before a boot was spent on pitch 5120: whether `PITCHALIGN` can express that
+pitch, and what the reference does with the field. Reading them produced a third result that neither question
+asked for and that changes the next boot's purpose.
+
+### PITCHALIGN: the value is 0, and the reason the old argument gave for it was wrong
+
+The field is `TEX_CONST_1` bits 28-31, and its own doc is the whole of what the XML says:
+
+```
+ref/mesa-22.3.6/a3xx.xml:1726   <!-- minimum pitch (for mipmap levels): log2(pitchalign / 16) -->
+ref/mesa-22.3.6/a3xx.xml:1727   <bitfield name="PITCHALIGN" low="28" high="31" type="uint"/>
+```
+
+**The arithmetic is confirmed and is fatal to any attempt to express the client's pitch exactly.**
+`log2(5120 / 16) = log2(320) = 8.32` — not an integer. The field is four bits of log2, so the candidates are
+`8` (`16 × 2^8 = 4096`, the floor, and a *minimum* that the actual 5120-byte pitch satisfies) and `0` (no
+minimum at all). It cannot say 5120.
+
+**The old argument for 0 was an inference from an absence, and the absence was an incomplete corpus.** §7.177
+recorded "fd3 never writes `PITCHALIGN` at all (`ref/fd3/` has no occurrence)". That is true of the four files
+in the corpus, but the file that would write it is **not in the corpus**: the draw-path texture setup lives in
+`fd3_texture.c`, and `ref/fd3/` holds only `fd3_draw.c`, `fd3_emit.c`, `fd3_gmem.c`, `fd3_program.c` and
+`freedreno_util.h` (the other four entries are 14-byte `404: Not Found` stubs, and none of them is
+`fd3_texture.c`). So "no occurrence" measured the download, not the reference. This is the standing rule —
+*never infer a cause from an absence* — arriving through a door that looked like a citation.
+
+**The conclusion survives, on a positive datum instead.** `fd3_emit.c:321-323` is a real `TEX_CONST_1`
+emission, in `fd3_emit_gmem_restore_tex`, describing a real surface:
+
+```c
+OUT_RING(ring, A3XX_TEX_CONST_1_FETCHSIZE(TFETCH_DISABLE) |
+         A3XX_TEX_CONST_1_WIDTH(psurf[i]->width) |
+         A3XX_TEX_CONST_1_HEIGHT(psurf[i]->height));
+```
+
+It writes `WIDTH` and `HEIGHT` and **does not write `PITCHALIGN`** — the field is left at 0 in a path that
+samples a real resource. That is a measurement of a writer, not an absence of one. Combined with the field's
+own doc ("minimum pitch **for mipmap levels**") and this driver's `MIPLVLS 0` (`A306_TEXCONST0` leaves bits
+16-19 zero), the reading is: **no derived level exists, so there is no level pitch to clamp, and 0 is both the
+reference's value and the semantically correct one.** The next boot carries 0 and thereby measures it.
+
+One incidental observation, recorded because it will matter if a field is ever doubted again: `fd3_emit.c`
+writes `A3XX_TEX_CONST_1_FETCHSIZE`, a field that **does not exist** in `a3xx.xml` at `reg32 offset="1"`. The
+`FETCHSIZE` in our XML is `VFD_FETCH_INSTR_0` bits 0-6 (`a3xx.xml:1186`), a different register. So
+`ref/fd3/fd3_emit.c` and `ref/mesa-22.3.6/a3xx.xml` are from **different vintages**, and a field name is not
+evidence of a bit position across them. Nothing in this boot depends on it; it is noted so that the next
+person does not read one as the other.
+
+### The confound: b632 did not separate PITCH from 4 × WIDTH
+
+§7.177's headline is "the TP decodes WIDTH, HEIGHT and PITCH". The first two are established. **The third is
+not**, and the reason is arithmetic:
+
+```
+page C:  WIDTH 64, PITCH 256          256 == 64 x 4
+page A/B: WIDTH 16, PITCH 64           64 == 16 x 4
+```
+
+Every texture this driver has ever sampled has `PITCH == WIDTH × 4`, so a TP that ignores `TEX_CONST_2.PITCH`
+entirely and computes its row stride as `WIDTH × 4` would produce **every** result in this project, b632's
+included. The *pitch 64* hypothesis that b632 excluded is a different hypothesis — it is page A's legacy
+constant, not `4 × WIDTH`. So b632 proved that the row stride is 256, which both remaining explanations
+predict.
+
+This is the b602 trap in its general form, and it is worth stating as a rule: **a field whose only measured
+value coincides with a value derivable from another field has not been measured.** It is not enough that the
+field had one value for a long time; the value must be one the other field cannot produce.
+
+### What the next boot therefore asks
+
+One page, one descriptor, one arm — the descriptor is latched per arm (§7.106), so a boot cannot vary
+`PITCHALIGN` and `PITCH` against each other within itself. The ladder is across boots:
+
+| boot | WIDTH | HEIGHT | PITCH | PITCHALIGN | question |
+|---|---|---|---|---|---|
+| b632 (done) | 64 | 64 | 256 | 4 | does the TP decode W and H at all? |
+| **b633** | 64 | 4 | **5120** | **0** | is the stride `PITCH` or `4 × WIDTH`? |
+| b634 (only if b633 fails) | 64 | 4 | 5120 | 8 | is `PITCHALIGN` the reason? |
+
+`WIDTH` stays 64 so the x coordinate is comparable with b632's; `PITCH` becomes 5120 so the two hypotheses
+predict different addresses; `PITCHALIGN` becomes 0, which is the value the reference leaves and which b632
+never tested because it derived 4 from the pitch.
+
+`HEIGHT` drops 64 → 4 for one reason only, and it is a budget reason rather than a hypothesis: at pitch 5120 a
+64-row page is 320 KB. Four rows is 20 KB. Height is already established as decoded at 64, and the four rows
+still give three distinct probe rows.
+
+**The padding is the instrument.** The real texels occupy only the first 256 bytes of each 5120-byte row; the
+remaining 4864 bytes are filled with a value that **encodes its own byte offset**:
+
+```
+texel  (x, y)      = 0xff80yyxx                        x < 64, y < 4
+pad    at byte o   = 0xff810000 | ((o >> 2) & 0xffff)   o in [y*5120+256, (y+1)*5120)
+```
+
+So a wrong stride does not produce "wrong", it produces an offset the TP computed and we can read back:
+
+| hypothesis | probe 2 (x 35, y 2) | probe 3 (x 54, y 3) |
+|---|---|---|
+| stride 5120 (**PITCH**) | `0xff800223` | `0xff800336` |
+| stride 256 (**4 × WIDTH**) | `0xff8100a3` (offset 652) | `0xff8100f6` (offset 984) |
+| stride 4096 (`PITCHALIGN` 8) | `0xff810823` (offset 8332) | `0xff810c36` (offset 12504) |
+| stride 64 | `0xff810043` (offset 268) | `0xff810066` (offset 408) |
+
+These four rows were produced by **simulating the page** — building the 20480-byte buffer exactly as
+`op2_c3_tex_fill_c` will write it and reading it at each hypothesis's address — not by hand. The first hand
+version of this table had two of the eight dwords wrong, which is the same defect class as `sw 32` beside
+`w 1242`: an arithmetic step performed by assertion. The simulation is also what the runner's expected values
+come from, so the doc and the criterion cannot disagree.
+
+Probe 1 is `(9, 0)`, which is byte 36 under **every** stride — a control that must read `0xff800009`
+whatever happens, and which reproduces b632's probe-1 value exactly.
+
+**The criterion is the attribution, not the set.** §7.177's own finding: the runner checks probe N against its
+own draw's row and refuses if the mapping is not the identity. A set of three correct dwords in the wrong
+order is a latch signature, not a pass.
+
+## §7.179 — b633 pre-registered: the stride question, and a criterion that cannot pass a swap
+
+Built, packaged and proven before any flash. Image sha256
+`4ccb10a9cf92d30c2bb7b46aac34c37d065216814612a9f4f5772d56ac371f6f`; kernel
+`f73620e66890cf4d1d41c85a26434fee07dd8a06c43593ba236774dba2fc5f71`.
+
+### The change, in one line
+
+`A306_TEX_C_H` 64 → 4, `A306_TEX_C_PITCH` 256 → **5120**, `A306_TEX_C_PITCHALIGN` 4 → **0**,
+`A306_TEX_C_PAD` 0x81 added, and `op2_c3_tex_fill_c` writes the padding as an offset encoder. The descriptor is
+still derived from those defines, so the page and its description remain one set of numbers.
+
+Emitted: `CONST0 0x4cc06880` (unchanged, and it reproduces b632's logged value exactly — the transcription
+check), `CONST1 0x00100004` (PITCHALIGN 0, WIDTH 64, HEIGHT 4), `CONST2 0x01400000` (PITCH 5120).
+
+### Two instrument changes that are not variables
+
+**The fallback is now coherent.** If page C's allocation fails, `d[1]`, `d[2]` and `mb[0]` all describe page
+A/B rather than describing page C and pointing at a 16×16 page. b632 had that latent defect: a fetch at y=54
+would have addressed 14040 in a smaller buffer. It never bit because the allocation succeeded, and it would
+have been read as "the TP cannot walk a pitch" if it had. On the success path — every boot that has ever
+reached this code — the three dwords are byte-identical to b632's, so this cannot explain a result.
+
+**The probe table carries two texels.** b632's page was 64×64, so one column described both axes. At 64×4 the
+axes differ, and a single column would have made the print assert a `y` the fetch never used.
+
+### The criterion, and why it replaces b632's
+
+b632 matched the **set** of three dwords. That cannot distinguish the right three values from the right three
+values **in the wrong order**, and a swapped order is exactly the per-arm latch (§7.106). b633 checks every
+row line against the prediction printed by **its own band draw**. The pairing is geometric, not positional:
+layer A draws 1242×512, layer B draws 1242×256 second and covers the top rows, so `r < 256` carries layer B's
+probe and `r >= 256` layer A's.
+
+The fixture set proves the difference rather than asserting it: `mixed.log` swaps each rep's two layers, so
+its observed set is exactly `{0xff800009, 0xff800223, 0xff800336}` — b632's criterion would report
+`descriptor_ok` — while **0 of 24 rows** match their own probe. b633 reports `mixed`.
+
+### Verdicts, all fifteen reachable
+
+| token | meaning |
+|---|---|
+| `pitch_5120` | stride is `PITCH`; the field is decoded and the descriptor is fully understood |
+| `width4` | stride is `4 × WIDTH`; **PITCH has never been decoded in this project** |
+| `pitchalign4096` | stride is `16 << 8`; the TP rounds the pitch and 5120 is inexpressible |
+| `stride64` | page A's stride; the descriptor block never reached the fetch |
+| `control_failed` | probe 1 did not read `0xff800009`, so nothing here is a pitch statement |
+| `unknown_family` | page C was read but no predicted address appeared |
+| `mixed` | the mapping is not the identity — the latch |
+| `unattributable` | the rows could not be paired, so the criterion cannot be evaluated: a refusal |
+| `no_marker` | no dword carries 0x80 or 0x81 in byte 2; the fetch is not reading page C |
+| `no_descriptor` / `no_band` / `wrong_program` / `still_declaring` / `panicked` / `wrong_image` | the standing refusals |
+
+`tools/verdict-exclusive.sh --cover` over fifteen fixtures: **15 fixtures, 15 distinct verdicts, PASS** — one
+`VERDICT:` per log and every outcome reachable. `tools/b633-fixtures.py` generates them, so the coverage claim
+is re-runnable rather than a transcript.
+
+### One bug the fixtures caught, recorded because it will recur
+
+The attribution awk is a single-quoted shell string. An apostrophe in one of its comments (`one's`) ended the
+program mid-script, and awk then parsed a truncated program and printed **nothing** — an empty result, not an
+error in the log. The same program run with `awk -f` from a file worked, which is what made the difference
+visible. The runner now carries that note beside the code.
+
+### Not yet done
+
+**Nothing has been flashed.** `PREFLIGHT_ONLY=1` passes and proves the image without touching the device; the
+boot needs the phone in fastboot. The ladder is in §7.178: if this returns `width4` or `pitchalign4096`, the
+client's 1242×2208 surface cannot be sampled in place at pitch 5120 and a copy to a describable pitch is the
+cheap path — which is a change of plan for M6.3, not a failure of this boot.
