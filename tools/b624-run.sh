@@ -216,11 +216,18 @@ SENT=$(grep -a 'b590 row ' "$L" | grep -ac 'all sentinel')
 # values and folding it in would dilute the population with rows the draw
 # never reached (b578's "a blank frame is not a colour").
 EQ=0; NE=0; BADR=0; FIRSTNE=""; ALLV=""
+# POST-HOC, AND LABELLED AS SUCH: the pre-registered test was "three equal".
+# A value that differs only at x = w-1 is the quad's last column, and a linear
+# ramp MUST also differ at x = w/2 -- so left-vs-mid is the test that a ramp
+# cannot pass. It is reported beside the pre-registered one, not instead of it,
+# and the verdict token stays `mixed` because that is what was registered.
+MIDNE=0
 while IFS= read -r line; do
     l=$(printf '%s' "$line" | sed -n 's/.*left 0x\([0-9a-f]*\) mid 0x\([0-9a-f]*\) right 0x\([0-9a-f]*\).*/\1 \2 \3/p')
     [[ -n "$l" ]] || continue
     set -- $l
     ALLV="$ALLV $1/$2/$3"
+    if [[ "$1" != "$2" ]]; then MIDNE=$((MIDNE + 1)); fi
     # R is byte 2 under BGRA; b621 settled the order and b623 relied on it.
     r=$(( (16#$1 >> 16) & 0xff ))
     if (( r != 0x40 )); then BADR=$((BADR + 1)); fi
@@ -241,6 +248,7 @@ echo "    wiring block ran     : $WIRE   (the state under test is b623's)"
 echo "    control retires      : $RET"
 echo "    control fences 3/4   : $F34   (b623's one wedge event, expected)"
 echo "    rows with 3 values   : $((EQ + NE))   EQUAL $EQ   DIFFERENT $NE"
+echo "      left != mid (POST-HOC): $MIDNE of $((EQ + NE))   (a ramp must differ here; the right edge may not)"
 echo "      R != 0x40 in       : $BADR dwords (0 means every one is kIr3FsVarCol's)"
 echo "      first differing    : ${FIRSTNE:-<none>}"
 echo "      values (l/m/r)     :$ALLV"
@@ -291,9 +299,18 @@ elif (( NE == 0 && EQ > 0 )); then
     echo "       runs once a value exists), not another SP register."
 else
     echo "    VERDICT: mixed"
-    echo "    $EQ ROWS EQUAL, $NE ROWS DIFFERENT. Record it and do not explain"
-    echo "    it from this build: a partial ramp is a new fact and the rows that"
-    echo "    produced it have to be named before it has a cause."
+    echo "    $EQ ROWS EQUAL, $NE ROWS DIFFERENT. The pre-registered test was"
+    echo "    'three equal', so this boot does NOT return the flat branch -- but"
+    echo "    the pattern has to be read before it is called a ramp:"
+    echo "      left != mid in $MIDNE of $((EQ + NE)) rows (POST-HOC test)."
+    echo "    A linear ramp across a 1242-pixel band MUST change between the left"
+    echo "    edge and the middle. If that count is 0, the only difference is at"
+    echo "    x = w-1 -- the quad's last column -- and this is a FLAT band with an"
+    echo "    edge pixel, not a gradient. If it is non-zero, it is a real ramp."
+    echo "    -> Do not spend another boot on a value argument: the next reader"
+    echo "       should count DISTINCT DWORDS PER ROW. A flat row of 1242 px has"
+    echo "       one; a ramp cannot. That is a count, so it needs the values"
+    echo "       printed beside it -- which this build already does."
 fi
 echo
 echo "=== the lines the verdict rests on ==="

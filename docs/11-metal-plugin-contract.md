@@ -12509,3 +12509,66 @@ Four more defects were fixed in the same pass, all of them "a measurement of the
 
 The harness was proved in both directions: one `VERDICT:` token per run, and a real b622 capture is refused
 as `wrong_image`.
+
+## §7.164 b624: the varying is constant within a draw — it is per-draw state, not a coordinate
+
+b623 left one question and a photograph could not answer it: the band showed no horizontal gradient, but
+the panel witnesses presence, order and extent, never a level. b624 added a reader and nothing else — the
+band probe now prints the dword at `x = 0`, `x = w/2` and `x = w-1` of every row it samples. The draw, the
+program, the geometry, the state and the call count are b623's.
+
+812,991 bytes, 1 session, `PANIC 0`, 12 band draws, 6 wiring blocks, 306 control draws retired, and b623's
+single wedge event where it belongs (the control draw after the declaration).
+
+### The measurement
+
+48 row lines, 44 of them all-sentinel. The four that carry values, on the one frame that landed:
+
+```
+b590 row 256 x 0..1241 ours 0 zero 0 other 1242 sent 0 left 0xff400000 mid 0xff400000 right 0xff40ff00
+b590 row 320 ...                              left 0xff400000 mid 0xff400000 right 0xff400000
+b590 row 384 ...                              left 0xff400000 mid 0xff400000 right 0xff400000
+b590 row 448 ...                              left 0xff400000 mid 0xff400000 right 0xff400000
+```
+
+`left != mid` in **0 of 4** rows. A linear ramp across a 1242-pixel band **must** change between the left
+edge and the middle; nothing does. The one differing sample is `x = 1241`, the quad's last column, on one
+row — an edge pixel, not a gradient.
+
+Every dword carries R = 0x40, so these are `kIr3FsVarCol`'s output and not something else wearing its
+bytes. The value is `0xff400000`: B = 0, G = 0, R = 0x40, A = 0xff — the value the program produces from an
+**empty** `l[0]`.
+
+### What this means, and it is not a contradiction
+
+b623 measured that the value is **not constant across draws**: the violet band has B ≠ 0 while the 64-pixel
+control box has B = 0 on every dword. b624 measures that it is **constant within a draw**. Together those
+two are one statement:
+
+> **`l[0]` is per-draw state. Its value depends on which draw reads it, and not on which pixel.**
+
+That also explains the panel without any further assumption: two uniform bands of different colour are two
+draws with two different constants, not one gradient seen coarsely. The probe's four rows are a third draw,
+with a third constant — the empty one.
+
+### So the interpolator is the gap, not the descriptor
+
+A wallpaper is an image mapped across a quad: every pixel needs its own coordinate. A value that is constant
+within a draw gives one texel stretched across 1242 pixels — a flat colour, which is exactly what the band
+is. **M6.1 is therefore blocked at the VPC's interpolation, and no further state register can unblock it.**
+The declaration already wedges (b623), and without it the value arrives but does not vary per pixel.
+
+### The next instrument, and why it is a count with values beside it
+
+The three-column test is a sample of a row; a row is 1242 pixels. The next reader should print **distinct
+dwords per row** — one for a flat row, and a ramp cannot produce one. That is a count criterion, and §7.162
+already showed a count can be met by values that are not the thing under test, so the values this build
+prints stay on the same line: the count and its content are read together or not at all.
+
+### The harness returned `mixed`, and that is the honest token
+
+The pre-registered test was "three equal"; the data is "two equal and one differs at the last column", which
+is not that branch. The half-width comparison (`left != mid`) is reported beside it and **labelled
+post-hoc** — it is the test a ramp cannot pass, but it was not registered before the flash, so the verdict
+token stays `mixed` and the reading is stated in prose with its reason. A criterion may be added after a
+boot only if it is named as added.
