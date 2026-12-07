@@ -12767,3 +12767,74 @@ trap `out/cmdline-good.txt` exists to prevent. The image was rebuilt with `CMDLI
 `metal=2`, so a default build cannot be flashed by accident.
 
 Image `out/b627-b1.img`, sha256 `b65a173d…ba02d5`. Runner `tools/b627-run.sh`.
+
+## §7.168 b627: `INITIALOUTSTANDING` written, nothing moves — a null, and the count that produced a false "3"
+
+### The result
+
+`0x22e1` was written six times, once per declaration, with `0x3f201404` — `CONSTLEN` 4, `CONSTFOOTPRINT` 5,
+`INITIALOUTSTANDING` 2, `HALFPRECVAROFFSET` 63. The line printed every time. And every measured number is
+**identical to b626**:
+
+| measurement | b626 | b627 |
+|---|---|---|
+| PANIC | 0 | 0 |
+| band draws | 12 | 12 |
+| `SET COMPLETE` | 6 | 6 |
+| `b590 row` lines / with columns | 48 / 4 | 48 / 4 |
+| control histogram lines | 5 | 5 |
+| control at `fences 3/4, want` | 1 | 1 |
+| control at `fences 0/4, want` | 10 | 10 |
+| `NO SURFACE VERDICT` | 11 | 11 |
+| control page `changed` | 0/4096 | 0/4096 |
+| control `DISTINCT` | 4 | 4 |
+| `r0 / rm` | `ff400000 … ff40ff00` | `ff400000 … ff40ff00` |
+
+**`INITIALOUTSTANDING` is not the wedge.** With b623 the producer's four registers are exonerated and with
+b627 the consumer's count is too. The field axis on the declaration is now closed: there is no remaining
+register in fd3's varying emission that this driver writes with a wrong value, and no register in it that this
+driver fails to write at all.
+
+### The instrument error, because it is the transferable part
+
+b627's runner printed the baseline as `b623-b626 = 3` and fired `wedged` on `F34 > 0`. Both were wrong in the
+same way. `grep -c 'fences 3/4'` counts **lines**, and one stalled draw prints **three**: the
+`control: fences 3/4, want …` line, the `control: fences 3/4 rbbm …` line, and the
+`control into the driver's own page …: fences 3/4 changed …` line. All three carry the same `RPTR`/`WPTR`
+(8175 in b627) and the same `ARM where 99`. **`3/4` is one draw, never three.** The `, want` form — which
+§7.163's b602 correction already introduced for exactly this reason — gives the right count: 1.
+
+So the runner's echo was a stale count written from the wrong grep, and the corrected text now states the
+baseline as numbers rather than as a comparison: `3/4 = 1, 0/4 = 10, NO SURFACE = 11, DISTINCT = 4`, and a
+`F04 == 10 && NOSURF == 11` guard that says out loud when the result is a null.
+
+A second thing the baseline check found: `control: fences 0/4, want` is **also zero in b621/b622** and 10 from
+b623 on. The declaration did not merely add one stalled draw — it stalled the whole control population. That
+was invisible while the count was `3`.
+
+### What this null does NOT prove
+
+The write had **no readback**. A packet length proves the change ran; it does not prove the field was read
+(§7.156). `op2_rd` needs a mapped base pointer and `op2_c3_sysmem_stream_d` has none — `stateProbe()` has
+`fGPU` and could read `0x22e1` back, the stream builder cannot. So two worlds remain open and this boot
+separates neither:
+
+- the field is **inert on this part**, and the declaration's receiving half is somewhere else entirely;
+- the field is **read and correct**, and the wedge is not a count mismatch at all.
+
+### And the next rung is not the binning pass
+
+§7.167 predicted "structural: the binning pass" if this wedged. **That prediction is withdrawn** — §7.156
+already falsified it: `use_hw_binning()` is `fd_binning_enabled && nbins > 2`, and its FALSE branch emits no
+VSC while fd3 renders varyings there. A pre-registered prediction that a later finding contradicts is not
+evidence; it is a debt, and it is paid here rather than carried into the next build.
+
+The untested candidate is b611's own fallback, written at `:11960-11965` and never acted on:
+
+> *"even an instruction-written register stalls the VPC … What is left is that these four registers cannot be
+> written per-draw at all — they are base state, and the write itself is what the VPC chokes on."*
+
+That fits every observation better than any value theory: **six builds, six different value sets, one
+identical stall.** The declaration is emitted mid-submission, immediately before a draw; fd3 emits it from
+the program bind. The next experiment is to write the same values at the base-state position instead of
+per-draw, which is a placement change and carries the known shape-panic risk (§7.149).

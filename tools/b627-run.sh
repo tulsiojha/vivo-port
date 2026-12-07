@@ -240,6 +240,7 @@ FSC=$(grep -ac 'b627 FS_CTRL1' "$L")
 ROWSV=$(grep -a 'b590 row ' "$L" | grep -ac 'left 0x')
 RET=$(grep -ac 'all three tail packets returned' "$L")
 F34=$(grep -ac 'control: fences 3/4, want' "$L")
+F04=$(grep -ac 'control: fences 0/4, want' "$L")
 NOSURF=$(grep -ac 'NO SURFACE VERDICT' "$L")
 
 # THE CRITERION: the control page's `changed` count on its LAST line, and the
@@ -261,7 +262,8 @@ echo "    b623 SET COMPLETE    : $SETN   (want 6; <6 = the declaration never ran
 echo "    b627 FS_CTRL1 lines  : $FSC   (want 6; 0 = the write never reached a log)"
 echo "    band rows with values: $ROWSV"
 echo "    control retires      : $RET"
-echo "    control fences 3/4   : $F34   (b623-b626 = 3; b621/b622 = 0)"
+echo "    control fences 3/4   : $F34   (ONE draw: b623-b627 = 1, b621/b622 = 0)"
+echo "    control fences 0/4   : $F04   (also new from b623; 0 in b621/b622)"
 echo "    NO SURFACE VERDICT   : $NOSURF"
 echo "    control page changed : ${CHG:-<absent>}/${CHT:-<absent>}"
 echo "    control DISTINCT     : ${DIST:-<absent>}"
@@ -284,14 +286,31 @@ elif (( FSC == 0 )); then
     echo "    whether the SP accepts the varying; do not read the 3/4 below."
 elif (( F34 > 0 )); then
     echo "    VERDICT: wedged"
-    echo "    THE INHERITING DRAW STILL PARKS: $F34 control fences 3/4, $NOSURF"
-    echo "    NO SURFACE VERDICT, control page changed ${CHG:-?}/4096."
+    echo "    THE INHERITING DRAW STILL PARKS: $F34 draw at fences 3/4, $F04 at"
+    echo "    0/4, $NOSURF NO SURFACE VERDICT, control page changed ${CHG:-?}/$CHT."
+    echo "    BASELINE FOR 'SAME': b626 reads 3/4 = 1, 0/4 = 10, NO SURFACE = 11,"
+    echo "    DISTINCT = 4. A count is a count of LINES; one draw prints three of"
+    echo "    them (the ', want' line, the 'rbbm' line, and the 'into the"
+    echo "    driver' line), so 3/4 = 1 draw and never 3."
+    if (( F04 == 10 && NOSURF == 11 )); then
+        echo "    -> THIS IS A NULL, NOT A NEW FAULT: every measured number equals"
+        echo "       b626's. The write was EMITTED ($FSC lines, 0x3f201404) and"
+        echo "       changed nothing observable."
+    fi
     echo "    -> THE SP-SIDE INPUT COUNT IS NOT THE WEDGE EITHER. INITIALOUTSTANDING"
     echo "       is now written and the pipe still waits with the same signature,"
     echo "       so BOTH halves of the declaration are exonerated: the producer's"
     echo "       four registers (b623) and the consumer's count (b627)."
-    echo "    -> NEXT IS STRUCTURAL, NOT A FIELD: a render-pass submission cannot"
-    echo "       carry a varying without the binning pass. That is the next rung."
+    echo "    -> CAVEAT, and it is not small: this NULL is on a write with no"
+    echo "       readback. A packet length proves the write ran; it does not prove"
+    echo "       the field was read. A readback of 0x22e1 is available from"
+    echo "       stateProbe()'s fGPU and is not available from this stream"
+    echo "       builder, so 'inert' and 'not the wedge' are still both open."
+    echo "    -> NEXT IS NOT THE BINNING PASS: §7.156 already falsified that"
+    echo "       (use_hw_binning() is false at nbins <= 2 and fd3 renders varyings"
+    echo "       there). The untested candidate is b611's own fallback -- that"
+    echo "       these registers cannot be written PER-DRAW at all, and fd3 emits"
+    echo "       them from the program bind instead."
 elif (( SETN < 6 || BAND == 0 )); then
     echo "    VERDICT: no_reach"
     echo "    NO WEDGE, BUT THE DECLARATION DID NOT RUN ($SETN SET COMPLETE,"
