@@ -13268,3 +13268,60 @@ most often.
 The alternative is to **park M6.1** and spend the next boots on M6.2 (the descriptor) or M6.3 (the client's
 quad), which are not blocked by this. I would rather park it than flash a change I cannot read — but if the
 varying is the gate for everything after it, the three-boot ladder above is the shortest honest path.
+
+## §7.175 Correction: §7.174's premise is false, and the instrument error behind it
+
+Written the same session, before any code was built from §7.174. **§7.174's central claim is withdrawn.**
+
+### What §7.174 got wrong
+
+It argued that the VPC has "no bin to interpolate in" because the driver never writes `VSC_BIN_CONTROL`,
+`VSC_PIPE` or `VSC_SIZE_ADDRESS`, while `VSC_BIN_SIZE` is present. Two reads kill it:
+
+- `fd3_gmem.c:763 update_vsc_pipe` — the function that writes `VSC_SIZE_ADDRESS` (:771) and `VSC_PIPE[0..7]`
+  (:782-788) — is called from the **binning pass** only.
+- `fd3_gmem.c:868`, still inside `emit_binning_pass`, sets `VSC_BIN_CONTROL` back to **`0x00000000`** before
+  the render pass runs.
+
+So fd3's own **non-binned** render path configures no pipes and leaves binning disabled — which is exactly
+what this driver does. The absence was correct, not a gap. Had this not been checked, it would have cost
+three boots on a false premise, and the first one would have written a `VSC_SIZE_ADDRESS` pointing at memory
+that does not exist.
+
+### The instrument error that produced it
+
+§7.174's audit asked **"does this driver write register X anywhere?"**. That question cannot distinguish
+"written on the path under test" from "written on some other path", and it was the second kind that mattered
+here:
+
+`SP_SP_CTRL_REG` (0x22c0) is written at **:7517** (the stage-2 init stream, `sp = (1U << 20)`, SLEEPMODE
+only) and at **:12904** — which is inside `if (A306_D4_RESOLVE_PASS && numIdx == A306_D4_RESOLVE)`. **No
+drawing submission writes it at all**, while `fd3_program.c:252-256` writes it on every draw.
+
+That looked like a find. It is not one, and the reason is worth keeping: fd3's render-pass value is
+`CONSTMODE(constmode) | SLEEPMODE(1) | L0MODE(0)` where `constmode = ((vp->constlen + fp->constlen) > 256)
+? 1 : 0` (`:205`). This driver's shaders are 4 vec4 each, so `constmode` is **0**, and the init value
+`SLEEPMODE(1)` already equals fd3's render-pass value. **No divergence** — so the missing per-draw write is
+harmless, and the "find" dies at zero cost.
+
+**The rule this adds:** an audit of *presence* must be an audit of *reachability*. Record, for each register,
+the guard on its write site — not just that a write exists.
+
+### b630's null, restated correctly
+
+The declaring draw never retires (`changed 0/4096`, `fences 3/4`), so the declaring draw writes nothing. The
+output that *is* measured belongs to layer A, the non-declaring control, which runs the same FS program
+(`fo1`, `ldlv`) with **no varying declared**. So b630's `l[8]` versus `l[32]` comparison was made on a draw
+whose varying storage was empty — and identical bytes there is the expected result for *any* offset, which is
+what §7.172 already said. It is not a measurement of `ldlv`'s addressing, and it never was.
+
+### Decision
+
+M6.1's existence question is **parked**, not closed by a finding. Six boots and every zero-cost audit have
+failed to produce a register, a value, an order, a primitive, a length, a threading mode or a render-pass
+register that differs from fd3 in a way that could deadlock the VPC. What is left is a defect in how this
+driver drives the VPC that the reference diff cannot see, and finding it is a research task, not a boot.
+
+The ladder moves to **M6.2, the descriptor**, whose blocker is a *measured* defect with a known shape
+(PER-ARM LATCH, §7.106) and whose test does not need a varying: the FS already takes its UV from constants
+(`c0 * 0.25`), so a textured quad is reachable without M6.1.
