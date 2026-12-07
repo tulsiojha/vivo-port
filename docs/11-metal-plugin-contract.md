@@ -13438,3 +13438,82 @@ and asks whether the *address* holds; the UV problem stays M6.1's, and M6.1 is p
 3. **`no_descriptor` was a dead branch** until (2) was fixed: the identity string was a substring of the
    descriptor line, so a boot that never reached the texture setup read as `wrong_image`. "The image is
    wrong" and "this image never got there" are different statements and must not be the same word.
+
+## §7.177 b632: the TP decodes WIDTH, HEIGHT and PITCH — M6.2's first half is closed
+
+Image `out/b632-b1.img`, `sha256 50818427…`. Capture `/tmp/b632-live.log`, 860,577 B, one session,
+`PANIC 0`, 240 s, console alive at the end (`timer tick 136000`). Verdict `descriptor_ok`.
+
+### The result
+
+Three probes, three predicted coordinates, and **56 of 56 attributed samples correct**:
+
+| rep | layer A (512 rows) | layer B (256 rows) |
+|---|---|---|
+| 1 | probe 1 -> `0xff800909` (9,9) | probe 2 -> `0xff802323` (35,35) |
+| 2 | probe 3 -> `0xff803636` (54,54) | probe 1 -> `0xff800909` |
+| 3 | probe 2 -> `0xff802323` | probe 3 -> `0xff803636` |
+| 4 | probe 1 -> `0xff800909` | probe 2 -> `0xff802323` |
+| 5 | probe 3 -> `0xff803636` | probe 1 -> `0xff800909` |
+| 6 | probe 2 -> `0xff802323` | probe 3 -> `0xff803636` |
+| 7 | probe 1 -> `0xff800909` | probe 2 -> `0xff802323` |
+
+The descriptor the boot emitted: `CONST0 0x4cc06880`, `CONST1 0x40100040`
+(`PITCHALIGN 4 << 28 | WIDTH 64 << 14 | HEIGHT 64`), `CONST2 0x00100000` (`PITCH 256 << 12`), `INDX 14 ->
+mip[0] 0x91b70000`.
+
+### Why this is not a coincidence wearing a pass
+
+Three independent separations, and the first two were designed before the flash:
+
+1. **The marker.** Every observed dword has `byte2 == 0x80`. Page A's texels are `0xffffffff`, `0x00000000`,
+   `0x8000ff00` and page B's are `0xff0000ff`, `0xff00ff00`, `0xffff0000`, `0xffff00ff` — byte 2 is only ever
+   `0x00` or `0xff`. So no texel of either old page can produce these values. The fetch read page C.
+2. **The arithmetic.** x = 54 at u = 0.85 requires the TP to compute `u * 64`; y = 54 requires `v * 64` and a
+   **256-byte row stride** (address 54·256 + 54·4). A 64-byte stride would have given (54,13) and a 16-wide
+   texture (13,13). The two wrong-field families are in the log's own pre-registered text and neither appeared.
+3. **The attribution, which is the part that actually settles it.** The verdict's criterion is a SET match, and
+   a set match would also be satisfied by three correct dwords attributed to the wrong probes. So the
+   attribution was checked by hand against the log afterwards: **every rep's layer A carried exactly the
+   probe the A line named, and every layer B exactly its own**, 56 for 56 with no exception. The mapping is
+   one-to-one with the probe counter, which a wrong texture state could not produce — a stale or latched
+   descriptor would give one colour for every probe, and a wrong pitch would move y on all three.
+
+### The instrument defect this exposed, and it is mine
+
+**The verdict's criterion was weaker than the evidence.** A set match cannot distinguish "the right three
+values" from "the right three values in the wrong order", and the wrong order is exactly what a per-arm latch
+(§7.106) would look like: the same three coordinates arriving against the wrong probe numbers. The result is
+correct — the attribution proves it — but the *verdict* would have called a swapped mapping a pass.
+
+The rule: **when the instrument's readout is a set, the criterion must be the attribution, not the set.** The
+next runner in this line checks probe N against its own draw's row, and refuses if the mapping is not the
+identity.
+
+### The wedge is gone, and that is a separate fact
+
+`control: fences 3/4` **0**, `fences 0/4` **0**, `NO SURFACE VERDICT` **0**, 332 of 332 control submissions
+retired, 56 of 56 band rows written (`sent 0` — every pixel the draw covered). This is the first boot since
+b622 in which the band retires cleanly with the texture path live, and it confirms the precondition rather
+than assuming it: `OP2_FB_LAYER_B_VAR = 0` removes the declaring submission, and with it the stall.
+
+The `ours 0` field on every row is expected and not a fault: `op2_fb_band_ours` wants blue and green ≥ `0xf0`,
+and these texels are `0x09`/`0x23`/`0x36` in the low bytes. The raw `left/mid/right` dwords are the readout.
+
+### What is closed, and what the next boot has to ask
+
+**Closed:** the descriptor's three geometry fields are decoded. 64×64 at pitch 256 is read correctly, and it is
+the first geometry this driver has sampled that is not 16×16 at pitch 64. A TP that hard-wired 16/16/64 —
+which would have produced every earlier texture result in this project — is excluded.
+
+**Not closed, and it is now the only thing between this and a real surface:** 1242×2208 at **pitch 5120**.
+
+And there is an arithmetic problem to settle at zero boot cost before any boot is spent on it:
+`PITCHALIGN` is `log2(pitchalign / 16)` (`a3xx.xml:1726`), so the client's pitch needs
+`log2(5120 / 16) = log2(320) = 8.32` — **not an integer, and the field cannot express it.** fd3 never writes
+`PITCHALIGN` at all (`ref/fd3/` has no occurrence), which suggests the field is inert for a single-level
+LINEAR texture and 0 is the reference's value. That has to be read before it is measured, not after: it is the
+one field whose correct value for the client's surface may be "leave it alone".
+
+**Still open, and unchanged by this:** the UV is a constant per draw, so the band is one texel. Compositing
+the client's frame still needs a varying, which is M6.1 and is parked (§7.175).
