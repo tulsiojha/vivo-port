@@ -13032,3 +13032,91 @@ The way out is that the declaration's success does not need the reader at all: *
 retires is visible in the fences and in `changed` on the driver's own page, with no varying read anywhere.**
 So the next boot goes back to the declaration, on the one hypothesis never tested: b611's placement fallback
 at `:11960` — that these registers cannot be written per-draw at all.
+
+## §7.172 b631: the varying state moves to where the reference puts it — and the audit that says no register is missing
+
+### The citation the placement rested on was wrong
+
+The VPC block — `VPC_ATTR`, `VPC_PACK`, `VPC_VARYING_INTERP[0..3]`, `VPC_VARYING_PS_REPL[0..3]` — sat
+about 700 dwords **before** `PC_PRIM_VTX_CNTL`, and the comment that put it there said fd3 emits it
+"immediately before the draw (`fd3_program.c:413`)". Line 413 is a blank line inside the
+interpolation-mode loop. The actual emit is at `:461-467`, inside `fd3_program_emit`, and
+`fd3_emit.c:704` calls `fd3_program_emit` **after** the `PC_PRIM_VTX_CNTL` write at `:628`. The
+reference's order is:
+
+| | register | where |
+|---|---|---|
+| 1 | `PC_PRIM_VTX_CNTL` (`STRIDE_IN_VPC`) | `fd3_emit.c:628` |
+| 2 | `SP_VS_CTRL_REG1`, `SP_VS_OUT` | `fd3_program.c:276-319` |
+| 3 | `SP_FS_CTRL_REG1` (`INITIALOUTSTANDING`) | `fd3_program.c:353-356` |
+| 4 | `VPC_ATTR`, `VPC_PACK`, `INTERP`, `PS_REPL` | `fd3_program.c:461-479` |
+| 5 | the shaders, then the draw | `fd3_program.c:487-500` |
+
+This driver's order was the reverse on the one pair that can deadlock: it told the VPC to produce two
+attributes (`TOTALATTR` 2) **before** it told the VPC the stride those attributes are laid out with
+(`STRIDE_IN_VPC` 2). A VPC sizing an attribute run from a stride it does not have yet has nothing to hand
+the SP, and the SP waits for it — `busy VPC,SP,HLSQ`, `fault 0`, parked at `CP_WAIT_FOR_IDLE`, which is
+the signature every declaring build since b623 has produced.
+
+### Why an order fault and not a sixth value
+
+Five nulls changed a **value** on a declaration that is complete: b623 (the producer set), b627
+(`INITIALOUTSTANDING`), b628 (`TOTALVSOUTVAR` 2), b629 (`A_REGID` 4), b630 (`ldlv` OFF 32). All
+byte-identical. The surviving invariant is **binary** — every build that declares *any* varying hangs,
+every build that declares none draws — and a binary cannot be fixed by a value. It can be produced by an
+order fault, because a zero `TOTALATTR` makes the stride irrelevant: with nothing declared, the two orders
+are indistinguishable. No value theory and no order theory could be told apart until the order itself was
+varied.
+
+### The completeness audit (zero boot cost)
+
+Every register `fd3_program_emit` writes is written by this driver. The `OUT_PKT0` list resolves to
+`HLSQ_CONTROL_0`, `SP_VS_CTRL0/1`, `SP_VS_OBJ_OFFSET`, `SP_VS_LENGTH`, `SP_VS_OUT`, `SP_VS_VPC_DST`,
+`SP_FS_CTRL0/1/2`, `SP_FS_OBJ_OFFSET`, `SP_FS_LENGTH`, `SP_FS_MRT[0]`, `SP_FS_OUTPUT`,
+`SP_FS_FLAT_SHAD_MODE_0`, `SP_SP_CTRL`, `VPC_ATTR`, `VPC_VARYING_INTERP`, `VPC_VARYING_PS_REPL`. The only
+one absent is `VFD_PERFCOUNTER0_SELECT`, where fd3 writes 0.
+
+The values are the reference's, checked field by field against `a3xx.xml`:
+
+- `VPC_ATTR.THRDASSIGN(1)` is bit 12 — `A306_D4_VPC_ATTR` has `1U << 12`.
+- `VPC_ATTR.LMSIZE(1)` is bit 28 — it has `1U << 28`.
+- `VPC_PACK` is `total_in` in both fields (`:466-7`) — the driver writes `NCOMP << 8 | NCOMP << 16`.
+- `STRIDE_IN_VPC` is `align(2,4)/4 = 1`, floored by `MAX2(..., 2)` to **2** (`fd3_emit.c:616-618`) —
+  `A306_D4_PRIMVTX_FD3_VARYING` `0x242` carries exactly bit 1 over `0x240`.
+
+So b631 is **not** a missing register and **not** a wrong value. It is the order, or it is nothing.
+
+### The change
+
+One call, moved. The call count, the register set and every value are b630's; only the position in the
+submission is different. b603/b606/b607 (code added) and b613 (calls removed) both panicked, so the shape
+is preserved deliberately: the array and its single emit move together, still inside a bare scope, still
+executed by every draw. Layer A of the same frame stays a control — it declares nothing, and its bytes
+move with this block, so a layer A that wedges means the *move* broke the control.
+
+### The order witness, because the claim is about position
+
+The claim under test is a claim about **position**, so the capture has to carry a position. Both writes now
+print their ring offset — `PC_PRIM_VTX_CNTL=0x... at w=%u` and `b631 VPC BLOCK at w=%u` — and the VPC
+offset must be the **larger**. A boot that shows the old order did not run this change, and its fences are
+not evidence about the hypothesis; the runner refuses with `order_not_run` rather than reporting.
+
+### The prediction, written before the flash
+
+- **`order_fixed`** — no wedge, band present, control page `changed` > 0 → the VPC sizes its attribute run
+  at `VPC_ATTR` time from the stride it holds, so `TOTALATTR` must follow `STRIDE_IN_VPC`. M6.1's varying
+  then exists end to end and the next question is its **content**.
+- **`wedged_identically`** — 3/4 = 1, 0/4 = 10, NO SURFACE = 11, same `changed` → order is not the axis.
+  The varying path is then complete, at the reference's values, in the reference's order, and still
+  deadlocks; what remains is **structural** — the binning pass, or varying storage this driver has never
+  allocated — and no further register will move it.
+- **`drew_but_empty`** — no wedge but `changed` 0 → the pipe drained and wrote nothing, a different fault.
+- **`panicked`** — the move changed the compiled shape after all; re-do it as a gate.
+
+### A correction owed to b630
+
+`ir3-cat6.xml:247` documents `ldlv` as **"LoaD Local Varying — read directly from varying storage"**. So
+the reader was never the wrong instruction. Byte-identical results at `l[8]` and `l[32]` is equally what
+**empty** varying storage looks like, and §7.171's conclusion ("`OFF` has no effect") is therefore not
+established — the observation stands, the attribution does not. `bary.f` (`ir3-cat2.xml:177`) is not the
+a3xx varying read and was rejected at zero boot cost.
