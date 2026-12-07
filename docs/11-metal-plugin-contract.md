@@ -13176,3 +13176,95 @@ The remaining explanations are structural, and they are not state:
 
 Both are larger than a field. **M6.1's existence question is therefore closed as far as state can take it**,
 and the ladder's next move is a decision about shape, not a register.
+
+## §7.174 Scope for the structural rung: what the VPC needs that state cannot supply
+
+Written to be approved before any code changes. Everything in the first three sections cost no boot.
+
+### 1. Established
+
+The declaration is complete at **register** level (every register `fd3_program_emit` writes is written
+here) and now at **field** level:
+
+| register | fields checked | result |
+|---|---|---|
+| `VPC_ATTR` | TOTALATTR, PSIZE, THRDASSIGN, LMSIZE | 4/4, reference's values |
+| `VPC_PACK` | both fields = `total_in` | match |
+| `PC_PRIM_VTX_CNTL` | STRIDE_IN_VPC = 2 in bits 0:4 | match |
+| `SP_VS_PARAM_REG` | POSREGID 0, PSIZEREGID 0xFC, POS2DMODE 0, TOTALVSOUTVAR 2 (bits 20:24) | 4/4 |
+| `SP_VS_CTRL_REG0/1` | THREADMODE, INSTRBUFFERMODE, footprints, THREADSIZE TWO_QUADS, SUPERTHREADMODE, LENGTH; CONSTLEN, CONSTFOOTPRINT, INITIALOUTSTANDING | match |
+| `SP_FS_CTRL_REG0/1` | same set with THREADSIZE FOUR_QUADS, INOUTREGOVERLAP, HALFPRECVAROFFSET 63 | match |
+
+Also established at zero cost: the draw is a **triangle list** with 6 vertices (`A306_D4_TRIS 1`,
+`VFD_INDEX_MAX=0x5`); `VFD_VS_THREADING_THRESHOLD.REGID_VTXCNT` `0xFC` **is** fd3's "none"
+(`regid(63,0)` = 63×4 = 252); the VS is exactly 5 instructions, so `A306_INSTRLEN 5` is right; and the
+reader really ran (`FS PROG name 1 [fo1] instr0 02c00040`, b630's `ldlv` at OFF 0x40).
+
+### 2. The evidence that fixes the shape of the question
+
+Any **non-zero** engagement of the varying path hangs, in every combination tried:
+
+- `TOTALATTR` 0 with stride 2 (b610/b611) — **nothing to produce**, hangs
+- `TOTALATTR` 1 with stride 0 (b616/b617) — **nothing to lay out**, hangs
+- the consistent set, 2 and 2 (b623/b627/b628) — hangs
+- everything zero (b614 and before) — draws
+
+So this is **not a count mismatch** and it cannot be tuned into consistency. The `TOTALATTR 0 + stride 2`
+case is the decisive one: with no attribute to produce there is nothing for the SP to wait for, yet the pipe
+parks. **The VPC cannot complete for any non-zero engagement**, and the reader is irrelevant — which is why
+the "declaring draw with a non-reading FS" test I had planned is already answered and is not worth a boot.
+
+### 3. The render-pass audit, and why it narrows to one thing
+
+`fd3_gmem.c` is the render-pass state, and it writes 34 registers. Diffing them against this driver leaves
+exactly these absent:
+
+| register | offset | why its absence is consistent |
+|---|---|---|
+| `VSC_BIN_CONTROL` | 0x0c3c | binning pass — not run |
+| `VSC_PIPE` | 0x0c06 | binning pass — not run |
+| `VSC_SIZE_ADDRESS` | 0x0c02 | binning pass — not run |
+| `RB_DEPTH_INFO` | 0x2102 | no depth buffer |
+| `RB_STENCIL_INFO` | 0x2106 | no stencil buffer |
+| `HLSQ_CONST_FSPRESV_RANGE_REG` | 0x2207 | constant-range reservation, not needed for 4 vec4 |
+
+`VSC_BIN_SIZE` (0x0c01) **is** written. So the driver describes a bin **size** but never a bin **pipe**, a
+bin-size **address**, or the bin control — i.e. it has the geometry's dimensions and none of its structure.
+
+**That is the one candidate left.** The VPC is per-bin hardware: interpolation happens within a bin, so a
+varying needs the bin geometry the VSC describes. A position-only draw never asks the VPC for anything, which
+is exactly why every non-declaring build draws and every declaring build parks.
+
+### 4. What the experiment requires
+
+Three register groups, and they cannot all be one boot:
+
+1. **`VSC_PIPE`** — one pipe covering the target (`1242 × 256`, i.e. the band's extent), plus the per-pipe
+   bin counts.
+2. **`VSC_SIZE_ADDRESS`** — a GPU-visible dword the hardware writes bin sizes into. **This is the risk**:
+   the address must be real, GPU-writable memory, and a bad address is a new wedge with a *different*
+   signature, not a null.
+3. **`VSC_BIN_CONTROL`** — with `BINNING_ENABLE` **clear**. The goal is the render pass's bin geometry, not
+   the binning pass; enabling binning would change what is drawn and confound the reading.
+
+Ordering: after the tile/target setup, **before** `PC_PRIM_VTX_CNTL` — the same relationship
+`fd3_gmem.c:944` establishes between the VSC setup and the draw.
+
+### 5. How each result would be read
+
+- **VPC stall gone** (`fences 4/4`, band present, `changed` > 0) → the bin geometry was the missing input,
+  the varying exists end to end, and M6.1 closes.
+- **Same stall, same numbers** → the VPC needs the actual binning pass, not just its geometry, and the
+  ladder must run one — which means raising the target count and changing what is drawn.
+- **New wedge signature** (`fences 2/4`, HLSQ-only, or a fault) → the VSC write itself is wrong and says
+  nothing about varyings. Revert; do not carry it forward as a null.
+
+### 6. Recommendation and its honest cost
+
+This is a sub-milestone, not a boot: three register groups, one new GPU-visible buffer, one new ordering.
+Landing it as one boot would make a failure unattributable, which is the error this project has paid for
+most often.
+
+The alternative is to **park M6.1** and spend the next boots on M6.2 (the descriptor) or M6.3 (the client's
+quad), which are not blocked by this. I would rather park it than flash a change I cannot read — but if the
+varying is the gate for everything after it, the three-boot ladder above is the shortest honest path.
