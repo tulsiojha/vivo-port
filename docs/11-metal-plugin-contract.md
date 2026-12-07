@@ -13325,3 +13325,116 @@ driver drives the VPC that the reference diff cannot see, and finding it is a re
 The ladder moves to **M6.2, the descriptor**, whose blocker is a *measured* defect with a known shape
 (PER-ARM LATCH, §7.106) and whose test does not need a varying: the FS already takes its UV from constants
 (`c0 * 0.25`), so a textured quad is reachable without M6.1.
+
+## §7.176 b632 (pre-registered): M6.2 — does the TP decode WIDTH, HEIGHT and PITCH?
+
+Image `out/b632-b1.img`, `sha256 50818427…`. Runner `tools/b632-run.sh`. Written before the flash; the
+verdict set below is the one the runner implements, and `tools/verdict-exclusive.sh --cover` was run against
+fourteen synthetic logs first — fourteen distinct verdicts, one per log. That is the check this project has
+been burned by skipping, and it costs nothing.
+
+### The gap M6.2 names
+
+Every texture this driver has sampled has been **16x16 RGBA8 at pitch 64**. The client's surface is
+**1242x2208 at pitch 5120**. So `TEX_CONST_1.WIDTH`, `TEX_CONST_1.HEIGHT` and `TEX_CONST_2.PITCH` are three
+fields that have never been decoded at any value but one.
+
+**"The sampler works" (b565) is not evidence that they are decoded.** A TP that ignored all three and
+hard-wired 16/16/64 would have produced every texture result this project holds — including b565's
+coordinate walk, which is the result most often cited as proof that the sampler is understood. That is the
+b602 trap in its general form: an instrument reporting faithfully about a subject that is not the one under
+test.
+
+### The instrument: a page that describes itself
+
+Page C is 64x64 RGBA8 at pitch 256 — 16 KB, four pages, the first texture in this driver larger than one
+page — and every texel encodes its own coordinate:
+
+```
+texel (x, y)  ->  byte0 = x, byte1 = y, byte2 = 0x80, byte3 = 0xff
+stored dword  ->  0xff80yyxx
+```
+
+Byte 2 is a **marker**: no texel of page A or page B carries `0x80` there. Checked, not assumed — page A is
+`0xffffffff` / `0x00000000` / `0x8000ff00` and page B is `0xff0000ff` / `0xff00ff00` / `0xffff0000` /
+`0xffff00ff`, whose byte 2 is one of `0x00` or `0xff`. So a dword with `byte2 == 0x80` can only have come
+from page C. That separates "the descriptor moved" from "the fetch still reads the old page" with a bit
+pattern rather than an inference.
+
+The byte order is **measured, not assumed**: b621 pinned it by storing `kFsConst = (0.25, 0.5, 0.75, 1.0)` and
+reading `0xffbf8040`, so the shader's x reaches byte 0 and the target is BGRA8. `sam` writes `r0.xyzw` from
+the texel in the format's own channel order with SWIZ identity and SWAP 0, so the round trip is byte0 ->
+byte0 and the readout decodes without a permutation.
+
+### The sweep is across draws, not across pixels
+
+`kIr3SamTex` reads its UV from `c0.x`/`c0.y` — **a constant per draw**. Every fragment of a draw samples one
+texel, which is why b623 could call this program blind and why it is sharp here: the coordinate is a
+constant the CPU sets, and b584 measured that the FS constant block arrives from the declared address on
+every draw.
+
+So the sweep is three probes on successive band draws, and **this is why M6.1 being parked does not block
+M6.2**:
+
+| probe | u = v | u·64 | texel | expected dword |
+|---|---|---|---|---|
+| 1 | 0.15 | 9.60 | 9 | `0xff800909` |
+| 2 | 0.55 | 35.20 | 35 | `0xff802323` |
+| 3 | 0.85 | 54.40 | 54 | `0xff803636` |
+
+None is a texel boundary, so the answer does not depend on which side of a boundary the TP rounds to — the
+ambiguity b565 had to design a 2x2 block around.
+
+### One precondition, and it is checked rather than assumed
+
+`OP2_FB_LAYER_B_VAR` goes **1 -> 0**. With it at 1, layer B is the declaring submission: b631 measured it
+stalling at `3/4` with the ten draws after it reading `0/4`, so layer B's rows are never written and the pipe
+is wedged for exactly the measurement this boot needs. This restores b614's known-good configuration. It
+changes no register the texture path reads and no program byte, and the verdict **refuses** if any band line
+prints `var 1` rather than trusting the define.
+
+### The prediction, with four distinguishable families
+
+Each family is a distinct **triple**, so one field wrong is a different fingerprint and not just a different
+colour:
+
+| verdict | observed triple | reading |
+|---|---|---|
+| `descriptor_ok` | `0909 / 2323 / 3636` | W, H and PITCH are all decoded. 64x64 at pitch 256 is read correctly. |
+| `width16` | `0202 / 0808 / 0d0d` | PITCH arrived, W and H did not — the TP computed the texel with 16/16. |
+| `pitch64` | `0209 / 0823 / 0d36` | W and H arrived, PITCH did not — y is divided by four, the exact signature of a 64-byte stride over a 256-byte page. |
+| `width16_pitch64` | `0002 / 0208 / 030d` | Neither arrived: the fetch behaves exactly as it did for page A/B, so the block it walks is not the block this build wrote. |
+
+Plus the refusal branches: `wrong_image` (no init marker), `panicked`, `still_declaring` (the precondition
+failed), `wrong_program` (the band's first two instruction dwords are not `00000000 20244004` — if they are
+`02c00040 c7c20000` it ran the **varying reader** and its flat dword would look like a wrong texture),
+`no_descriptor` (the boot never reached the texture setup), `no_band` (no row carried a colour),
+`no_marker` (page C is not being read), `unknown_family` (marked dwords, none predicted), `partial` (one
+family, some members — a draw that did not sample), `mixed` (two families in one boot — the per-arm latch,
+§7.106, in the texture state).
+
+### What `descriptor_ok` would and would not mean
+
+It would mean the descriptor's geometry fields are decoded, which is the last thing between this driver and
+a real surface. It would **not** mean a frame can be composited: the UV is still a constant per draw, so the
+band is still one texel. The next boot after it points the same descriptor at a real IOSurface at pitch 5120
+and asks whether the *address* holds; the UV problem stays M6.1's, and M6.1 is parked (§7.175).
+
+### Two reader defects fixed on the way, both found without a boot
+
+1. **`b584`'s witness line had seven conversions and six arguments** since b584 itself. `expect 0x%02x%02xffff`
+   is three conversions, and the argument list supplied two, so `(tag %u` was fed the string pointer and
+   `from %s` was fed whatever followed. **That line has never printed the tag it names**, and b584's verdict
+   read it as a measurement. The compiler said so on every build since — `more '%' conversions than data
+   arguments` — which is its own lesson: a warning that repeats is still a warning. The form is now one
+   conversion per fact, because the dword's byte order is exactly what the line exists to report and
+   rebuilding it inside the format string was the thing that broke.
+2. **The runner's first identity check was unsatisfiable and its second was wrong.** It grepped the image for
+   the b632 note above `kOp2FsProgs` — a **comment**, which is not compiled and which no image can contain —
+   and it refused any image carrying b631's markers, which b632 legitimately keeps because it builds on
+   b631. A check that always refuses is as useless as one that always passes. The identity marker is now a
+   separate init string (`b632 M6.2`), and the program is witnessed **by its bytes at runtime**, not by a
+   name in a table.
+3. **`no_descriptor` was a dead branch** until (2) was fixed: the identity string was a substring of the
+   descriptor line, so a boot that never reached the texture setup read as `wrong_image`. "The image is
+   wrong" and "this image never got there" are different statements and must not be the same word.
