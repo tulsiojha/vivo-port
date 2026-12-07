@@ -254,7 +254,18 @@ fi
 echo
 echo "=== the facts, measured from the log ==="
 SZ=$(wc -c < "$L" 2>/dev/null || echo 0)
-P=$(grep -ac 'OP2 PANIC' "$L")
+# --- AN EMPTY CAPTURE IS NOT A WRONG IMAGE (b633, first run).
+#
+# The first b633 flash captured 0 bytes -- the phone did not enumerate after the
+# reboot -- and the harness reported `wrong_image`, because the identity marker
+# was absent from an EMPTY log. That is the trap RULES.md names: "wrong image"
+# and "the boot never got there" were the same word, and the second one is what
+# had actually happened.
+#
+# A capture has to carry something before its contents can be a claim about the
+# image, so this is checked FIRST and refuses on its own token.
+CAPTURE_MIN=64
+P=$(grep -ac 'OP2 PANIC' "$L" 2>/dev/null || echo 0)
 DESCN=$(grep -ac 'b633 DESCRIPTOR page C' "$L")
 BANDN=$(grep -ac 'b633 BAND ' "$L")
 BAND=$(grep -ac 'b623 band ' "$L")
@@ -410,7 +421,17 @@ fi
 echo
 echo "=== reading it ==="
 echo
-if ! grep -aqF "$MARK" "$L"; then
+if (( SZ < CAPTURE_MIN )); then
+    echo "    VERDICT: no_capture"
+    echo "    THE CAPTURE IS EMPTY ($SZ bytes), so it carries no statement about"
+    echo "    the image at all. This is NOT 'wrong_image': the identity marker is"
+    echo "    absent because NOTHING was read, not because the build is wrong."
+    echo "    -> The phone did not enumerate after the reboot. Check, in order:"
+    echo "       is it powered and does it appear in \`fastboot devices\` or as"
+    echo "       /dev/cu.usbmodem*; is the cable seated; did it hard-reset. The"
+    echo "       flash itself succeeded (see the flash log), so the image is on"
+    echo "       the device -- this is a capture-path failure, not a write one."
+elif ! grep -aqF "$MARK" "$L"; then
     echo "    VERDICT: wrong_image"
     echo "    THE IMAGE WAS NOT b633. The init marker is absent and it prints"
     echo "    unconditionally, so this is not a dead boot's silence."

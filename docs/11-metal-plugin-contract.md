@@ -13688,9 +13688,10 @@ its observed set is exactly `{0xff800009, 0xff800223, 0xff800336}` — b632's cr
 | `mixed` | the mapping is not the identity — the latch |
 | `unattributable` | the rows could not be paired, so the criterion cannot be evaluated: a refusal |
 | `no_marker` | no dword carries 0x80 or 0x81 in byte 2; the fetch is not reading page C |
+| `no_capture` | the capture is empty: nothing was read, so nothing is claimed (§7.180) |
 | `no_descriptor` / `no_band` / `wrong_program` / `still_declaring` / `panicked` / `wrong_image` | the standing refusals |
 
-`tools/verdict-exclusive.sh --cover` over fifteen fixtures: **15 fixtures, 15 distinct verdicts, PASS** — one
+`tools/verdict-exclusive.sh --cover` over sixteen fixtures: **16 fixtures, 16 distinct verdicts, PASS** — one
 `VERDICT:` per log and every outcome reachable. `tools/b633-fixtures.py` generates them, so the coverage claim
 is re-runnable rather than a transcript.
 
@@ -13707,3 +13708,41 @@ visible. The runner now carries that note beside the code.
 boot needs the phone in fastboot. The ladder is in §7.178: if this returns `width4` or `pitchalign4096`, the
 client's 1242×2208 surface cannot be sampled in place at pitch 5120 and a copy to a describable pitch is the
 cheap path — which is a change of plan for M6.3, not a failure of this boot.
+
+## §7.180 — b633 first flash: the phone did not enumerate, and the harness called it a wrong image
+
+**No result about the pitch.** The flash itself succeeded — `Writing 'boot' OKAY [ 0.273s]`, 11.6 s total —
+and then `fastboot reboot` returned, and the capture produced **0 bytes**. The phone never came back: no
+`/dev/cu.usbmodem*`, no `fastboot devices` entry, and nothing Android- or Qualcomm-like in the USB tree, over
+a 200-second poll and again several minutes later. Nothing was read, so nothing here is a statement about
+`PITCH`.
+
+### The harness reported the wrong thing, and that is the finding worth keeping
+
+It printed:
+
+```
+VERDICT: wrong_image
+THE IMAGE WAS NOT b633. The init marker is absent and it prints unconditionally, so this is not a dead
+boot's silence.
+```
+
+Every clause of that is true and the conclusion is false. The marker was absent because **the log was
+empty** — the harness never distinguished "the image is wrong" from "the capture contains nothing", which is
+precisely the rule RULES.md states as *a check must tell "absent" from "the boot never got there"*. The
+verdict was confident, specific and about the wrong object.
+
+The fix is a `no_capture` token, checked **first**, on `SZ < 64`, that refuses on its own words and says the
+capture path failed rather than the image. Its message names the three things to check (power, enumeration,
+cable) and states that the flash succeeded, so the image is on the device.
+
+This is the second time in this milestone that a criterion passed while measuring the wrong thing — b632's
+set match, and now this. The pattern is the same: **the check was about the presence of a string, and the
+absence of the string had two causes that the check could not tell apart.** Coverage is now **16 fixtures,
+16 distinct verdicts**, `--cover` PASS, with `no_capture` among them.
+
+### What is not established
+
+Nothing about pitch 5120, PITCHALIGN 0, or the padding instrument. The page, the descriptor and the
+predictions in §7.178 stand unchanged and untested. The device needs to be powered and re-enumerated before
+this boot can be read; until then the image is on the phone and unmeasured.

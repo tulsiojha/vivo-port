@@ -130,6 +130,10 @@ CASES["unknown_family"] = boot([
 ])
 
 # --- refusals and structural failures -------------------------------------
+# The phone did not enumerate, so the capture is empty. This must NOT read as
+# wrong_image: nothing was read, so nothing is claimed about the image.
+CASES["no_capture"] = ""
+
 CASES["wrong_image"] = boot(OK_REPS, mark=False)
 
 CASES["panicked"] = boot(OK_REPS, panic=True)
