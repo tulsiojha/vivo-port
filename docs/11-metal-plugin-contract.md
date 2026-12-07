@@ -12960,3 +12960,75 @@ now exhausted, so it is the next thing that can still change the picture.
 - **the histogram is byte-identical** → OFF is inert, b618's derived encoding is not addressing local memory,
   and **every slot reading since b624 measured one fixed location.** The content half of b624/b625/b626 would
   have to be retracted.
+
+## §7.171 b630: the `ldlv` encoding is correct and `OFF` has no effect — the reader is not addressable
+
+### The boot
+
+`kIr3FsVarCol[0]`: `0x02C00010 -> 0x02C00040`, i.e. `ldlv.f32 r0.xy, l[8], 2` → `l[32]`. One immediate. The
+capture is 782,591 B, `PANIC 0`, and **every number is b626/b627/b629's**: 12 band draws, 6 `SET COMPLETE`,
+`fences 3/4` = 1 draw, `0/4` = 10, `NO SURFACE` = 11, `changed 0/4096`, `DISTINCT` 4, the same four dwords
+`0xff400000 x3058`, `0xff40ff00 x954`, `0xff401d00 x8`, `0xff401700 x8`.
+
+**`OFF` 8 and `OFF` 32 give byte-identical output.** The offset field does not steer the read.
+
+### The encoding is not the explanation — verified field by field
+
+The tempting conclusion is "b618's derived encoding is wrong". It is not. Decoded against
+`ref/mesa-22.3.6/ir3-cat6.xml:245-263`:
+
+| field | XML | `0x02C00010`/`0xC7C20000` | `0x02C00040`/`0xC7C20000` |
+|---|---|---|---|
+| bit 0 | `0` | 0 | 0 |
+| `OFF` 1:13 | uint | **8** | **32** |
+| `SRC` 14:21 | don't care | 0 | 0 |
+| 22:23 | `11` | `11` | `11` |
+| `SIZE` 24:31 | uint | 2 | 2 |
+| `DST` 32:39 | `#reg-gpr` | 0 (r0) | 0 (r0) |
+| `OPC` 54:58 | `11111` | `11111` | `11111` |
+
+Every field matches, both times. **The instruction is a well-formed `ldlv` with the offset it was told to
+use**, and the hardware returns the same bytes for two different offsets.
+
+### What the XML does say that was missed
+
+`ldlv` and `ldl`/`ldlw` are different addressing modes, and the difference is in the type of `OFF`:
+
+- `ldl`/`ldlw` (ir3-cat6.xml:208-232): `<field low="1" high="13" name="OFF" type="offset"/>` plus
+  `SRC` 14:21 as the base, displayed `l[{SRC}{OFF}]` — a base register plus a byte offset.
+- `ldlv` (:245-263): `<field low="1" high="13" name="OFF" type="uint"/>`, `SRC` is `xxxxxxxx` (don't care),
+  displayed `l[{OFF}]` — **the offset IS the address; there is no base.**
+
+b618 derived the field layout from the `ldl` family and applied it to `ldlv`. The bits happen to be right, so
+that error was harmless — but it means the model was wrong: for `ldlv` there is nothing to add `OFF` to, and
+`SRC` being don't-care means the instruction carries no other address input. If the hardware ignores `OFF`,
+there is no second way to name a slot in this instruction at all.
+
+### The correction this forces on b624-b626
+
+Two different things were being read in those boots, and only one of them is affected:
+
+- **b624 and b626 read the FRAMEBUFFER** (the band probe and `gOP2DrawBox`). Those observations stand on
+  their own: the band's value is constant within a draw, and the control box is 74.7 % / 23.3 % of two
+  dwords. A pixel is a pixel whatever produced it.
+- **The attribution of those pixels to "the varying at `l[0]`" does not stand.** If `ldlv` cannot be shown to
+  address a slot, then "`l[0]` is per-draw state, not a coordinate" and "neither population interpolates"
+  are statements about *some* local-memory location, not about the declared varying. b625's null — "`l[8]`
+  is byte-identical to `l[0]`" — is now explained by the offset not working, not by the two slots holding
+  equal data.
+
+So the honest status of M6.1's content half: **the pixel observations are sound, the slot attribution is
+unsupported.**
+
+### The dependency that decides the next boot
+
+The reader cannot be validated independently. Local memory is written only by the VS → VPC path, and that
+path is exactly the thing that wedges, so there is no way to place a *known* value in a known slot while the
+declaration is broken. **Reader validation requires a working declaration; interpreting the declaration
+requires a working reader.** That is circular, and it means the reader must be left alone until the
+declaration works.
+
+The way out is that the declaration's success does not need the reader at all: **a declaring draw that
+retires is visible in the fences and in `changed` on the driver's own page, with no varying read anywhere.**
+So the next boot goes back to the declaration, on the one hypothesis never tested: b611's placement fallback
+at `:11960` — that these registers cannot be written per-draw at all.
