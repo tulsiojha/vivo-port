@@ -12572,3 +12572,22 @@ is not that branch. The half-width comparison (`left != mid`) is reported beside
 post-hoc** — it is the test a ramp cannot pass, but it was not registered before the flash, so the verdict
 token stays `mixed` and the reading is stated in prose with its reason. A criterion may be added after a
 boot only if it is named as added.
+
+### One alternative this does NOT exclude, and it is one immediate away
+
+The conclusion above is "the VPC is not interpolating". That is the reading if `l[0]` **is** the varying
+space. It is not the only one, and the driver's own convention argues against it:
+
+> `SP_VS_VPC_DST[0]` is written as **8** — "r0 is 0..3, the clip position is 4..7, so the first varying slot
+> is 8. The fragment stage's `ldlv ... l[8]` reads exactly this location."
+
+So the declared varying lands at **`l[8]`**, and every boot from b618 to b624 read **`l[0]`**. b618's own
+note says `l[0..3]` "should already hold the interpolated position" — that was the hypothesis under test, not
+a measurement, and what b624 measured is consistent with `l[0]` being something else entirely: the vertex
+stage's register file, which is a **snapshot taken once per draw**. A snapshot is exactly what a value that
+is constant within a draw and different between draws looks like.
+
+So before any work on the interpolator, one immediate settles it: **read `l[8]` instead of `l[0]`**, same
+program shape, same five instructions, same state. If `l[8]` ramps, the varying was always being interpolated
+and the last seven boots were reading the wrong address — which is the b602 trap in its general form: an
+instrument that reports faithfully on a subject that is not the one under test.
