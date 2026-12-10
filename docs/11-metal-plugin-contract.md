@@ -13997,6 +13997,12 @@ is inside that rectangle. **The instrument destroyed the only thing it had to me
 the instrument, recorded here so no later boot repeats it: *a draw whose destination covers the rows it samples
 is a destructive read.*
 
+**That content is not the client's frame, and its origin is not established.** It cannot be the quad — the quad
+is dropped (§ below). It is not the driver's own sweep either: all fourteen `b587 M3 surface 2` boxes are
+`rows 0..63 cols 0..63`, while this content spans `x 0..1240`. So it is pre-existing (a boot logo or a
+status-bar strip written before this driver took an interest), and this boot does not say which. Recorded as a
+null rather than assigned to a convenient author.
+
 But it is the smaller half. Even at the first iteration the three probes (rows 883/1368/1876) were below the
 content and read zero, so the surface was already empty where they looked.
 
