@@ -13813,3 +13813,146 @@ is understood well enough to describe the client's surface.
 `HEIGHT 2208` — and the sampler becomes the read primitive for the client's frame. The UV is still a
 constant per draw, so this samples one texel of the client's frame; compositing the whole thing still needs
 the varying, which is M6.1 and is parked (§7.175).
+
+## §7.182 — b634 pre-registered: the band's texture subject becomes the client's own surface
+
+Built, packaged and proven before any flash. Image sha256
+`4b9425fd7510f1c161ecda427912afd15874aeb92b1af0a776aa963f87883b0b`; kernel
+`0b91809368c568cf34ded2527fa19c8002d155e7ea28175a9282e4d0454111d1`.
+
+### What has never happened
+
+b633 closed the descriptor: page C, 64×4 RGBA8 at pitch 5120, and the TP used PITCH. The descriptor is
+understood. But every colour this driver has ever painted came from **page C** — a page *we* fill, whose texel
+`(x,y)` is the encoding `0xff80yyxx`. That was the right instrument for decoding a descriptor and it is the
+wrong subject for anything else: a colour from it says what the *descriptor* does, not what the *client's
+frame* holds. The compositor copies surface 2 (1242×2208 at bpr 5120) over the FB on every present, and this
+driver has never read one pixel of it back through the GPU.
+
+b634 points the sampler at that surface.
+
+### The change, in one line
+
+In `op2_gpu8916_draw_band`, look up the surface the draw was asked for, take its physical base, offset,
+width, height and bytesPerRow, and read the three probe pixels **on the CPU** before the draw. In
+`drawPrepare`, if those five globals are set, build `TEX_CONST_1`/`TEX_CONST_2` from *them* and point `mb[0]`
+at `phys + offset`; otherwise keep page C exactly as b633 left it.
+
+The descriptor is built from the surface's own numbers, not from constants, for the reason the `A306_TEX_C_*`
+block already states: a page and its description must be one set of numbers. A hard-coded 1242 beside a
+runtime width would be two, and b593's `sw 32` beside `w 1242` is what that costs.
+
+### The prediction is a CPU read, and that is the whole instrument
+
+The client's frame is not ours, so its content cannot be predicted from an encoding the way page C's can.
+What *can* be predicted is the dword at the address the TP must compute — and the CPU can read exactly that
+address. So the driver reads the three probe pixels before the draw and prints them; the test is equality
+between what the CPU found and what the band painted. The round trip is exact **regardless of channel order**
+(b621: byte0 → byte0), so this does not depend on BGRA vs RGBA at all.
+
+**The read-count is printed beside the predictions, and the runner refuses when it is not 3/3.** A prediction
+of `0x00000000` is ambiguous between "the frame is black there" and "the read was skipped because `kaddr`
+was 0 or the texel fell outside the allocation". Those are *black* and *never got there*, and this project's
+rule is that a check must tell them apart. `kaddr` is printed on the same line so the two are separable.
+
+### The self-reference, which cost a design pass
+
+**The band covers rows 0..511 of the surface it samples.** The band's rectangle is filled with the
+`0xa5a5a5a5` sentinel *before* the draw (`op2_fb_band_fill`), so a probe at row 331 would have read **our own
+fill**, and the GPU's fetch would have raced the draw overwriting the very rows it samples.
+
+That is a prediction of the instrument, not of the client's frame, and it would make a `surf_sampled` verdict
+a statement about our own fill. So the surface gets its own probe table, `kOp2TexUVSurf`, whose rows are all
+below 512:
+
+| probe | u = v | texel | offset |
+|---|---|---|---|
+| 1 | 0.40 | (496, 883) | 883·5120 + 496·4 = 4,522,944 |
+| 2 | 0.62 | (770, 1368) | 1368·5120 + 770·4 = 7,007,240 |
+| 3 | 0.85 | (1055, 1876) | 1876·5120 + 1055·4 = 9,609,340 |
+
+Every product is non-integer (`883.20`, `1368.96`, `1876.80`), so the texel is unambiguous under NEAREST and
+does not depend on which side of a boundary the TP rounds to — b565 had to change a 2×2 block for exactly that
+reason, and this boot does not. The `tx`/`ty` columns are left 0 on purpose: for this subject they are
+*computed* from the surface's own extent, and storing them would be a second source of truth that could drift
+from the one the read uses.
+
+### The blast radius, and why it is witnessed rather than assumed
+
+The descriptor is latched **per arm** (§7.106), and the band is its own ring submission — so a descriptor
+written for the band's arm cannot reach the client's draws. That is a *claim*, so this boot measures it.
+
+The obvious witness is wrong: the first non-band draw happens **before** the band ever runs, because the
+client draws every frame. That line proves a non-band draw describes page C, which was already true in b633;
+it does **not** test the claim this boot rests on. A witness that fires on the wrong side of the event is the
+b555 shape — a trace whose condition never clears reporting on unrelated code.
+
+So the band's own draw raises `gOP2TexBandRan`, and the first non-band draw **after** it prints
+`NONBANDAFTER`. That one is the measurement. Both lines print the actual dwords *and* the expected page C
+constants, so a reader compares actual against expected on one line rather than across two.
+
+### The criterion: attribution, not a set match
+
+b632 matched the **set** of three dwords; b633 replaced that with per-row attribution and b634 keeps it.
+Every row line is compared against the prediction printed by **its own band draw**, and the pairing is
+geometric: layer A draws 1242×512, layer B draws 1242×256 second and covers the top rows, so `r < 256` carries
+layer B's probe and `r >= 256` layer A's.
+
+**What it cannot do, stated up front.** A CPU read of an arbitrary frame is only a test if the frame
+*differs* where the probes land. If all three predictions are the same dword, a wrong address returns that
+dword too and the boot cannot tell them apart. So the runner requires at least two distinct predictions and
+otherwise refuses with `degenerate_subject` — it does not pass. That is the b633 confound one level up: a
+value that equals another hypothesis's value has not measured anything.
+
+**Cross-rep consistency is deliberately not required.** The client redraws its frame between reps, so the same
+probe may legitimately read a different dword next rep. b633 could demand consistency because page C was
+written once at init; demanding it here would report a fault on a correct boot. What detects a latch is
+`A_BAD` — a row carrying **another draw's** prediction.
+
+### Verdicts, all eighteen reachable
+
+| token | meaning |
+|---|---|
+| `surf_sampled` | the band painted what the CPU found in the client's own frame; the sampler is a read primitive for it |
+| `mixed` | a row carries another draw's prediction (the latch) or a dword no probe predicted (a live-frame race) |
+| `degenerate_subject` | the frame is flat where the probes land, so a wrong address would pass too — a refusal |
+| `separation_failed` | the `NONBANDAFTER` witness is absent or carries the surface's descriptor |
+| `probe_in_band` | a probe landed in rows 0..511, i.e. in what this driver writes — a prediction of the instrument |
+| `subject_mismatch` | the `b634 SURF` line and b590's own `before` line disagree about the same surface |
+| `wrong_geometry` | the subject is not 1242×2208 bpr 5120: a different question, not a null about this one |
+| `no_prediction` | fewer than 3 CPU reads executed, so a `0x00000000` is ambiguous |
+| `nosurf` | no surface subject; the band kept page C, so nothing here is a statement about the frame |
+| `unknown_subject` | a BAND line names a subject this build does not have |
+| `no_band` / `no_row` | the subject was found but no draw, or no row, followed |
+| `wrong_program` | the band did not run the sampler |
+| `unattributable` | the rows could not be paired, so the criterion cannot be evaluated: a refusal |
+| `still_declaring` | the varying is still declared and the pipe is wedged (§7.166) |
+| `no_capture` | the capture is empty: nothing was read, so nothing is claimed (§7.180) |
+| `panicked` / `wrong_image` | the standing refusals |
+
+`tools/verdict-exclusive.sh --cover` over eighteen fixtures: **18 fixtures, 18 distinct verdicts, PASS** — one
+`VERDICT:` per log and every outcome reachable. `tools/b634-fixtures.py` generates them, so the coverage claim
+is re-runnable rather than a transcript.
+
+### Two defects the fixtures caught before any flash
+
+**The SURF line prints "texel" once, not three times.** The runner parsed three `texel x,y) 0x…` matches; the
+driver emits the texel only before the first prediction and then just the dword for the second and third. The
+runner reported `degenerate_subject` on a correct log. The fixtures found it; the alternative was a boot read
+as a failure of the part.
+
+**A failed separation is a precondition, not a `mixed`.** The first draft tested `A_BAD > 0` before
+`SEP_OK`, so a leaked descriptor was reported as `mixed` — which masks the cause, since a `mixed` reading is
+then taken from the client's draws as well. Reordered so `separation_failed` precedes it.
+
+### Not yet done
+
+**Nothing has been flashed.** `PREFLIGHT_ONLY=1` passes and proves the image without touching the device; the
+boot needs the phone in fastboot. `op2_fb_last_shown_id` is the surface the compositor copies, so the band is
+aimed at the client's frame by construction — but if `nosurf` or `wrong_geometry` comes back, the finding is
+about *which* surface that is, and is worth more than a colour.
+
+**What a pass closes and what it does not.** `surf_sampled` makes the sampler a read primitive for the
+client's frame — **one texel per draw**, because the UV is a constant in `c0.xy` and the sweep is across
+draws. Compositing the whole frame still needs a per-fragment UV, which is the varying, which is M6.1 and is
+parked (§7.175).
