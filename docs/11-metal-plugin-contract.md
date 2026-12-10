@@ -13956,3 +13956,109 @@ about *which* surface that is, and is worth more than a colour.
 client's frame — **one texel per draw**, because the UV is a constant in `c0.xy` and the sweep is across
 draws. Compositing the whole frame still needs a per-fragment UV, which is the varying, which is M6.1 and is
 parked (§7.175).
+
+## §7.183 — b634 r1: `degenerate_subject`, and the reason is not the GPU. The client's quad is logged and dropped
+
+Booted 240 s, 862,629 B captured, `PANIC 0`, one session. Image `4b9425fd…` as pre-registered.
+
+### What the boot measured
+
+| fact | value |
+|---|---|
+| subject | surface **2**, `0xb13e4000 + 0x0`, **1242×2208 bpr 5120**, seg `0xac8000` |
+| corroboration | b590's own `before:` line says `1242x2208 bpr 5120` — an independent writer, same numbers |
+| CPU reads | **3/3 executed**, `kaddr 0xfffffff0046c8000` |
+| predictions | `(496,883) 0x00000000`, `(770,1368) 0x00000000`, `(1055,1876) 0x00000000` |
+| rows | **56/56 matched their own draw's prediction** |
+| separation | `NONBANDAFTER` **absent** |
+| verdict | **`degenerate_subject`** |
+
+So every mechanism the boot was built to test works. The lookup found the surface; the descriptor was built from
+its own geometry; the CPU read the three addresses the TP must compute; the GPU returned the same dword in all
+56 rows. **And the dword was zero everywhere, so none of it distinguishes a correct address from a wrong one.**
+The refusal is right.
+
+### Why the surface is empty — and it is not the sampler
+
+`b590 before` at the first band iteration reports `nz 212/43056 content x 0..1240 y 0..56`. At the second, and
+every one after it, `nz 0/43056`. **Between those two lines the only writes to surface 2 are the band's own two
+draws** — `geom 1242x512/5120` and `geom 1242x256/5120`, no client draw, no clear:
+
+```
+b590 before: ... nz 212/43056 content x 0..1240 y 0..56
+F4b: draw id 2 phys 0xb13e4000 ... geom 1242x512/5120 ... first 0x00000000
+b634 BAND 1242x256 probe 2 ...
+F4b: draw id 2 phys 0xb13e4000 ... geom 1242x256/5120 ... first 0x00000000
+b590 before: ... nz 0/43056 content x 4294967295..0 y 4294967295..0
+```
+
+The band samples zero and paints zero across rows 0..511, and the surface's only content — 57 rows at the top —
+is inside that rectangle. **The instrument destroyed the only thing it had to measure.** That is a finding about
+the instrument, recorded here so no later boot repeats it: *a draw whose destination covers the rows it samples
+is a destructive read.*
+
+But it is the smaller half. Even at the first iteration the three probes (rows 883/1368/1876) were below the
+content and read zero, so the surface was already empty where they looked.
+
+### The real finding: `backboardd` draws a quad and the shim throws it away
+
+The log carries the whole client path, and it is not a GPU problem at all:
+
+```
+OP2 SURF: backboardd create id 2 1242x2208 fmt 0x42475241 bpe 4 bpr 5120 planes 0 size 11304960 keys 9
+OP2 SURF: backboardd phys id 2 0xb13e4000 +0xac8000 bpr 5120 contig 1 below4g 1 scanout 0
+OP2 METAL:   texture pf=80 1242x2208 surface=0x145e0cdc0 id=2 plane=0
+OP2 METAL:   setViewport 0.0,0.0 1242.0x2208.0 z=0.00..1.00
+OP2 METAL:   buffer len=262144 options=0
+OP2 METAL:   setVertexBuffer idx=0 off=64 len=262144
+OP2 METAL:   DRAW indexed type=3 count=6 itype=0 off=320
+OP2 METAL:   index bytes [12 B] 0 1 2 2 3 0
+```
+
+`0x42475241` is **BGRA** — the format b621 measured, now confirmed from the creator's own call rather than
+inferred. The surface is `contig 1 below4g 1`, which is exactly what b634's three guards required, and that is
+why the lookup succeeded. The client wraps the surface as a texture, sets a full-panel viewport, binds a 256 KB
+vertex buffer, and issues **one indexed draw of six indices — `0 1 2 2 3 0`, a quad** — twice.
+
+And `tools/op2metal/OP2Metal.m:952-978` is where it dies:
+
+```objc
+- (void)drawIndexedPrimitives:… { … if (gArgLogs < OP2_ARG_LOGS) { … op2_log(@"  DRAW indexed …"); } }
+- (void)drawPrimitives:…        { … if (gArgLogs < OP2_ARG_LOGS) { … op2_log(@"  DRAW …"); } }
+```
+
+Both entry points are **log-only**. They write a line and return. Nothing is encoded, nothing is submitted.
+That is the "frame is traced and DROPPED" of the milestone notes, now a line number rather than a summary.
+
+**So b634's subject was never going to be non-degenerate**, and the boot could not have returned anything else.
+The refusal was correct and the boot was still worth running: it turned an assumption ("the client composes, we
+just cannot read it") into a measurement ("the client composes, the shim discards it, and the surface is empty
+for a reason that has nothing to do with the sampler").
+
+### The program name lines up, which is the good news
+
+The client's second draw selects `ca_uber_fragment_lp0_cp0_fo1` — the **same name** the band has been sampling
+through since b621, and the one `kOp2FsProgs[]` already holds a five-instruction payload for. Its first draw
+uses `…_fo0`, which is a different program and is *not* in the table. The vertex stage is `ca_uber_vertex_lp0`,
+and the index buffer is a quad, so the geometry is four vertices and two triangles — not a varying problem at
+all.
+
+### What this changes
+
+M6.3 is not "read the client's frame". **M6.3 is "make `drawIndexedPrimitives` submit".** The read primitive
+b634 built is ready for it and needs no change: point `mb[0]` at surface 2 (already done), and the frame the
+client finally paints will be readable one texel per draw. The ladder reorders:
+
+1. `drawIndexedPrimitives` forwards the quad — vertex buffer (256 KB at the bound offset), index buffer, the
+   `ca_uber_fragment_lp0_cp0_fo1` program, viewport 1242×2208, target surface 2.
+2. Only then is a non-degenerate `surf_sampled` possible.
+
+### Two things to fix in the instrument before the next read
+
+**The band must not write the rows it samples.** Either move the destination below the probes, or sample only
+rows the draw cannot reach. As built, the first band draw erases the frame it is measuring.
+
+**`NONBANDAFTER` never fired.** With the client's draws dropped, no non-band draw followed the band, so the
+per-arm separation was *not* tested — and the runner's `separation_failed` branch would have said so had
+`degenerate_subject` not come first. When the shim starts submitting, that line becomes reachable and the
+claim becomes measurable.
