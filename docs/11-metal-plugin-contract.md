@@ -14760,3 +14760,102 @@ ramp program is not disturbed.
 The cheaper first move, if a boot is dear: **double `c2.x` and change nothing else.** If `tx` doubles
 the multiply works and the input is wrong; if `tx` does not move, `c2` is not reaching the shader.
 That is a bisect by VALUE, which is the rule this project already paid for.
+
+---
+
+## §7.191 — b638 result: one texel, and the constant index is offset by eight
+
+Flashed, 240 s, 1,522,759 B, PANIC 0, two sessions. The instrument stayed green (page readback =
+the BAND's op dwords, restore reproduced, `RBRC 0xc260` bin 38 coord 3, page C 64x4 pitch 5120), and
+the band's 17 binds all used the page that holds the fragcoord program (`OBJ_START 0x91b3e000`,
+`b637 PAGE 0x91b3e000 prog 4 first 0x10080000 0x40c00004`).
+
+    TEXELS SAMPLED : 192 samples -> 136 exact + 56 byte-cleared, 1 distinct texel
+                     set(tx,ty): (0,0)
+
+**Every one of 192 samples, across both layers and eight readouts, is texel (0,0).**
+
+### My premise for this boot was wrong, and the reference says so
+
+I built b638 on the reading that the program's second dword `0x40C00004` carried a **constant index
+4**, i.e. `c0.x`. That is wrong: `ir3-cat2.xml` `#instruction-cat2-2src` fixes **SRC1 = bits 0:15,
+SRC2 = bits 16:31**, and the low byte of the *second* dword is **DST** (`reg<<2|comp` → `0x04` is
+`r1.x`). So `0x10080000 0x40C00004` is `mul.f32 r1.x, r0.x, <SRC2 0x1008>` and `0x1008` **is** a
+constant operand, as its comment always said. `ir3-cat3.xml` is absent from the vendored set, but
+cat2 carries the same 2src layout and the program is cat2.
+
+**A comment and a field can disagree in either direction.** I trusted the field and distrusted the
+comment; the reference said the comment was right.
+
+### The boot is still decisive, because the two scales disagree
+
+The change I actually made was to `kFsConst[0..1]`, and the sampled texel moved with it:
+
+| boot | `kFsConst[0..1]` | texel | ⇒ u, v |
+|---|---|---|---|
+| b637 | (0.25, 0.5) | (16, 2) | u ∈ [0.250, 0.266), v ∈ [0.500, 0.750) |
+| b638 | (1/1242, 1/512) | (0, 0) | u < 1/64, v < 1/4 |
+
+**The operand does not read `kFsConst[8..9]`.** If it did, both boots would be identical — the two
+dwords are the same in both. It tracks `kFsConst[0..1]`. Solving both for `r0` under
+`u = r0.x · K.x`:
+
+    b637 -> r0.x in [1.000, 1.062)   r0.y in [1.000, 1.500)
+    b638 -> r0.x in [0.000, 19.406)  r0.y in [0.000, 128.0)
+    INTERSECTION: r0 = (1.0, 1.0 .. 1.5)
+
+**`r0` is (1,1). It is not the fragment position, and it is the same constant in both boots.**
+
+### What this establishes
+
+**The UV is a per-draw constant, not a per-fragment value.** Whether that constant is
+`r0 · K` with `r0 = (1,1)` or `K` alone, the fragment position does not enter it — two boots with
+two different scales both produce exactly one texel. So COORD_MASK's `coord 3` (witnessed on the
+band's own ring stream in both boots) is **not** putting the coordinate into `r0`.
+
+That is the answer to §7.186's question as asked: **a per-fragment UV cannot be had from the
+fragment coordinate this way, because the coordinate is not in `r0`.** It is not the `flat` verdict —
+that verdict still cannot fire (§7.190's `ntriple == 1` defect, unfixed by design) — but it is the
+same finding, and it now rests on a solved number rather than a set of values.
+
+### And it explains b635 retroactively
+
+b635's 40 rows were explained **6/6 with zero residual** as `fo1` + `c0.xy`. `fo1` is `kIr3SamTex`,
+whose UV is `mov r1.x, c0.x` — literally the constant. With `r0 = (1,1)` the fragcoord program's UV
+is the constant too. **Both programs sample one texel per draw; the only difference is which constant
+they read.** b635 and b637/b638 were never measuring different things.
+
+---
+
+## §7.192 — b639 pre-registration: name the index the table actually uses
+
+Image `60595016f299c2c6f5b7911c3f930722267bf0efe19f75fe96223b3a984edd5f`. Marker
+`b639 M6.3e IDX16`. One change: **the operand's constant index, `0x1008`/`0x1009` → `0x1010`/`0x1011`**
+(16/17), and `kFsConst[0..1]` restored to (0.25, 0.5) so the probe UV is what its own comment says.
+
+    mul.f32 r1.x, r0.x, <index 16>    0x10100000 0x40C00004
+    mul.f32 r1.y, r0.y, <index 17>    0x10110001 0x40C00005
+
+`SRC1` (0x0000/0x0001 = r0.x/r0.y) and `DST` (0x04/0x05 = r1.x/r1.y) are untouched.
+
+### Three outcomes, all distinguishable
+
+| what the GPU does | texel set | reading |
+|---|---|---|
+| index 16 reaches `kFsConst[8..9]` = (1/1242, 1/512), and `r0 = (1,1)` | **(0,0) only** | the offset is measured and `r0` is a constant — the coordinate is not in `r0`, and the fragment-coordinate route is closed |
+| index 16 is not honoured, and `kFsConst[0..1]` = (0.25, 0.5) is still read | **(16,2)** as in b637 | the operand field is narrower than 5 bits, and the route stays open |
+| `r0` really does carry the coordinate and only the offset was wrong | **the ramp**: tx 0/32/63, ty 00112233 | **M6.3 unblocks without M6.1** |
+
+The first and second are the two that matter, and they differ in the texel — which is exactly why
+`kFsConst[0..1]` is restored rather than left at 1/1242: with 1/1242 in both slots the first two
+outcomes would both print (0,0) and the boot would answer nothing.
+
+### Instrument
+
+Unchanged from b637/b638: same 21 verdicts, `--cover` 21/21 PASS, same criterion and same RAMP
+prediction (the driver's prediction does not change — only the shader's ability to satisfy it).
+Preflight: sha256 is b639's, `IDX16` in, `b638 C0SCALE` GONE, `op2gt=1` `cpus=2` `metal=2`
+`op2_gpu=2047`.
+
+**Not flashed: the device left fastboot during the build.** Image built, packaged and verified in
+both directions; waiting for the power cycle.
