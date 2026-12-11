@@ -14142,3 +14142,152 @@ it is worth a boot.
 client's frame must either move the band's destination off the sampled rows or sample rows the draw cannot
 reach. **A boot that fixes the shader but not this will return a self-referential colour and look like a
 shader failure.**
+
+## §7.185 — b635 pre-registration: the fragment coordinate, the two bits it needs, and the prediction in the log
+
+§7.184 named the axis and said it was worth a boot. This is that boot, written down before the flash so the
+prediction cannot be adjusted to fit the colour.
+
+### The change, and why it is exactly two bits and one program
+
+`RB_RENDER_CONTROL.COORD_MASK` is `0x20c1` bits 14:17 (`a3xx.xml:869`), four one-bit fields that fd3 sets
+together when the fragment shader reads `gl_FragCoord` (`fd3_emit.c:507`). **This driver has written `0x20c1`
+in four places and every one of them left COORD_MASK at zero**, so the hardware has never placed a coordinate
+anywhere. The band's stream now writes `X|Y` (`0xc000`) and leaves `BIN_WIDTH` alone.
+
+`A3XX_HLSQ_CONTROL_1_REG_FRAGCOORDXYREGID` needs nothing: fd3 passes `regid(0,0)`, which is 0, and `0x2201`
+appears in this source only as a `#define` — it has never been written, so its reset value is already the
+register the reference asks for. `Z|W` are deliberately not set: the program reads `r0.xy` only, and asking
+for two more coordinates would widen the change without widening the question.
+
+The FS is a **new table entry**, `ca_uber_fragment_lp0_cp0_fo4`, so `fo1` keeps the constant-UV sampler that
+b633's descriptor result rests on. It is two measured instructions with one field changed each:
+
+    mul.f32 r1.x, r0.x, c2.x     was  r1.x, r1.x, c0.x
+    mul.f32 r1.y, r0.y, c2.y     was  r1.y, r1.y, c0.y
+    sam.f32 r0.xyzw, r1.xy, s#0, t#0
+
+`c2` is eight zeros in every build and no program indexes it, which is the only reason it is safe to write.
+
+### The divisor is not the surface's height, and that is the whole design
+
+`c2.x = 1/1242`, `c2.y = 1/512`. The asymmetry is deliberate: `u` must sweep page C's 64 texels across the
+band, but `v` is the pixel's position **inside the region this submission draws** — rows `0..h-1` — so
+dividing by the surface's 2208 would put every row of a 512-row band in texel row 0 and leave the y axis
+untested. That would be a one-axis experiment wearing a two-axis prediction.
+
+The divisor is also a **constant in `c2`, not a property of the draw**. A 256-row submission uses the same
+`1/512` and therefore only reaches `v = 255/512`, giving `ty = 0,0,0,0,1,1,1,1` where the 512-row one gives
+`0,0,1,1,2,2,3,3`. Both are checkable, and where the two draws overlap (rows 0..255) they agree, because
+`64/128` is 0 in both. **That is what lets a row be checked without knowing which layer wrote it.**
+
+### The prediction, written before any flash
+
+Page C is 64×4 with texel `(x,y) = 0xff80yyxx` and the sampler is NEAREST on both filters, so
+
+    texel_x = floor(x*64/1242)    0 -> 0,  621 -> 32,  1241 -> 63
+    texel_y = floor(y*4/512)      rows   0, 64 -> 0     rows 128,192 -> 1
+                                  rows 256,320 -> 2     rows 384,448 -> 3
+
+and a correct read is a 2-D ramp, at the row dump's eight rows and three columns:
+
+| rows | left | mid | right |
+|---|---|---|---|
+| 0, 64 | `0xff800000` | `0xff800020` | `0xff80003f` |
+| 128, 192 | `0xff800100` | `0xff800120` | `0xff80013f` |
+| 256, 320 | `0xff800200` | `0xff800220` | `0xff80023f` |
+| 384, 448 | `0xff800300` | `0xff800320` | `0xff80033f` |
+
+Both boundaries are exact in float32: `1/1242` rounds to `0x3a5310e7` and 621 times it is exactly `0.5`, i.e.
+32.000000 texels; `1/512` is `2^-9` exactly, so `y=128` is exactly 1.0 texel. With NEAREST sampling a UV on a
+boundary resolves to one texel and is never blended from two.
+
+**The middle column is not load-bearing.** It sits exactly on the 31/32 boundary, so a hardware rule that
+rounds ties the other way reads `0xff80<ty>1f` and that is not a defect. The outer two are 0.026 and 0.974
+texel units from any boundary, so **they** are the criterion. A fixture (`mid_tie`) carries the `0x..1f` form
+and must still pass; without it a regression that rejected the tie would pass a coverage set and fail a boot.
+
+### Two witnesses the build would otherwise lack
+
+**COORD_MASK is a `#define`, so it emits no string.** A preflight that greps the image cannot tell a boot that
+sets it from one that does not — and the colours cannot tell either, because "never asked for" and "not
+reachable" both produce one dword per band. So the band stream prints the value it actually carries:
+
+    b635 RBRC 0x0000c260 bin 38 coord 3
+
+and the number is arithmetic: `(1242 >> 5) & 0xff = 38`, `38 << 4 = 0x260`, plus `0xc000` for `X|Y`. A
+reading of `0x00000260` is the enable not reaching the ring, which is a different finding from a flat colour
+and has a different next rung.
+
+**The RAMP line is the driver stating its own prediction**, and the runner parses it and refuses
+(`ramp_mismatch`) when it is not the arithmetic the runner applies. A criterion whose expected value is
+computed in two places must be shown to agree in the log, not assumed to.
+
+### The trap that nearly shipped: IOLog truncates at 255 characters
+
+A first draft of the RAMP line carried its reasoning and put the y pattern at **character 275**. IOLog cuts at
+**255** — measured, not assumed: b634's `DESCPAGEC` line stops at exactly 255 — so that draft would have
+flashed, captured, and refused a perfectly good boot with `no_ramp`, and the fix would have looked like a GPU
+finding. The line is now 157 characters with the y pattern at 129, and the runner reports the line's length
+beside the values so a future edit that grows it is visible in the log rather than silent.
+
+This is the same class as §7.177's lesson, one layer down: **a criterion must be able to tell "the value is
+wrong" from "the value never reached the log."**
+
+### The second trap: a prediction the GPU contradicts
+
+The driver's y-pattern print was first computed as `(row * 4) / h`, i.e. from the band's height. That agrees
+with the shader only when `h` is 512; for the 256-row submission it printed `0,0,1,1,2,2,3,3` while the
+shader produces `0,0,0,0,1,1,1,1`. **The writer would have published a prediction its own GPU contradicts.**
+It is now computed from `A306_FRAGCOORD_V_DIV` (512), the number `c2.y` must equal, and the `two_layers`
+control pins it.
+
+The fixtures caught both, before any flash. Neither was found by reading the code.
+
+### What this boot does not ask
+
+Not the varying (parked, §7.175). Not the descriptor (closed, §7.176-181). Not the client's frame: §7.183
+showed the client's draw is dropped in userland and that the band's rectangle covers the rows it samples,
+which makes a surface read a **destructive** read. The subject is page C again, because page C is the only
+texture whose content this driver can predict to the dword, and the question here is about the **coordinate**.
+
+### The instrument, and how it was proven before the flash
+
+`tools/b635-run.sh` emits one `VERDICT:` per log from twenty possible tokens, and
+`tools/b635-fixtures.py` builds one synthetic log per token. `verdict-exclusive.sh --cover` reports **20
+fixtures, 20 distinct verdicts, PASS**; the two positive controls (`mid_tie`, `two_layers`) are proven
+separately with exclusivity only, because by construction they reach the same verdict as a good boot.
+
+Three defects were found this way and fixed before the flash:
+
+1. the sed that parses the RAMP line emits **seven** fields (it captures the `x=0` column too) and the first
+   mapping used six, shifting every value by one — every fixture refused with `ramp_mismatch`, including the
+   good one;
+2. `h2d()` was fed the `0x` prefix and `index("0123456789abcdef","x")` returns 0, making every value negative
+   so no row could ever match;
+3. `coord` appears twice in the RBRC line and a greedy match took the *explanation* (`coord 0 means …`) as the
+   value, printing `coord 0` on a correct boot.
+
+The b634 capture is refused as `wrong_image`, which is the other half of proving the harness.
+
+### The verdicts, and what each would mean
+
+| verdict | what it says | what it does **not** say |
+|---|---|---|
+| `ramp_sampled` | the texture is scaled by the fragment coordinate with no varying declared | that the client's quad works — `drawIndexedPrimitives` is still a stub |
+| `flat` | one dword everywhere: the coordinate is not reachable this way | nothing about COORD_MASK, which is witnessed separately |
+| `no_x_ramp` | `r0.y` reached the sampler and `r0.x` did not | nothing about the coordinate machinery as a whole |
+| `no_y_ramp` | the texture is swept along x only; `v` never leaves texel row 0 | nothing about `u` |
+| `mixed` | the ramp is not the identity | — the bad rows say whether it is a whole-texel-row shift (origin) or a race |
+| `enable_absent` | COORD_MASK did not reach the ring | nothing downstream is readable |
+| `ramp_truncated` | the console ate the prediction | a refusal about the instrument, not the GPU |
+| `band_painted_nothing` | every parsed row is zero | **not** "the coordinate is unreachable" |
+
+That last row is the distinction the project keeps paying for: **no colour is not a wrong colour.**
+
+### If `ramp_sampled` comes back
+
+M6.3 is unblocked without M6.1. The client's quad needs a per-fragment UV and it can have one — `r0.xy * c2`
+with `c2 = (1/w, 1/h)` of whatever it draws into — and the next rung is the client's quad's own program, not
+the linkage. The remaining gap is the one §7.183 found: `drawIndexedPrimitives:` is a log-only stub in the
+shim, so there is still no quad to shade. **This boot removes the UV as a reason it could not work.**
