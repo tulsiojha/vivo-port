@@ -102,7 +102,14 @@
 #   because page C is the only texture whose content this driver can predict
 #   to the dword, and this boot's question is about the COORDINATE.
 #
-TAG="${1:-b635}"
+# TAG: the positional argument WINS, then an inherited TAG, then the default.
+# It was `TAG="${1:-b635}"`, which silently IGNORES an exported TAG: a reslice
+# written as `RESLICE=1 TAG=b636 ./run.sh` read /tmp/b635-live.log and reported
+# on a different boot than the one named. The verdict happened to be right
+# (both logs lack this build's marker) but the ATTRIBUTION was wrong, and an
+# instrument that reads the wrong file and answers confidently is the worst
+# kind. Pass the tag positionally anyway -- but do not let the env var lie.
+TAG="${1:-${TAG:-b635}}"
 LIVE_SECS="${2:-240}"
 RECOVERY="out/recovery-b1.img"
 IMG="out/vivo-xnu-b2.img"
@@ -498,19 +505,101 @@ END {
 ' "$L")
 
 ATTR=$(printf '%s\n' "$ATTR_OUT" | grep '^ATTR ' | tail -1)
-A_TOT=$(printf '%s' "$ATTR" | sed -n 's/.*total=\([0-9]*\).*/\1/p')
-A_PNT=$(printf '%s' "$ATTR" | sed -n 's/.*painted=\([0-9]*\).*/\1/p')
-A_ZER=$(printf '%s' "$ATTR" | sed -n 's/.*zero=\([0-9]*\).*/\1/p')
-A_OK=$(printf '%s' "$ATTR" | sed -n 's/.*ok=\([0-9]*\).*/\1/p')
-A_BAD=$(printf '%s' "$ATTR" | sed -n 's/.*bad=\([0-9]*\).*/\1/p')
-A_XFL=$(printf '%s' "$ATTR" | sed -n 's/.*xflat=\([0-9]*\).*/\1/p')
-A_YOK=$(printf '%s' "$ATTR" | sed -n 's/.*yok=\([0-9]*\).*/\1/p')
-A_ND=$(printf '%s' "$ATTR" | sed -n 's/.*ndist=\([0-9]*\).*/\1/p')
-A_NT=$(printf '%s' "$ATTR" | sed -n 's/.*ntriple=\([0-9]*\).*/\1/p')
-A_SEN=$(printf '%s' "$ATTR" | sed -n 's/.*sent=\([0-9]*\).*/\1/p')
+# --- THE FIELD EXTRACTION, AND IT IS NOT EIGHT SED ONE-LINERS. ---
+# It was, and that was b637's own instrument defect: `s/.*ok=\([0-9]*\).*/\1/p`
+# is GREEDY and the ATTR line also carries `yok=`, which ENDS IN `ok=`. So A_OK
+# read the ty-right count and the runner printed "RAMP MATCH: 7 of 56" on a boot
+# whose true count was 0 of 56. The verdict was unaffected only because A_OK is
+# used in prose and not in a branch -- which is luck, not design.
+#
+# A value that is right by accident is indistinguishable from one that is right
+# by measurement, so the extraction is now keyed on the WHOLE TOKEN. A suffix
+# cannot collide with a token, and this is the same defect as the `coord 3` parse
+# that once read the word "coord" out of the line's own explanation.
+attr_field() {
+    printf '%s' "$ATTR" | tr ' ' '\n' | awk -F= -v k="$1" '$1 == k { print $2; exit }'
+}
+A_TOT=$(attr_field total);   A_PNT=$(attr_field painted); A_ZER=$(attr_field zero)
+A_OK=$(attr_field ok);       A_BAD=$(attr_field bad);     A_XFL=$(attr_field xflat)
+A_YOK=$(attr_field yok);     A_ND=$(attr_field ndist);    A_NT=$(attr_field ntriple)
+A_SEN=$(attr_field sent)
 A_TOT=${A_TOT:-0}; A_PNT=${A_PNT:-0}; A_ZER=${A_ZER:-0}; A_OK=${A_OK:-0}
 A_BAD=${A_BAD:-0}; A_XFL=${A_XFL:-0}; A_YOK=${A_YOK:-0}; A_ND=${A_ND:-0}
 A_NT=${A_NT:-0}; A_SEN=${A_SEN:-0}
+
+# --- THE ARITHMETIC IS PART OF THE VERDICT. ---
+# The awk increments `painted` once per parsed row and then exactly one of
+# `ok`/`bad`, so ok + bad == painted holds BY CONSTRUCTION. If it does not, one
+# of the three fields was read wrong -- which is precisely the defect above --
+# and no verdict downstream can be trusted. This is not a verdict branch: no log
+# can trigger it, so no fixture could cover it, and a verdict that no fixture can
+# reach is a verdict that would never be tested. It is an INSTRUMENT refusal.
+if (( A_OK + A_BAD != A_PNT )); then
+    echo
+    echo "!! THE EXTRACTION IS INCONSISTENT: ok $A_OK + bad $A_BAD != painted $A_PNT."
+    echo "   The awk increments exactly one of ok/bad per painted row, so this cannot"
+    echo "   come from the log -- one of the three fields was read wrong. Refusing"
+    echo "   before any verdict, because a criterion whose arithmetic is wrong is not"
+    echo "   a criterion. (This is how b637 printed 7 of 56 when the truth was 0.)"
+    exit 3
+fi
+
+# --- WHICH TEXELS PAGE C WAS ACTUALLY SAMPLED FROM. ---
+# The dword comparison answers "is this the predicted VALUE", i.e. the ramp. It
+# does NOT answer "which TEXEL is this", and on b637 those two came apart: every
+# sampled dword was a page-C texel from row 2 with tx in {0,16,64}, but four of
+# the six values had exactly ONE BYTE CLEARED (A 0xff->0x00, or the 0x80 marker
+# byte ->0x00). That made ntriple 11 instead of 1, so the `flat` branch -- which
+# requires ntriple == 1 -- could not fire on a boot that is flat in substance.
+#
+# A criterion that only recognises flatness when the corruption is ABSENT cannot
+# recognise it when the corruption is PRESENT. So the texel set is computed
+# separately. Two buckets, and the split matters:
+#   `exact`  -- the 0x80 marker byte is intact, so the dword IS a page-C texel.
+#               A cleared ALPHA byte (0xff800210 -> 0x00800210) stays here: the
+#               texel is still legible and the alpha fault is a separate finding.
+#   `folded` -- the MARKER byte is cleared (0xff800210 -> 0xff000210), so the
+#               dword is a texel only once that byte is put back. Reported
+#               separately BECAUSE it is an inference, not a reading.
+# The texel is what the coordinate controls; a cleared byte is a different fault
+# and must not be allowed to hide the first one.
+TEXSET=$(awk '
+function h2d(s,  i, c, v) {
+    v = 0
+    if (substr(s, 1, 2) == "0x") s = substr(s, 3)
+    for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); v = v * 16 + index("0123456789abcdef", c) - 1 }
+    return v
+}
+function take(d,  tx, ty, mk, al) {
+    tx = d % 256; ty = int(d / 256) % 256
+    mk = int(d / 65536) % 256; al = int(d / 16777216) % 256
+    if (mk == 128) { exact++; key(tx, ty) }
+    else if (al == 255 && mk == 0 && ty <= 3) { fold++; key(tx, ty) }
+    else if (al == 0 && mk == 128 && ty <= 3) { fold++; key(tx, ty) }
+    else other++
+}
+function key(tx, ty) { seen[tx "," ty] = 1; tot++ }
+/ b590 row / {
+    if (match($0, /all sentinel/)) next
+    if (!match($0, /b590 row [0-9]+/)) next
+    if (match($0, /left 0x[0-9a-f]+/))  take(h2d(substr($0, RSTART + 5, RLENGTH - 5)))
+    if (match($0, /mid 0x[0-9a-f]+/))   take(h2d(substr($0, RSTART + 4, RLENGTH - 4)))
+    if (match($0, /right 0x[0-9a-f]+/)) take(h2d(substr($0, RSTART + 6, RLENGTH - 6)))
+}
+END {
+    s = ""
+    for (k in seen) s = s " (" k ")"
+    printf "samples=%d exact=%d folded=%d other=%d distinct=%d set=%s\n",
+        tot, exact, fold, other, length(seen), (s == "" ? "<none>" : s)
+}
+' "$L")
+TEX_N=$(printf '%s' "$TEXSET" | sed -n 's/.*samples=\([0-9]*\).*/\1/p')
+TEX_E=$(printf '%s' "$TEXSET" | sed -n 's/.*exact=\([0-9]*\).*/\1/p')
+TEX_F=$(printf '%s' "$TEXSET" | sed -n 's/.*folded=\([0-9]*\).*/\1/p')
+TEX_O=$(printf '%s' "$TEXSET" | sed -n 's/.*other=\([0-9]*\).*/\1/p')
+TEX_D=$(printf '%s' "$TEXSET" | sed -n 's/.*distinct=\([0-9]*\).*/\1/p')
+TEX_S=$(printf '%s' "$TEXSET" | sed -n 's/.*set=//p' | tr ' ' '\n' | grep ',' \
+        | sort -t, -k2n -k1n | tr '\n' ' ')
 
 # The y pattern the driver printed, checked against the arithmetic the runner
 # applies. Both are derived, so a disagreement is a defect in one of them and
@@ -543,6 +632,14 @@ echo "    painted / unpainted  : $A_PNT / $A_ZER"
 echo "    RAMP MATCH           : $A_OK of $A_PNT painted rows"
 echo "                           ($A_BAD wrong; x flat within row: $A_XFL; ty right: $A_YOK)"
 echo "    distinct dwords      : $A_ND   (distinct row triples: $A_NT)"
+# REPORTED, NOT JUDGED. This is a witness for the next criterion, added after
+# b637 showed that ntriple == 1 cannot fire when one byte of every dword is
+# cleared. It deliberately changes no branch here: a criterion amended after
+# seeing the numbers, to flip the verdict those numbers produced, is not a
+# criterion.
+echo "    TEXELS SAMPLED       : $TEX_N samples -> $TEX_E exact + $TEX_F byte-cleared"
+echo "                           ($TEX_O unclassifiable), $TEX_D distinct texels"
+echo "                           set(tx,ty):${TEX_S:- <none>}"
 if (( A_BAD > 0 )); then
     echo "    the bad rows         :"
     printf '%s\n' "$ATTR_OUT" | grep '^BAD ' | head -6 | sed 's/^/      /'

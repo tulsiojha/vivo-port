@@ -14635,3 +14635,128 @@ the log carries more than one identity marker or more than one page-C allocation
 than one boot and the ramp comparison has no single subject — whatever the numbers say. The
 discriminator is `grep -ac 'b637 M6.3c STATERESTORE'` = 1.
 
+
+---
+
+## §7.190 — b637 result: the instrument is green, and page C is sampled from three texels
+
+Flashed, 240 s, 892,325 B, **PANIC 0, one console session**. The three-boot instability of §7.188 did
+not recur: **one identity marker, one page-C allocation.** Every repair from §7.189 held.
+
+### The instrument, all green
+
+    b637 PAGE 0x91b80000 prog 4 first 0x10080000 0x40c00004 prev 0x00000000 0x20244004
+    b637 RESTORE first 0x00000000 0x20244004 saved 0x00000000 0x20244004
+    b637 RBRC 0x0000c260 bin 38 coord 3 w 1242
+    b637 RBRCOTHER 0x0000c020 bin 2 w 64
+    b634 DESCPAGEC page C 0x91b93000 64x4 RGBA8 pitch 5120
+
+* The band **runs the program it names**: the page readback is the BAND line's own op dwords.
+* The restore **reproduces the state**: `first` and `saved` are identical. §7.188 fault 1 is closed —
+  the page held what it held before the write, so no later draw was poisoned.
+* COORD_MASK reached **the band's own stream**, matched on its width (`0xc260`, bin 38, coord 3).
+  The 64-wide stream is now reported as `RBRCOTHER` and named a mismatch — §7.188 fault 2 is closed,
+  and the witness that lied in b636 can no longer lie.
+* The band painted its full extent: `written x 0..1241 y 0..511 (1242x512)`.
+
+### The verdict
+
+**`mixed`**, exactly as pre-registered. 0 of 56 painted rows match the ramp.
+
+### What the rows actually contain
+
+The folded texel set is the useful summary, and it is much sharper than "mixed":
+
+    TEXELS SAMPLED : 168 samples -> 120 exact + 48 byte-cleared, 0 unclassifiable
+                     set(tx,ty): (0,2) (16,2) (64,2) (16,0) (64,0)
+
+Against a prediction of 12 texels — `tx ∈ {0,32,63}` at `ty ∈ {0,1,2,3}` — the GPU sampled **five**,
+and the two that matter are absent:
+
+* **`tx = 32` never appears.** The middle column lands on 16 (its half) and 64 (one past the last of
+  a 64-wide page) instead.
+* **`ty ∈ {1,3}` never appear.** Only rows 0 and 2 of a 4-row page.
+
+The full-band histogram says the same thing at 635,904 pixels rather than 168 samples:
+
+    b590 written x 0..1241 y 0..511 (1242x512) -- ours 0 zero 0 other 635904 untouched 0
+    b590 other first ff800200/60615 ff800210/159453 ff000010/40022 ff800240/109395
+
+Four values, 58 % of the band, all of them page-C texels from row 2 with `tx ∈ {0,16,64}`. **A ramp
+over 64 columns and 4 rows cannot produce four values.** Whatever `r0.xy` holds, multiplying it by
+`c2` is not sweeping page C.
+
+### The `mixed` message's two causes are both refuted by this capture
+
+The pre-registered text offered two explanations. Neither survives the data, and saying so is the
+result:
+
+* **"suspect a race"** — refuted. Six of the seven readouts are **byte-identical**, and the surface's
+  non-zero count is `212 -> 9984` on the first band and `delta 0` on every band after. A race does
+  not repeat to the dword.
+* **"off by a whole texel row"** — refuted. An origin or divisor error shifts a ramp; it cannot
+  collapse 256 reachable texels to five. And `c2` is verified rather than assumed:
+  `0x3a5310e7` = 1/1242 and `0x3b000000` = 2^-9 = 1/512, which is what `A306_FRAGCOORD_V_DIV`
+  says it must be.
+
+### The trap I nearly walked into
+
+`b590`'s `ours` / `zero` / `other` buckets are **the b623 varying criterion (`R == 0x40`), not the
+ramp.** `ours 0` on all 635,904 pixels means "no pixel carries R 0x40" — it is a statement about the
+parked M6.1 experiment and says nothing about the fragment coordinate. Reading it as a ramp finding
+would have been b635's mistake exactly: a line that is arithmetically self-consistent and answers a
+different question. **A bucket named `ours` is not a bucket named `ramp`.**
+
+### Three instrument defects, all mine, all host-side
+
+1. **`A_OK` read `yok`.** `s/.*ok=\([0-9]*\).*/\1/p` is greedy and `yok=` ends in `ok=`, so the
+   runner printed **"RAMP MATCH: 7 of 56"** on a boot whose true count was **0 of 56**. The verdict
+   survived only because `A_OK` is used in prose and not in a branch — luck, not design. Fixed by
+   keying the extraction on the whole token, plus an `ok + bad == painted` assertion that exits
+   before any verdict (it cannot fire from a log, so it is an instrument refusal and not a verdict
+   no fixture could cover).
+2. **`TAG="${1:-b635}"` silently ignored an exported `TAG`.** `RESLICE=1 TAG=b636 ./run.sh` read
+   `/tmp/b635-live.log` and reported confidently on a boot that was not the one named. The verdict
+   happened to be right; the attribution was wrong. **An instrument that reads the wrong file and
+   answers confidently is the worst kind.**
+3. **The `flat` branch requires `ntriple == 1`.** The signature of "no sweep" here is 4–5 values
+   differing by one cleared byte, so `ntriple` was 11 and `flat` could not fire on a boot that is
+   flat in substance. **A criterion that only recognises an outcome when the corruption is absent
+   cannot recognise it when the corruption is present.** A `TEXELS SAMPLED` witness is now computed
+   and reported — and it changes no branch, because a criterion amended after seeing the numbers, to
+   flip the verdict those numbers produced, is not a criterion. The corrected criterion belongs in
+   b638, written before b638 boots.
+
+### And the console is now measurably unsafe
+
+One record is **byte-interleaved** with another rather than truncated: `...over the paneEuRf_BeE` /
+`codeP02x 1B:`. Two CPUs wrote the UART concurrently. The same window captures why — `logd` takes
+SIGTRAP (sig 5) at a USER_BREAKPOINT and exits, and `lsd` is respawned into SIGSEGV (sig 11) under
+four different PIDs. This boot: 8 `logd` SIGDELIV, 10 `logd` PROC_EXIT, 22 USER_BREAKPOINT, PANIC 0.
+
+That is the open abort-rate item with its mechanism attached, and it is also a threat to every
+token-anchored parse in this project: truncation loses a tail, **interleaving corrupts the middle**,
+where a `grep -o` token can match a mangled record. The 56 row lines parsed consistently, so this
+capture is clean — but the hazard is now on record.
+
+### The next rung: stop inferring the coordinate, read it
+
+Every round so far has inferred `r0` from which texel came back. That inference now has five
+answers where it should have twelve, and no further texture experiment can say whether the fault is
+in `r0` or in what the sampler does with it.
+
+**b638 should write the coordinate to the colour.** A fifth program:
+
+    mul.f32 r1.x, r0.x, c3.x    ; c3.x = 1/5  -> R = x/5, 0..248 over 1242
+    mul.f32 r1.y, r0.y, c3.y    ; c3.y = 1/5  -> G = y/5, 0..102 over 512
+    mov.f32 r0.xy, r1.xy        ; the colour IS the coordinate
+    ...                         ; B, A fixed so the dword is identifiable
+    end
+
+Then a readback at a known `(row, col)` prints what the GPU thinks `x` and `y` are, to ±5 px,
+instead of a texel index that four separate faults can also produce. `c2` stays untouched, so the
+ramp program is not disturbed.
+
+The cheaper first move, if a boot is dear: **double `c2.x` and change nothing else.** If `tx` doubles
+the multiply works and the input is wrong; if `tx` does not move, `c2` is not reaching the shader.
+That is a bisect by VALUE, which is the rule this project already paid for.
