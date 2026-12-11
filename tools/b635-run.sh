@@ -299,7 +299,13 @@ PROG=$(grep -a 'b635 BAND ' "$L" | tail -1 \
        | sed -n 's/.*op 0x\([0-9a-f]\{8\}\) 0x\([0-9a-f]\{8\}\).*/\1 \2/p')
 
 # --- THE RAMP LINE: the driver's own statement of the prediction. ---
-RAMP=$(grep -a 'b635 RAMP ' "$L" | tail -1)
+# A TRUNCATED PREDECESSOR FUSES ONTO THIS LINE. IOLog cuts a record at 255
+# characters and the NEXT record begins on the same line with no newline, so a
+# plain `grep` returns "…truncated tail…OP2 GPU8916 … b635 RAMP …". b634's SURF
+# line is exactly 255 chars and did that in b635's own capture, which made this
+# line measure 413 and the runner refuse a boot whose numbers were ALL present.
+# Anchor on the token, not on the line.
+RAMP=$(grep -a -o 'b635 RAMP .*' "$L" | tail -1)
 #   ... b635 RAMP 1242x512 prog ca_uber_fragment_lp0_cp0_fo4 op 0x10080000
 #       0x40c00004 tx 0/32/63 at x 0/621/1241 ty 00112233 dword 0xff80<ty><tx>
 TXS=$(printf '%s' "$RAMP" \
@@ -321,7 +327,26 @@ RH=$(printf '%s' "$RAMP" | sed -n 's/.*RAMP [0-9]\{1,\}x\([0-9]\{1,\}\) .*/\1/p'
 #     (measured: b634's DESCPAGEC stops at exactly 255), so a prediction whose
 #     numbers sit past that point is never printed and the runner would refuse
 #     a good boot. A first draft of this line put the y pattern at 275.
-RAMP_LEN=${#RAMP}
+# ${#RAMP} measures from the token; the record begins 22 characters earlier
+# ("OP2 GPU8916 F4b-2b: "), so add the prefix back before comparing to 255.
+RAMP_LEN=$(( ${#RAMP} + 22 ))
+
+# --- THE PROGRAM THAT ACTUALLY RAN, AS OPPOSED TO THE ONE THE BOOT NAMED. ---
+# `b635 BAND ... op 0x.. 0x..` prints kOp2FsProgs[gOP2BandProg] -- a TABLE
+# LOOKUP, not a readback. The page's own contents are printed by the FS PROG
+# line. If the two disagree, the program the boot names is not the program the
+# GPU executed, and every row comparison below is against the wrong shader.
+# b635's first capture is exactly that case: the BAND line named fo4
+# (10080000 40c00004) while the page held fo1 (00000000 20244004).
+FSPROGLINE=$(grep -a 'FS PROG name ' "$L" | tail -1)
+FSPROG=$(printf '%s' "$FSPROGLINE" \
+         | sed -n 's/.*instr0 \([0-9a-f]\{8\}\) \([0-9a-f]\{8\}\).*/\1 \2/p')
+FSPROGNAME=$(printf '%s' "$FSPROGLINE" \
+         | sed -n 's/.*FS PROG name [0-9]\{1,\} \[\([^]]*\)\].*/\1/p')
+PROGRAM_MATCH=1
+if [[ -n "${FSPROG:-}" && -n "${PROG:-}" && "$FSPROG" != "$PROG" ]]; then
+    PROGRAM_MATCH=0
+fi
 
 # --- THE RBRC WITNESS: did COORD_MASK reach the ring? ---
 RBRCLINE=$(grep -a 'b635 RBRC ' "$L" | tail -1)
@@ -462,6 +487,7 @@ echo "    sessions             : $(grep -ac 'SESSION' "$L")"
 echo "    PANIC                : $P"
 echo "    b635 BAND lines      : $BANDN   (b634 BAND lines: $OLDB -- must be 0)"
 echo "    band program (bytes) : ${PROG:-<absent>}   (fragcoord is 10080000 40c00004)"
+echo "    FS page holds        : ${FSPROG:-<no FS PROG line>} [${FSPROGNAME:-?}]   (agrees: ${PROGRAM_MATCH})"
 echo "    RBRC on the ring     : ${RBRC:-<absent>}   (want ${RBRC_WANT#0x}; without COORD_MASK ${RBRC_NOCOORD#0x})"
 echo "    COORD_MASK readback  : coord ${RCOORD:-?}   (want 3)"
 echo "    RAMP says            : tx ${TX0:-?}/${TXM:-?}/${TXL:-?} at x 0/${RXM:-?}/${RXL:-?}, y pattern ${TYPAT:-?} over 8 rows of an ${RH:-?}-row band"
@@ -533,6 +559,17 @@ elif [[ -z "${RAMP:-}" ]]; then
     echo "    THE DRIVER NEVER STATED ITS PREDICTION. No b635 RAMP line, so the"
     echo "    expected dwords exist only in this runner and a pass would be the"
     echo "    runner agreeing with itself."
+elif (( PROGRAM_MATCH == 0 )); then
+    echo "    VERDICT: program_absent"
+    echo "    THE PROGRAM THE BOOT NAMED IS NOT THE PROGRAM THAT RAN."
+    echo "    b635 BAND printed ${PROG} (kOp2FsProgs[gOP2BandProg], a TABLE"
+    echo "    LOOKUP), but the FS page held ${FSPROG} [${FSPROGNAME:-?}], which is"
+    echo "    what the GPU executes. Every row below was shaded by the page's"
+    echo "    program, not the named one, so a ramp comparison would be a"
+    echo "    comparison against a shader that never ran."
+    echo "    -> This is a REFUSAL about the INSTRUMENT. gOP2BandProg is"
+    echo "       consulted by the print and by stateProbe(), never by the band's"
+    echo "       own draw, which writes no FS page at all."
 elif (( RAMP_LEN >= 255 )); then
     echo "    VERDICT: ramp_truncated"
     echo "    THE CONSOLE ATE THE PREDICTION: the RAMP line is $RAMP_LEN"

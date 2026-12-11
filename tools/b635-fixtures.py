@@ -237,6 +237,25 @@ def build():
         SESSION, MARK, DESC, RBRC_OK, RAMP_OK, VAR0, BAND_OK]
         + good_rows()) + "\n"
 
+    # --- 21. program_absent: THE PROGRAM THE BOOT NAMED IS NOT THE ONE THAT
+    #     RAN. This is not hypothetical -- it is b635's own first capture. The
+    #     BAND line prints kOp2FsProgs[gOP2BandProg], which is a TABLE LOOKUP,
+    #     while the FS page still holds fo1, because the band's draw writes no
+    #     FS page at all: gOP2BandProg is consumed by the print and by
+    #     stateProbe(), never by the draw.
+    #
+    #     THE ROWS ARE THE FULL GOOD RAMP ON PURPOSE. If the precondition were
+    #     missing, this log would be read as ramp_sampled -- a PASS -- on a
+    #     boot that never executed the shader. That is the exact failure this
+    #     fixture exists to prevent, and it is why the fixture carries the
+    #     correct ramp rather than a wrong one.
+    cases["program_absent"] = "\n".join([
+        SESSION, MARK, DESC, RBRC_OK, RAMP_OK, VAR0,
+        "OP2 GPU8916 F4b-2a: b552 FS PROG name 1 "
+        "[ca_uber_fragment_lp0_cp0_fo1] instr0 00000000 20244004 "
+        "instr1 00000001 20244005 expect 00000000",
+        BAND_OK] + good_rows()) + "\n"
+
     return cases
 
 

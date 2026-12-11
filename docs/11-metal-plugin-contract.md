@@ -14291,3 +14291,112 @@ M6.3 is unblocked without M6.1. The client's quad needs a per-fragment UV and it
 with `c2 = (1/w, 1/h)` of whatever it draws into — and the next rung is the client's quad's own program, not
 the linkage. The remaining gap is the one §7.183 found: `drawIndexedPrimitives:` is a log-only stub in the
 shim, so there is still no quad to shade. **This boot removes the UV as a reason it could not work.**
+
+## §7.186 — b635 result: the boot did not run the program it named
+
+Flashed, one session, 240 s, **775,589 B, PANIC 0**, ten band draws, all forty dumped rows
+non-sentinel. The runner's first verdict was `ramp_truncated`, **and that refusal was itself the
+first finding: it was false.** The real verdict is `program_absent`.
+
+### The false refusal, and the trap behind it
+
+The RAMP line measured **413 characters**. It is 159. IOLog truncates at 255 (measured again in this
+capture), and **a truncated record fuses the NEXT record onto the same line with no newline**. b634's
+`SURF` line is exactly 255 chars, so `grep` returned:
+
+    …predict by CPU read: (u 0.40 -> texel 496,883) 0x00000000, (0.62 -> 770,1368) 0x00000000, (0.85 -> 10OP2 GPU8916 F4b-2b: b635 RAMP 1242x512 …
+
+Two records, one line. Every number the runner needed was present and parsed correctly; only the
+length check disagreed. **A line-oriented parse is unsafe on a console that truncates**, because
+truncation does not just lose the tail of one record — it corrupts the *anchor* of the next. The
+runner now greps `-o` from its own token and adds the 22-character prefix back.
+
+This is the same family as §7.185's own lesson, one level up: the check could not tell "the value is
+wrong" from "the value is on a line with something else".
+
+### THE FINDING: `gOP2BandProg` never reaches the band's draw
+
+`b635 BAND … prog ca_uber_fragment_lp0_cp0_fo4 op 0x10080000 0x40c00004` is a **table lookup** —
+`kOp2FsProgs[gOP2BandProg].prog` — not a readback. What the GPU executed is the FS page's content,
+and the log states it directly:
+
+    b552 FS PROG name 1 [ca_uber_fragment_lp0_cp0_fo1] instr0 00000000 20244004
+
+**`fo1`, not `fo4`.** The reason is structural, not a bug in the selection: `gOP2BandProg` has
+exactly four consumers — the three print sites (`:24661`, `:24745`, `:24757`) and `stateProbe()`'s
+memcpy (`:8558`). **`op2_gpu8916_draw_band` writes no FS page at all.** Its entire body calls
+`draw_begin`, `draw_waited`, `drawPrepare`, `op2_b582_arm_const`, `op2_surface_copy`, `draw_end` —
+enumerated from the source, not assumed.
+
+**Why b632 and b633 could not have caught this.** They set `gOP2BandProg = 1`, and `gOP2FsProg`
+defaults to 2 but is set to **1** by `op2_c3_fs_select()` from the name QuartzCore submits. So the
+override and the default were the same program: the mechanism was a **no-op by construction** and had
+never been exercised. b635 is the first boot to set a different value, and the first that could
+observe the override doing nothing.
+
+### The forty rows, explained exactly, with no residual
+
+The rows are not a mystery and not a ramp. `fo1` is `kIr3SamTex`: `mov r1.x, c0.x` / `mov r1.y, c0.y`
+/ `sam`. `drawPrepare()` writes `c[0] = c[1] = uv`, and `uv` is selected by **`gOP2TexSurfPhys != 0`**
+(`:7503`) — not by `surfOk`. `A306_BAND_SUBJECT_SURF` was 0, so the *descriptor* fell back to page C
+while the *constants* still took `kOp2TexUVSurf` = 0.40 / 0.62 / 0.85.
+
+So every fragment sampled page C at **u = v = probe**:
+
+| probe | u = v | texel_x = ⌊u·64⌋ | texel_y = ⌊u·4⌋ | dword | observed |
+|---|---|---|---|---|---|
+| 1 | 0.40 | 25.6 → 25 | 1.6 → 1 | `0xff800119` | `0xff800119` |
+| 2 | 0.62 | 39.68 → 39 | 2.48 → 2 | `0xff800227` | `0xff800227` |
+| 3 | 0.85 | 54.4 → 54 | 3.4 → 3 | `0xff800336` | `0xff800336` |
+
+**Six numbers, six exact.** Ten draws, three probes cycling, five samples each: the observed dword is
+a function of the probe alone, identical at x = 0, 621, 1241 and at every row of the draw. That is
+`fo1` with a constant UV, to the texel.
+
+A second, smaller defect rides on this: **the descriptor gate and the constant gate disagree.**
+`surfOk` tests `A306_BAND_SUBJECT_SURF && …`; the UV selector tests `gOP2TexSurfPhys != 0`. A boot
+that means "measure page C" therefore still gets the *surface's* probe UVs. It was invisible until
+this boot turned the switch off.
+
+### The two witnesses that did not do their jobs
+
+**`RBRC` printed the wrong stream.** `0x0000c020` → `BIN_WIDTH` 2 → the stream was **64–95 wide**, and
+the record immediately after it reads `at w=57`. The band is 1242 wide, so its value is `0xc260`
+(bin 38). The witness fired on a non-band stream that happens to pass through the same builder after
+`gOP2BandProg` was set. **It proves the OR reaches the ring; it does not prove it for the band.**
+`coord 3` is therefore real but not attributable to the draw under test.
+
+**`COORD_MASK` was set for nothing.** No program that reads `r0.xy` executed, so the enable was
+inert this boot. The value is not evidence of anything downstream.
+
+### The panel, as an independent witness
+
+The screen showed **two flat colour bands** — coral above, magenta below — and nothing else. That is
+the two layer submissions, one colour each, with no gradient inside either band. The panel's job in
+this series is to witness **presence and extent, not level** (§7.596-602), so this is corroboration
+of *flatness*, not of the dword values — and it is the qualitative fact that matters here: a ramp
+would have been visible as a gradient, and there is none.
+
+### What this boot does NOT say
+
+**It says nothing about the fragment coordinate.** `COORD_MASK` reached the ring; no shader that
+consumes the coordinate ran. "The coordinate is unreachable" would be exactly the inference-from-an-
+absence this project has paid for repeatedly. The question is still open, and it is still worth one
+boot — but not this one, because the instrument was never connected.
+
+### The next rung
+
+Make the band's draw **write the program it names**. The rule already on record applies: *a writer
+that must exist should be made to write what the caller asked for, not deleted.* `draw_band` should
+copy `kOp2FsProgs[gOP2BandProg].prog` into the same FS page the existing path uses, immediately
+before its submit, and clear the override on both exit paths as it already does for the tag and the
+varying.
+
+**The precondition for the next verdict must be a readback of the page, not the name.** A boot that
+prints `prog fo4` and a boot that *runs* `fo4` are different events, and this boot is the proof. The
+runner now refuses with `program_absent` when the `FS PROG … instr0` dwords disagree with the BAND
+line's `op` dwords, and the fixture for it carries the **full correct ramp** — so if the precondition
+were ever removed, that fixture would read as a PASS on a boot that never ran the shader.
+
+Instrument state: **21 fixtures, 21 distinct verdicts, `--cover` PASS**; two positive controls
+(`mid_tie`, `two_layers`) pass with exclusivity only; the b634 capture is refused as `wrong_image`.
