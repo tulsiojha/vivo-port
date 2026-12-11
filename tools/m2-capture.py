@@ -66,12 +66,24 @@ def main():
             if fd is None:
                 time.sleep(0.2)
                 continue
+            # b622 -- THE NODE THIS FD REFERS TO, recorded at open. When the
+            # phone re-enumerates, the path comes back under the SAME NAME but
+            # it is a different device node, and the old fd then returns b""
+            # forever while os.path.exists() stays true. That is exactly how
+            # b620's 240 s capture came back as 58 bytes from a phone that was
+            # alive and emitting 60 kB in 40 s. st_rdev identifies the node, so
+            # a change means reopen -- not "the console went silent".
+            try:
+                my_rdev = os.fstat(fd).st_rdev
+            except OSError:
+                my_rdev = None
             sessions += 1
             out.write(("\n\n##### SESSION %d %s @ %s #####\n"
                        % (sessions, dev, time.strftime("%H:%M:%S"))).encode())
             print("[m2] session %d on %s" % (sessions, dev), flush=True)
             got = 0
             last = time.time()
+            last_dev_check = time.time()
             stalled = False
             try:
                 while time.time() < end:
@@ -89,6 +101,21 @@ def main():
                     if not os.path.exists(dev):
                         out.write(b"\n##### SILENCE: the port went away #####\n")
                         break
+                    # The path exists, but is it still THIS node? See the
+                    # st_rdev note at open. Checked at most twice a second.
+                    if my_rdev is not None:
+                        now = time.time()
+                        if now - last_dev_check >= 0.5:
+                            last_dev_check = now
+                            try:
+                                cur = os.stat(dev).st_rdev
+                            except OSError:
+                                cur = None
+                            if cur is not None and cur != my_rdev:
+                                out.write(b"\n##### SILENCE: the node was "
+                                          b"REPLACED (st_rdev changed) -- "
+                                          b"reopening #####\n")
+                                break
                     # Port still present but silent for a long time: XNU is
                     # running (or wedged) and the watchdog is pending. Keep
                     # waiting; a reset will make the read fail.

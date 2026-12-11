@@ -4332,3 +4332,490 @@ and the log counts it over all 4,096 target dwords rather than inferring it from
 
 The second branch is the more valuable one: it would invalidate the premise of the whole constant
 thread (b386-bb392) at once, and it is the reading that fits b387's null result and b392's r1 spread.
+
+### Correction — b471's `batch: 51 us` is not a measurement, it is a stale fence
+
+Found by arithmetic on b471's own log before spending b472, and it changes what b471 is allowed to
+claim.
+
+    7,920 fragments at the fill ladder's 52 us per 1,000       412 us
+    plus one submission                                       143 us
+                                                             ------
+    the floor for a six-rectangle batch                       555 us
+    b471 printed                                                51 us
+
+51 us is 8x faster than the fill model allows. The fence was already set when the poll started.
+
+**Why it can be.** `op2_c3_panel_rects` gave each frame a base of `FRAME_FENCE_V + 304 + frame*8`,
+and inside a frame stream `i` writes its four fences at `fenceDw0..+3` with values
+`base + i*4 .. base + i*4 + 3`. A batch of six rectangles therefore consumes **24** values, while
+the next frame's base advances by **8**. Consecutive frames overlap, and the overlap is reachable
+whenever `nRects` shrinks:
+
+    frame 0, six rectangles   poll target  base + 0  + 4*5 + 3 = base + 23
+    frame 1, four rectangles  poll target  base + 8  + 4*3 + 3 = base + 23   <- same value
+
+The second poll finds the first frame's value still in the dword and returns immediately. `nRects`
+is not constant: pass one adds an erase only `if (oldX != newX)`, so a block that lands exactly on
+its old position contributes a draw but no erase.
+
+**The same defect explains `18 of 48 frames did not total 7920 fragments`.** The sample counter is
+read after `sysmem_run` returns; when that returns on a stale fence the counter has not been written
+yet. b471 blamed "one drained batch is not enough" and reported it separately from the frame verdict
+— that was the right call for the frame verdict, but the cause is the fence, not the counter.
+
+**What survives.** The frame times are unaffected: `op2_c3_wait_idle` at the top of
+`op2_c3_panel_rects` absorbs whatever the previous frame left in the pipe, so work is conserved and
+the *average* frame time is right even when individual frames race ahead. `raw 1,503` and
+`sustain 614 fps` agree with each other for that reason. So b471's 234 us saving is real, and the
+inference "the 144 was mostly the drain" still stands on the ladder (1 vs 4 submissions), not on the
+batch line.
+
+### b472 — the drain goes, and the fence becomes a cursor
+
+Three changes, one of them a bug fix:
+
+1. **`op2_c3_sysmem_stream_d(..., drain)`** — when `drain == 0` the stream ends at F2: no
+   `CP_WAIT_FOR_IDLE`, no `ZPASS_DONE`, no `CACHE_FLUSH`, no F3. `op2_c3_panel_rects` asks for the
+   drain on the last stream only. The twelve existing call sites go through a wrapper that always
+   passes 1, so the single-draw path is byte-identical to b471.
+
+   Dropping the flush with the wait is correctness, not just cost: a `CACHE_FLUSH` that does not
+   follow a drained pipe flushes a cache the draw has not reached yet, which is worse than no flush.
+   The one flush at the end follows `CP_WAIT_FOR_IDLE`, and the pipe is in-order, so it covers every
+   write the batch made. `ZPASS_DONE` moves for the same reason — the sample counter is cumulative,
+   so the last stream's reports the whole batch and an intermediate one would report a partial count
+   before the pipe was idle.
+
+2. **The fence base is a monotonic cursor** starting at `FRAME_FENCE_V + 2000`, advancing by
+   `4n + 8` per batch. It starts above every other fence value in the boot because it only grows:
+   the highest value any other block uses is the ladder's `900 + 3*16 + 10 = 958`, and 48 batches of
+   six rectangles walk `+2000..+3536`. A cursor starting at b471's `+304` would have walked straight
+   through the ladder's range.
+
+3. **The reservation drops from 768 to 256 dwords a rectangle.** A stream measures 138, so b471
+   reserved 5.6x what it wrote; `ensure_room` was asked for `n*768 + 256` and wrapped as soon as
+   `wptr` passed ~11,500 instead of ~15,600, which is where the 4,792-dword pad and the 1,567 us
+   wrap came from. The overflow check still refuses to submit a stream that outgrows its window.
+
+**Pre-registered.**
+
+| | prediction | reading |
+|---|---|---|
+| `frag` | `0 of 48` did not total 7,920 | if it was the fence this is the whole proof; if not 0, the counter is unreliable even behind a correct drain |
+| `batch` | ≥ ~555 us, and the `drain:` line says "the fence is live" | b471 printed 51. The drain line's answer does not depend on the drain |
+| `raw` throughput-bound | 1,450–1,560 us | 52 us/1000 is an RB limit, six draws cost 415 us however batched, and the drain was never the cost |
+| `raw` latency-bound | 1,250–1,400 us | five pipe drains removed are worth 100–250 us |
+| `room` | first wrap ~14,500, pad ~1,700, last took ~500 us | b471: 11,592 / 4,792 / 1,567 |
+| pixels | unchanged — 0 trails, 138 overlapping, 6 teleport of 144, compose 3960/3960 | any change means the drain was load-bearing for correctness |
+| earlier | ALL TWELVE, TWO DRAWS, MOTION, CLIPPED, WRAPPED, fills unchanged | the single-draw path still drains |
+
+The two `raw` branches are the point of the boot: they decide whether "the 144 was the drain" is a
+mechanism or a coincidence of the ladder's geometry.
+
+### A working-tree defect found while building this
+
+The file did not compile: `A306_TEX_UV_WHITE_X` and `A306_TEX_UV_BLACK_X` were used by `kFsConst`
+at line 2992 and defined at line 3229. A macro must be defined before use, so `build-xnu-msm8916.sh`
+failed with four errors and `mkimages.sh` would have repackaged a stale kernel — which is exactly the
+failure mode the preflight greps exist to catch, one layer earlier than they look. Both defines and
+their explanatory comment moved above `kFsConst`; the values are unchanged.
+
+### b472 result — the drain is load-bearing, and the batch draws nothing without it
+
+Boot 1, exit 0, 3m11s. `background: fences 4/4 frag 409920 in 21567 us` (b471: 21,606) — the
+single-draw path is unchanged, which is the control: it goes through the wrapper and never moved.
+
+```
+room:    2 wraps, first at 14687 pad 1697 rptr 32, last took 26917 us, pad hdr 00000000
+rate:    48 frames, avg 215713 us, min 1091, max 360541; 17 of 48 clean, 0 trails, 2 wraps
+raw:     41 of 48 frames uncounted, avg 219784 us, min 1091, max 360541, 4 fps
+sustain: 48 frames in 10354250 us, 4 fps held, 48 submissions, 289 quads, 2 wraps
+compose: blocks 0 of 3960, first slots 0, band 3960 of 3960, above 0, below 0
+batch:   48 batches in 48 frames, 10301 us a batch, fence base 0xc3d41008 target 0xc3d4101f,
+         36 of 48 frames did not total 7920 fragments
+ladder 0: 1 submissions,    0 fragments,  306367 us
+ladder 1: 2 submissions,    0 fragments,  612644 us
+ladder 2: 4 submissions,    0 fragments, 1225325 us
+ladder 3: 11 submissions,   0 fragments, 3369826 us
+```
+
+**Nothing was drawn, and the pipe stopped completing anything afterwards.**
+
+1. `blocks 0 of 3960` and every counted frame's `white 0 of 1320`: no block pixel exists anywhere.
+2. `band 3960 of 3960` — the band the background fill painted is intact, so the panel and the
+   verification are fine. Only the batch's output is missing.
+3. **Every submission after the batch times out at 306 ms with 0 fragments** — including the
+   ladder's single draws, which go through the wrapper and are byte-identical to b471's. 306 ms is
+   the 250 ms poll cap plus the build. The pipe never reaches idle again.
+4. `rptr 32` at the first wrap, where b471 read `rptr 0`, and `last took 26917 us` for a pad that
+   should cost ~550: the CP was already behind before the first wrap.
+
+**The reservation change is confirmed independently.** Predicted first wrap ~14,500 with a pad of
+~1,700; measured 14,687 and 1,697. b471's 11,592 / 4,792 is gone, exactly as the arithmetic said.
+
+**The fence fix is UNPROVEN.** `fragBad` went 18 → 36, which tests nothing: the batch never
+completed, so the counter could not have been right. The stale-fence defect is still established by
+arithmetic, but b472 is not the boot that demonstrates the fix.
+
+**Two mechanisms remain, and this log cannot separate them**, because every pixel check counts WHITE
+only:
+
+| | reading | what it predicts | next test |
+|---|---|---|---|
+| **a** | stream *i+1*'s state applies to stream *i*'s in-flight draw — each stream re-uploads the whole state, and without a drain there is nothing ordering them | blocks painted with the WRONG colour, or dropped; a draw whose state is inconsistent can hold the pipe open, which is the 306 ms | count BLACK as well as white in the block: black blocks mean the draws ran |
+| **b** | the CP desyncs on the batch's WPTR and everything after is dead | the first failure is a fence that never lands, then every later submission times out | the walker would name it — it printed nothing, so this is the weaker reading |
+
+(a) is the reading the reference supports from the other side: `submitIndirectBuffer` emits one
+`CP_WAIT_FOR_IDLE` per IB, but the draws inside that IB **share one state group**. This batch uploads
+state six times, once per rectangle, because each rectangle has its own vertex base and constant
+offset. The reference's shape and this batch's shape are not the same experiment, and b472 assumed
+they were.
+
+**So the live question changes.** It is no longer "is the drain the cost". It is: *a batch that
+uploads state once and varies only the per-draw inputs — is that allowed to skip the drain?* That is
+the only version of the batching idea the hardware can accept, and it is a different, larger change
+than one flag.
+
+### b473 — put the drain back, keep the two wins, and finally measure the batch
+
+One change from b472: `op2_c3_panel_rects` passes `1U` to every stream. The `drain` parameter stays,
+so a later boot can retry it against a one-state batch. The fence cursor and the 256-dword
+reservation stay — one is a bug fix, the other is confirmed.
+
+| | prediction | why |
+|---|---|---|
+| `frag` | **0 of 48** did not total 7,920 | this is the first boot where the fence fix is actually testable; 18 (b471) → 0 is the whole claim |
+| `batch` | 850–1,100 us | six drains plus one submission. b470's six submissions cost 6 × 144 = 864 with six round trips; this has one round trip and six drains, so it should land near the same place — and now the number means something |
+| `raw` | ~1,500–1,560 us, ~640–665 fps | b471's frame, restored. If it comes in *below* 1,450 with the drains back, the frame timer is absorbing work it should not |
+| `room` | first wrap ~14,500, pad ~1,700 | already confirmed in b472; must not move |
+| pixels | back to 48 of 48 clean, 0 trails, 138 overlapping, 6 teleport, compose 3960/3960 | the regression must be fully gone, not partly |
+
+---
+
+## b474 — the display, measured: nothing is submitted, and three layers were never there
+
+b473 closed the compositor question well enough (`raw 1,444 us, 692 fps` — eleven times what 60 Hz
+needs), and the instruction that followed was **"fix display first"**. So b474 wrote no register. It
+read the MDP5 blocks, printed every layer the swap record names, and named the hardware scaler's
+refusal. One flash, one boot.
+
+### What the boot line already said, and nobody had read
+
+```
+OP2 FB: msm8916 pipe RGB0 src0=0x83200000 size=0x035601e0 stride=1440
+OP2 FB: msm8916 pipe VIG0 src0=0x00000000 size=0x00000000 stride=0
+OP2 FB: msm8916 pipe DMA0 src0=0x00000000 size=0x00000000 stride=0
+OP2 FB: fPixels=0xfffffff0035b3000 fPhys=0x83200000 480x854 stride=1920
+```
+
+**RGB0 is the active pipe, and RGB0 is the one pipe of the three with no phase-step scaler.** VIG0,
+which has it, is idle with `SRC0 = 0` — LK never started it. So `op2_fb_try_hwscale()` could never
+have succeeded however it was configured: it refuses on `fPipeHasScaler` before it looks at anything
+else. The zero-copy downscale was not "off by default", it was **unreachable**, and every boot spent
+looking at the wrong pipe.
+
+**And 0x83200000 is plain DRAM.** `fPixels = 0xfffffff0035b3000` is `physmap(0x80000000 + 0x3200000)`
+— DRAM base plus 50 MB. RGB0 fetches it every frame this device has drawn, so the comment guarding
+the scaler ("MDP5 can ONLY access memory within the LK carveout, 0x03400000–0x05600000, or the pipe
+underflows and wedges DSI") is an MSM8994 lesson that this board's own operation contradicts. It is
+now marked as unproven in the code rather than stated as fact.
+
+### The result, and the one that matters
+
+```
+OP2 FB: b474 pipes rgb0=1 vig0=1 dma0=1 active=RGB0 scaler=0 flush=0x8
+OP2 FB: b474 swap 1 layers mask 0x80000007 id44=2 id48=0 id4c=0 id54=0 id58=1242 id5c=2208
+OP2 FB: b474 L0 en=1 id 2 1242x2208 bpr 5120 nz~456 bbox x 528..712 y 936..1160
+OP2 FB: b474 swap 2 layers mask 0x1 ...
+OP2 FB SW: swap=2 begin=2 end_ok=2 bad=0 desc=0 wait=2 wait_to=1 nsent=1830 nskip=2402
+OP2 FB TL min1: presents=2 kicks=104 shown=2 panel_nz=4 surface_nz=456
+```
+
+Three corrections, in order of how much they cost the project:
+
+**1. Nothing is submitted.** `begin=2` — userland asked for two frames in a whole boot, and got both.
+In the same boot SpringBoard starts, Settings launches, `tcc.preflight` runs, and 1,830 vsync
+notifications reach clients that never ask for a third frame. **b439, the oldest full log still on
+disk, reads the same two.** This is not a regression; it is what the port has always done.
+
+`present()` runs only when a swap arrives, so the GPU-less policy of *"show the fullest client
+surface"* — the one thing in this driver that can put a UI on this panel without a GPU — **has never
+executed once.** The `nz~456` logo in the L0 line above is what the panel has been showing: the
+ProgressUI boot splash, frozen, from second two. Every earlier reading of "the UI" was a reading of
+the boot logo.
+
+**2. `mask 0x80000007` is not three layers.** `0x54/0x58/0x5c` read `0, 1242, 2208` — the layer-0
+source rect `(sx, sy, w, h)`, exactly as the comment at the top of the file says it is. So
+`present()`'s `get32(rec, 0x54 + 4*l)` fallback reads a **width** and a **height** as surface ids for
+layers 1 and 2; it does not fire only because layer 0 resolves first and `break`s. There was never a
+second surface to compose. **M2's "composed frame" test has nothing to compose**, and the earlier
+conclusion that three layers arrive was an artefact of the fallback.
+
+**3. The hardware downscale is irrelevant while nothing is submitted.** 1242×2208 → 480×854 in the
+CPU is 6.7× wasted rasterisation, and it is still the right thing to fix — but it is a cost per
+frame, and there are two frames.
+
+### The boot also ends in a kernel data abort, past where earlier captures stopped
+
+```
+OP2 PORT: dst wq=0x0 implausible port 0x0
+OP2 SEND[5]: ... dstowner=[<gone>]
+OP2 PANIC: Kernel data abort. (saved state: 0xfffffff002b2a820)
+```
+
+b473's capture stopped 70 s earlier, mid-line, with no panic — so whether this is new is unknown. It
+is inside the send-ring debug printer, in a path this boot does not touch. It is recorded as open.
+
+### What b474 says to do next
+
+The display driver is not refusing to show a UI; **there is no UI being handed to it.** So the next
+boot changes one thing: `present()` gets called when nothing is swapping. Every 10 s, if no swap has
+arrived for 5 s, the client-surface scan runs and presents what it finds (`presentClientScan`,
+`fForceScan` to skip the "re-show the last surface" fallback). Either a surface with thousands of
+pixels appears — the UI was in memory all along and the driver never showed it — or the scan keeps
+returning the 456-pixel logo, which says the renderer is the blocker and no display work reaches it.
+
+### Correction — b474-b476 measured a five-minute boot, and the Home Screen takes ten
+
+Every run from b474 on forced `MAXBOOT1=300`/`DEADLINE1=280` on the `mkimages.sh` command
+line. That is a **five-minute** boot cap, and with a 30 s live window plus a 140 s ring window
+the capture never extended past ~170 s. `mkimages.sh` already defaults to `MAXBOOT1=900
+DEADLINE1=880`; the short values were mine, carried forward from the GPU ladder work where a
+boot ended after its submissions.
+
+**The Home Screen on this device takes 10-12 minutes** (the user's own measurement, from a
+boot that reached it). So everything b474-b476 concluded about "userland presents twice and
+never again" describes the first two minutes of a fifteen-minute boot and says nothing about
+whether a UI ever arrives. `b439` reads the same two swaps for the same reason.
+
+What survives the correction, because it does not depend on timing:
+
+- `mask 0x80000007` is not three layers. `0x54/0x58/0x5c` read `0, 1242, 2208` — the layer-0
+  source rect — and `present()`'s fallback reads a width and a height as surface ids.
+- RGB0 is the only active pipe and carries no scaler; VIG0 is idle with `SRC0 = 0`.
+- MDP5 fetches general DRAM at 0x83200000 every frame, so the carveout guard is unproven.
+
+And what does not survive is the headline: **the panel has not been shown to be stuck.** It
+showed the boot logo for the two minutes we looked at, which is what a boot that is still
+starting should show.
+
+b476 therefore restores the default 900/880 caps, keeps the widened census (whole id space,
+no geometry filter) and the synthetic present, and captures 760 s. The digitizer is left on
+its default mode 1 — the configuration the successful boot used — rather than the mode 4
+used in b476's first, short attempt.
+
+## b477 — the wallpaper was never on the device: `/Library` is not in the staged rootfs
+
+b476 was the first capture long enough to see the UI. It reached the home screen
+(`swap=120 begin=120 end_ok=120`, `presents=143`, `shown=5`, a full-width 1242x2208
+surface) and the user reported the result directly: **the home screen renders, without a
+wallpaper.**
+
+### First, two nz readings had been misread — in opposite directions
+
+`op2_fb_sample_nz` walks every 8th pixel and stops the moment `nz > cap`. Both call sites
+used a cap that bound:
+
+- `nz~5001` on a 1242x2208 surface was **the cap plus one**, not a count. The surface
+  visits 43,056 samples, so 5001 means "at least 11.6%" and every full-screen frame
+  printed the same number. The instrument could not separate "icons on black" from "a
+  wallpaper covering the screen" and was never going to.
+- `panel_nz=410` looked like 20% of a 2,000-sample cap. The timeline loop steps by 997
+  across 480x854 = 409,920 pixels, so it exhausts the buffer after **412** samples and the
+  cap never binds. 410 of 412 is **99.5%**.
+
+The second error matters more than the first, because it kills the obvious explanation. A
+home screen with no wallpaper is icons on pure black, and pure black counts as zero — it
+would read a few percent, not 99.5%. Something covers the whole screen with a non-black
+colour. b477 prints every nz with its denominator and passes no cap.
+
+### The asset is not there, and it was never there
+
+Measured by mounting `out/ios12-root.hfs` — the exact image that is flashed to the `system`
+partition — and the original 12.5.7 rootfs, with no boot spent:
+
+| path | state |
+|---|---|
+| `/Library` | **does not exist** on the staged rootfs |
+| `/Library/Wallpaper/iPhone` | 39 files, 39 MB — the built-in stills; `default-414w-736h@3x.jpg` -> `500.WWDC2018-414w-736h@3x~iphone.jpg` |
+| `~/Library/SpringBoard` | exists, **empty** — no `HomeBackground.jpg`, no `HomeWallpaperOptions.plist` |
+| `~/Library/Preferences` | only `.GlobalPreferences.plist` and `com.apple.purplebuddy.plist` (`SetupDone`, `SetupVersion 12`) |
+
+The dyld shared cache hardcodes the paths, so there is no ambiguity about which directory
+SpringBoard reads: `/Library/Wallpaper`, `/Library/Wallpaper/iPhone`, `/Library/Wallpaper/iPad`,
+`/Library/Wallpaper/Motion`, and the resource `DefaultWallpapers`. It also contains the
+filename format **`default-%@`** — the default still is `default-<W>w-<H>h@<S>x.jpg`. The
+port reports `iPhone7,1` (414x736@3x = **1242x2208**, the panel's exact geometry), and
+`DefaultWallpapers.plist` lists only `iPhone11,*` and iPods, so the per-model dictionary
+misses and the size-based default is what should be used.
+
+`tools/mkop2root.py` already contains `tweak_wallpaper()`, which copies that still into
+`~/Library/SpringBoard` and builds the `.cpbitmap` caches. **It never ran.**
+`if os.path.exists(wp_src)` has no `else`, and `wp_src` lives under the `/Library` that was
+never staged, so the step reported success having copied nothing and left the directory it
+creates — which is exactly the empty directory found on the device. A path reachable only
+from an event that never fires has never run.
+
+### What b477 does
+
+Restores `/Library/Wallpaper` into `out/ios12-root.hfs` (39 MB, checksums verified,
+0755/0644, 161 MB still free) and flashes the `system` partition with vivo fastboot, plus
+the three read-only instruments:
+
+- `op2_fb_census()`, once a minute for the whole boot, whole id space, ranked by fraction.
+- `op2_fb_ascii_panel("min")` every other minute — 48x40 cells as darkness, with frame
+  min/mean/max, the only instrument that separates a flat fill from structure.
+- `op2_wallpaper_probe()` at t=120 and t=600, from the probe thread: lists
+  `~/Library/SpringBoard` and stats the three known filenames.
+
+It deliberately does **not** seed `~/Library/SpringBoard`. That is the other mechanism
+(`SBFWallpaperConfigurationManager`, the one a user "sets" a wallpaper through), its
+cpbitmap builder has never executed, and doing both at once would answer neither. If the
+default-configuration path works alone, the wallpaper appears and we learn which mechanism
+is live; if the panel stays flat, the seed is the next step.
+
+### Pre-registered for b477: the mean, not the count
+
+`op2_fb_ascii_panel` prints `frame min=%u mean=%u max=%u`. That line is the discriminator, and
+it is the only one that is:
+
+| case | expected mean (/255) | source |
+|---|---|---|
+| home screen on black (no wallpaper) | **8** | B200, quoted in the driver's own comment: `nz=5001 mean=8 identically across six Home attempts` while the user was photographing a live home screen |
+| the WWDC2018 still on the panel | **109** | measured: `magick 500.WWDC2018-…jpg -resize 480x854! -colorspace gray` -> mean 108.6, min 0, max 229, 99.96% nonzero |
+
+`panel_nz` cannot separate them: the wallpaper is 99.96% nonzero and the b476 panel already
+reads 410 of 412 = 99.5%. A count saturates on both cases, which is why the b476 reading
+looked like "a flat non-black fill" — it was a home screen on near-black, mean ~8, where
+every pixel is a few counts above zero.
+
+So: mean ~8 means the wallpaper did not arrive and the next lever is
+`~/Library/SpringBoard` (tools/rootfs_wallpaper.py, written and dry-run tested, not applied).
+Mean ~109 means it did, and the display driver was never involved. Anything in between —
+20 to 70 — is a partial or mis-scaled draw, which is its own finding and would point at the
+crop rect rather than at the asset.
+
+## b477, first boot — the rootfs change landed, and the boot regressed before the UI
+
+The system flash went in (40 chunk OKAYs, `Finished`) and the wallpaper tree is on the
+device. The boot did **not** reach the UI, and the regression is the flash, not the wallpaper.
+
+**What the flash demonstrably did.** `op2_wallpaper_probe` lists
+`~/Library/SpringBoard` twice, and the directory changed between the samples:
+
+```
+OP2 WP: t=120s
+OP2 LS: /var/mobile/Library/SpringBoard -> 0, 56 bytes, 3 entries
+         .  ..  SBLastRestoreIdentifier
+OP2 WP: t=600s
+OP2 LS: /var/mobile/Library/SpringBoard -> 0, 124 bytes, 5 entries
+         .  ..  LockBackground.cpbitmap  LockBackgroundThumbnail.jpg  SBLastRestoreIdentifier
+```
+
+**SpringBoard rendered a wallpaper.** It had nothing to render before this boot — the
+directory was empty when the image was mounted — and it created a cpbitmap and a thumbnail
+during the boot. That is the wallpaper pipeline running, and it is the first time it has
+run on this device. `sb_w=6` too (b476 read `sb_w=0 sb_s=4`): SpringBoard wrote to stdout
+six times where it had never written at all.
+
+**But the display never advanced past the logo.** All fourteen minutes:
+
+| reading | b476 (warm /var, no wallpaper) | b477 cold (reflashed /var) |
+|---|---|---|
+| `swap` | 120 | **2** |
+| `shown` | 5 | **2** |
+| `panel_nz` | 80 -> 410/412 (99.5%) | **4/412 = 1.0%**, flat |
+| photo mean | (not instrumented) | **2** |
+| census | 1 surface, logo at min1-4 | **1 surface, logo at min1-13** |
+
+So the panel held the boot logo for the whole boot and the home screen never arrived. The
+census is the clean statement of it: one surface, 456/43056 = 1.0%, every minute.
+
+**Why: the flash reset `/private/var`.** The image's `/var` is the state as of Nov 25; the
+b476 boot ran on `/var` as of Nov 28, four days of boots later, and that accumulated state
+— FrontBoard's `applicationState.db`, icon state, SpringBoard's caches — is what a 3 GB
+`system` write discards. SpringBoard was alive and working (`n=8` threads by the third
+dump, `sent=1704 recv=658` at t=200) but by t=440 it was flat at `recv=116..130` with
+`deadend=1` on every sample, which is the pre-b476 stall: it sends to a port nobody
+services and waits. `presents` climbed only because the synthetic present kept running.
+
+**Not yet excluded:** that the wallpaper work contributes to the stall. SpringBoard did
+spend part of the boot decoding a 1242x2208 JPEG and writing a cpbitmap on a CPU-only
+renderer with 768 MB, and it is the one thing that is new. The discriminating test is a
+second boot with the same image and no rootfs flash, so `/var` carries forward the state
+this boot wrote: if the UI arrives, the cold `/var` was the cause and the wallpaper is
+innocent; if it stalls again, the wallpaper is implicated and the next step is to remove
+`/Library/Wallpaper` again and confirm the stall disappears.
+
+The b478 probe (built, not flashed) widens the stat list to the seven names the listing can
+produce, including `LockBackground.cpbitmap` and both thumbnails — b477 stat'ed three names
+and reported three ENOENTs for the one directory that had just gained two files. The
+cpbitmap's *size* is the tell: a real one is 2592x2592 BGRA plus a 28-byte trailer, 26.9 MB.
+
+### The port census has been mislabelled for the whole project
+
+`op2_port_census(46, "SpringBoard", ...)` censuses **pid 46, which is backboardd**.
+SpringBoard is pid 42. Every `OP2 CENSUS: ... SpringBoard recv=` line ever printed has
+described the window server.
+
+That is not cosmetic, because the two boots that bracket the current problem differ exactly
+there:
+
+```
+b476, reached the Home Screen
+  OP2 CENSUS: t=440s SpringBoard recv=133 kl=55 wt=0 backlog=0 deadend=0
+b477 cold /var, never left the boot logo
+  OP2 CENSUS: t=500s SpringBoard recv=126 kl=51 wt=0 backlog=1 deadend=1
+```
+
+`backlog=1` is a port of backboardd's holding a queued message, and `deadend=1` is the
+census's own definition — a message queued, no blocked sender, no waiting thread, and not
+in a port set. backboardd is the process that has to present; a port of its that nobody
+will ever receive is a plausible reason nothing does. b478 censuses both pids under their
+own names so the old line cannot be compared with the new one by accident.
+
+Adding the third census also found a latent bug: `op2_trend` was `[2][16]` and the callers
+used slots 0 and 1, so a third census would have written past the end of the array. The
+dimension is now `OP2_CENSUS_SLOTS 3` with the callers, because a bound and its callers
+have to move together.
+
+Also from the cold boot: the busiest processes were `installd`, `containermanagerd`, `lsd`
+and `logd` — none of which appear in b476's list, which had `backboardd` and `mstreamd`
+instead. Those four are first-boot container migration and indexing. The reflashed `/var`
+put the system back through it.
+
+## b477 boot 2 — warm `/var` changed nothing, and that exonerates the wallpaper
+
+Second boot, same image, no rootfs flash, so `/var` carried forward everything boot 1
+wrote (including the cpbitmap). Identical result: `shown=2`, `panel_nz` flat at 1.0%,
+photo mean 2, one surface, ten minutes.
+
+But the two boots differ from each other in a way that settles the question:
+
+| boot | SpringBoard threads over the boot | outcome |
+|---|---|---|
+| b476 (before the flash) | 1 -> 7 -> 10 -> 11 -> 10 | presented 120 times, Home Screen |
+| b477 boot 1 (cold /var) | 1 -> 2 -> 8 | never presented; rendered a wallpaper |
+| b477 boot 2 (warm /var) | **1, for the whole boot** | never presented |
+
+An asset cannot make a process spawn fewer threads, and the boot that did the wallpaper
+work got *further* than the one that had none left to do. So the wallpaper is not what
+decides whether the UI arrives. This port's SpringBoard bring-up is flaky — b476 was one
+draw from that distribution, and the `/var` reset moved the distribution rather than
+breaking anything specific.
+
+The blocking evidence, in both stalled boots: backboardd's port census reads
+`backlog=1 deadend=1` where b476 read `backlog=0 deadend=0` — a port of the window server
+holding a message no thread will receive. And SpringBoard's last dump shows a single thread
+parked in BSD syscall `x16=2` (`fork`) with `pc` inside libdyld, which is the shape the
+project recorded as "SpringBoard never got going".
+
+The send-ring dump that names the blocking peer (`OP2 SBREQ ... dstowner=[cfprefsd]` in
+b476) only fires when a SpringBoard thread is parked in `x16 == -31`, so it printed nothing
+in either stalled boot — the wrong dump for this stall, not a missing instrument.
+
+**Therefore: boot until the UI lands.** `tools/b478-hunt.sh` runs up to N boots and stops on
+a measurement — the last timeline line's `panel_nz` fraction above 5% (logo 4/412 = 1.0%,
+the b476 home screen 410/412 = 99.5%), or `shown >= 5`. b478 carries the corrected census
+labels, the widened wallpaper stat list, and its own relabelled IOLog tags.

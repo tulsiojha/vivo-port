@@ -154,3 +154,34 @@ the wrong tool here: it reopens on every disconnect.
 
 Boot arg `op2_usbcon=0` disables the kernel side; `LIVE=0 tools/mkimages.sh`
 builds a silent boot 1 the old way.
+
+## The silence is the CONSOLE PATH, not the kernel (b585, measured from a capture already in hand)
+
+Four boots went silent mid-run (b556 580 s, b557 700 s, b558 400 s, b559 40 s) with no panic, and eight
+boots after them did not — so the fault was known to be intermittent and unlocalised. b585 reproduced it
+twice, and the capture that carried the fault also carried the evidence that localises it.
+
+The reader reopened twice, so the boot has three `##### SESSION` markers:
+
+```
+##### SESSION 1 @ 19:54:07
+##### SESSION 2 @ 19:57:01      <- first break
+##### SESSION 3 @ 19:59:46      <- second break
+```
+
+The display thread prints its own wall-clock counter every ~10 s, and it runs **straight through both
+breaks**:
+
+| break | last line before | first line after | advanced |
+|---|---|---|---|
+| 1 | `no swap for 37 s` | `no swap for 143 s` | **106 s** |
+| 2 | `no swap for 206 s` | `no swap for 302 s` | **96 s** |
+
+A counter that keeps counting is a thread that keeps running. **The kernel was executing during the
+silence; what stopped was the console path.** That excludes a stall, a deadlock and a panic as causes, and
+it means the silence cannot corrupt a measurement that completes before it — b585's sweep finished inside
+session 1.
+
+It also says where to look next if it is ever worth chasing: the USB console writer, not the scheduler.
+Until then the rule stands unchanged — a truncated tail names no side that cut it, and the `##### SESSION`
+markers are how the two are told apart.

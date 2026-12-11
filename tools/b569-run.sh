@@ -487,8 +487,11 @@ elif texel is None or texel[3] != 0x8000ff00:
 elif not A:
     print("      NOT JUDGED: the UNCLIPPED rung is missing, so b567's ambiguity")
     print("      is still unresolved. Groups seen: %s" % (sorted(groups),))
-elif one(A, "c0") != [GREEN]:
-    if set(one(A, "c0")) == {MAGENTA}:
+elif GREEN not in one(A, "c0"):
+    # The separator's signal is the PRESENCE of green, not a uniform rung: the
+    # sweep repeats a CONST@128 control every 15th arm, so every rung contains
+    # a legitimate black value and a uniformity test rejects a correct boot.
+    if MAGENTA in one(A, "c0"):
         mip = one(A, "mip0")
         print("      THE PAGE SWITCH DOES NOT REACH THE SECOND DRAW.")
         print("      With the second draw UNCLIPPED the box is still draw 1's")

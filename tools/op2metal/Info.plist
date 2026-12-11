@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Modelled on the one working example on this device:
+	  /System/Library/Extensions/AGXMetalA8.bundle/Info.plist, whose
+	  NSPrincipalClass is AGXPrincipalDevice and whose package type is BNDL.
+
+	  NSPrincipalClass is load-bearing. The loader in Metal.framework tries
+	  -[NSBundle classNamed:] with the MetalPluginClassName property first,
+	  but that does not load the bundle; -[NSBundle principalClass] does.
+	  Both keys are set so either route reaches OP2MetalDevice.
+	-->
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>OP2Metal</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.op2.OP2Metal</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>OP2Metal</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>iPhoneOS</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>MinimumOSVersion</key>
+	<string>12.0</string>
+	<key>NSPrincipalClass</key>
+	<string>OP2MetalDevice</string>
+	<key>UIDeviceFamily</key>
+	<array>
+		<integer>1</integer>
+	</array>
+	<key>UIRequiredDeviceCapabilities</key>
+	<array>
+		<string>arm64</string>
+	</array>
+</dict>
+</plist>
