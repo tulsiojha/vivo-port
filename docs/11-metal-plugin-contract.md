@@ -14400,3 +14400,80 @@ were ever removed, that fixture would read as a PASS on a boot that never ran th
 
 Instrument state: **21 fixtures, 21 distinct verdicts, `--cover` PASS**; two positive controls
 (`mid_tie`, `two_layers`) pass with exclusivity only; the b634 capture is refused as `wrong_image`.
+
+## §7.187 — b636 pre-registration: the band writes the program it names
+
+§7.186 established that b635's entire change was inert: naming a program does not run it, because
+`op2_gpu8916_draw_band` writes no FS page. This is the boot that makes the name true, and it is the
+same fragment-coordinate question b635 was supposed to ask.
+
+### The change — one writer, called three times
+
+A new static helper `op2_band_fs_prog(idx, first)` does exactly what the one-shot sampler install at
+`:4945` does, in the same order:
+
+    memcpy(gOP2ShaderFsVirt, kOp2FsProgs[idx].prog, A306_INSTRLEN * 8U)
+    op2_flush_dcache(...)
+    gOP2FsCacheInv = true;  gOP2FsRewrite = true;  gOP2FsFlipPending = true;
+    first[0..1] = the two dwords read back from that same page
+
+`draw_band` calls it with `gOP2BandProg` **immediately before `drawSurface()`**, then reads the page
+back and prints it once. After the draw — on both exit paths — it calls it again with `gOP2FsProg`, so
+the declared program is back in the page before `draw_end()`.
+
+**No address moves.** The page stays where it has always been; only its contents change. A new
+address would make this boot differ from b635 in two ways, and neither would be attributable.
+
+**The restore is not tidiness.** The band's write is one draw long, like the tag, the alpha, the
+scissor, the varying and the texture state. Leaving `fo4` in the page would change every draw *after*
+the band — the sweep samples `c0.xy`, and `fo4` ignores it — so a boot that fixed the band's shader
+and broke the sweep's would be a worse trade than the one being fixed.
+
+### The precondition, and why it is a readback and not a name
+
+    b636 PAGE 0x91b4a000 prog 4 first 0x10080000 0x40c00004
+
+Those two dwords must equal the BAND line's `op` dwords. If they are `00000000 20244004` (fo1's), the
+write did not land, and **every row below was shaded by the old program**. The runner refuses with
+`program_absent` on that, and on a *missing* PAGE line as well — absence must not read as success,
+because that is precisely the reading b635 produced.
+
+The readback proves the write landed in the page the bind names. It **cannot** prove the GPU executed
+it. The colours do that. The two are deliberately separate witnesses.
+
+### The prediction — unchanged, and on record from §7.185
+
+The program is still `fo4`, `c2` is still `(1/1242, 1/512)`, and the subject is still page C, so the
+prediction does not move:
+
+| rows | left | mid | right |
+|---|---|---|---|
+| 0, 64 | `0xff800000` | `0xff800020` | `0xff80003f` |
+| 128, 192 | `0xff800100` | `0xff800120` | `0xff80013f` |
+| 256, 320 | `0xff800200` | `0xff800220` | `0xff80023f` |
+| 384, 448 | `0xff800300` | `0xff800320` | `0xff80033f` |
+
+`x = 621` lands exactly on the 31/32 texel boundary, so `0x..1f` is admissible there and is not a
+defect. The outer two columns are 0.026 and 0.974 texel units from any boundary; **they** are the
+criterion.
+
+### The outcomes, and what each one finally settles
+
+| verdict | meaning |
+|---|---|
+| `ramp_sampled` | **The fragment coordinate is reachable without a varying.** M6.3 unblocks without M6.1; the remaining gap is the shim's `drawIndexedPrimitives` stub, not the UV. |
+| `flat` | One dword per draw *with the program proven to have run*. The coordinate is not reachable this way, the varying really is the only route, and binning becomes the next rung. |
+| `no_x_ramp` / `no_y_ramp` | One axis arrives and the other does not — a register or a component, not the mechanism. |
+| `mixed` | The bad rows say whether it is a whole-texel-row shift (origin) or a race. |
+| `program_absent` | The write did not land. A refusal about the instrument, and *not* a null about the coordinate. |
+
+`flat` is the outcome that changes the project's plan, and it is only readable **because** the
+precondition separates it from `program_absent`. That separation is the whole value of this boot.
+
+### Instrument state
+
+`tools/b636-run.sh`: 21 verdicts, `verdict-exclusive.sh --cover` reports **21 fixtures, 21 distinct
+verdicts, PASS**; the two positive controls (`mid_tie`, `two_layers`) pass with exclusivity only; the
+b635 capture is refused as `wrong_image`; `PREFLIGHT_ONLY=1` passes on `8e200a67…` without touching
+the device. The preflight also requires **b635's marker to be GONE**, which is the stale-package
+discriminator this build can finally use.
