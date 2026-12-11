@@ -14477,3 +14477,69 @@ verdicts, PASS**; the two positive controls (`mid_tie`, `two_layers`) pass with 
 b635 capture is refused as `wrong_image`; `PREFLIGHT_ONLY=1` passes on `8e200a67…` without touching
 the device. The preflight also requires **b635's marker to be GONE**, which is the stale-package
 discriminator this build can finally use.
+
+## §7.188 — b636 result: the write landed, and three faults stand between it and an answer
+
+Flashed, 240 s, 849,427 B, PANIC 0. **b635's defect is fixed** and two of the three faults below are mine.
+
+### What worked
+
+    b636 PAGE 0x91b82000 prog 4 first 0x10080000 0x40c00004
+    b558 FLIP BIND at arm draw 120: OBJ_START 0x91b82000, 101 dwords, fences 4/4
+
+The named program is now **written** into the page the bind declares, read back from it, and the
+re-arm bound exactly that page. Naming is running. That part of §7.186's next rung is done.
+
+### Fault 1 (mine): the restore wrote an index, not the page's contents
+
+    b636 RESTORE prog 2 first 0x3e800000 0x20444000
+
+`kOp2FsProgs[2]` is `fo2` = `kIr3MovQuarter` (0x40404040). I restored `gOP2FsProg` on the assumption
+that it names the page's contents. **It does not.** The page was bound from the *name* the shim
+passed — `b552 DEFERRED BIND … prog 1 [ca_uber_fragment_lp0_cp0_fo1]` — while `gOP2FsProg` is still
+its default **2**. So after every band draw the page holds `fo2`, and every later draw runs it.
+
+This is the exact poisoning the restore was added to prevent, caused by restoring a *belief* instead
+of a *state*. **The fix is to save the page's own ten dwords before overwriting and write those back**
+— 40 bytes of the real thing, not an index into a table of what it ought to be.
+
+### Fault 2 (mine): the verdict is false, on a witness §7.186 already condemned
+
+`enable_absent` fired on `RBRC 0x0000c020` → `bin 2` → a 64-wide stream, while the band is 1242
+(`0xc260`). §7.186 recorded, one section earlier, that this witness fires on the sweep's box and not
+on the band — and this runner then used it as a precondition anyway. **The band's own RBRC has never
+been seen.** A witness proven unattributable must be removed from the criterion or made attributable;
+recording the fact and then relying on it is worse than never having measured it.
+
+### Fault 3: the boot was not stable
+
+Three distinct page-C allocations (`0x91b70000`, `0x91b93000`, `0x91b82000`) and three identity
+markers mean the device booted **three times** in 240 s. Ten console sessions. `abort()` appears 124
+times — the rising `lsd`/`logd` rate on the open list, which was 71 at b602. The 32 rows are
+therefore a sample across an unstable boot, and the warm-reset pattern is now 4 instances.
+
+### What the rows say — and why they are not an answer
+
+They are **not the predicted ramp**. `first 0xff800200` at (0,0) is page C texel **(0,2)** where the
+prediction is (0,0), and `0xff800240` appears, which is texel x = **64** — one past a 64-wide page,
+i.e. a read into pitch padding. `ty` is **2 in every sampled row**, which reads as `v` constant in
+[0.5, 0.75), i.e. `r0.y` ≈ 256–384 at every row: the signature of `r0` holding a per-draw value rather
+than the fragment position.
+
+That is *consistent with* "the coordinate is not placed". It is **not** that finding, because:
+
+* the page was being overwritten with `fo2` between draws (fault 1);
+* the rows span three boots (fault 3);
+* and the texel does change with x, so this is not the clean one-dword `flat` either.
+
+**No conclusion about the fragment coordinate is warranted from this boot.** The instrument was
+connected for the first time and immediately reported three of its own faults; the honest reading is
+"unreadable", not "unreachable" and not "reachable".
+
+### The next rung, precisely
+
+1. **Save and restore the page's own dwords** (10 dwords, 40 bytes) instead of `gOP2FsProg`. The
+   restore must reproduce what was there, not what the driver believes should be there.
+2. **Make the enable witness attributable**: print `RBRC` on the band's own stream, keyed on the band's
+   width (`bin == 38`), or drop it from the criterion and let the colours carry the enable.
+3. Then, and only then, the ramp question is askable — in a boot that is not rebooting.
