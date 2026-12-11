@@ -14543,3 +14543,95 @@ connected for the first time and immediately reported three of its own faults; t
 2. **Make the enable witness attributable**: print `RBRC` on the band's own stream, keyed on the band's
    width (`bin == 38`), or drop it from the criterion and let the colours carry the enable.
 3. Then, and only then, the ramp question is askable — in a boot that is not rebooting.
+
+---
+
+## §7.189 — b637 pre-registration: the restore reproduces a state, and the witness must name the band
+
+Image `7c4be9ebc3880ea2e18a5e25b28f529ad53f3de7d77aa788001df5536e82e1ba`. Marker
+`b637 M6.3c STATERESTORE`. One measurement, two instrument repairs, nothing else changed: no call
+added, no call removed, one new table entry, three new print sites.
+
+### What this boot changes
+
+**(1) The restore saves the page, not a belief.** `op2_band_fs_save(prev)` memcpy's the page's ten
+dwords before the band overwrites them; `op2_band_fs_put(prev, NULL)` writes those forty bytes back
+after the draw. §7.188 fault 1 was restoring `kOp2FsProgs[gOP2FsProg]` — an index into a table of
+what the page *ought* to hold — when the page is bound from the **name the shim passed**
+(`b552 DEFERRED BIND … prog 1 [ca_uber_fragment_lp0_cp0_fo1]`), and `gOP2FsProg` is still its
+default 2. Restoring an index replaced `fo1` with `fo2` and poisoned every later draw. **A restore
+that reproduces a state cannot be wrong about which program is bound.**
+
+**(2) The enable witness is attributable or it is silent.** `RBRC` now prints only when
+`(rbrc >> 4) & 0xff == (gOP2M3BandW >> 5) & 0xff` — the stream's own width field equals the band's.
+The band is 1242 wide → `0xc260` → `bin 38`. §7.186 had already recorded that the old witness fired
+on the sweep's box (`0xc020`, `bin 2`, 64 wide) and this runner used it anyway; that was §7.188
+fault 2. Anything else prints as `RBRCOTHER`, named as a mismatch, so a boot whose band stream never
+arrives can still say **which** stream was seen instead. Only `RBRC` is evidence.
+
+**(3) The restore prints both sides.** `b637 RESTORE first 0x… 0x… saved 0x… 0x…` puts the pre and
+post dwords in the log so the comparison happens in the capture rather than in the reader's
+assumption. It is reported, not a refusal: the restore runs *after* the draw, so a failed restore
+cannot invalidate this boot's rows — it poisons the next one.
+
+### The prediction, stated before the flash
+
+Page C is 64×4 RGBA8 at pitch 5120, texel `(x,y) = 0xff80yyxx`. `kIr3FragCoordTex` is
+`10080000 40c00004` = `mul.f32 r1.x, r0.x, c2.x`; `c2 = (1/1242, 1/512)`. The sampler takes UV from
+`r0.xy`, so with `COORD_MASK` on, `r0` is the fragment position and
+
+    texel_x = floor(x * 64 / 1242)    x = 0 → 0, x = 621 → 32, x = 1241 → 63
+    texel_y = floor(r * 4 / 512)      r = 0,64,128,192,256,320,384,448 → 0,0,1,1,2,2,3,3
+    dword   = 0xff800000 | ty << 8 | tx
+
+Both band submissions start at row 0, so the viewport-relative y **is** the absolute row and one
+formula covers the 512-row and the 256-row layer. The driver prints this itself in the `b635 RAMP`
+line; the runner computes it independently and **refuses if the two disagree** (`ramp_mismatch`) —
+a criterion whose expected value is derived in two places must be shown to agree, not assumed to.
+
+### Pre-registered verdicts
+
+| verdict | precondition | what it would mean |
+|---|---|---|
+| `no_capture` / `wrong_image` / `panicked` | — | the boot said nothing about the image |
+| `still_declaring` | a band line prints `var 1` | the pipe is wedged; no subject |
+| `wrong_program` | `b634 BAND` present, or the BAND op is not `10080000 40c00004` | the coordinate program did not run |
+| `no_descriptor` | no `DESCPAGEC` | the subject is unwitnessed; a wrong texture looks like a wrong coordinate |
+| `no_ramp` | no `RAMP` line | a pass would be the runner agreeing with itself |
+| `program_absent` | `b637 PAGE` ≠ BAND op, **or** no PAGE line | **the write did not land** — every row is the old program (b635's reading) |
+| `ramp_truncated` | RAMP ≥ 255 chars | the console ate the prediction |
+| `no_enable` | no `b637 RBRC` | COORD_MASK never witnessed; flat is ambiguous |
+| `enable_absent` | RBRC ≠ `0x0000c260` | the OR was not applied, or another writer of `0x20c1` ran after this one |
+| `ramp_mismatch` | driver and runner disagree | one of the two derivations is wrong |
+| `no_band` / `no_row` / `unattributable` / `band_painted_nothing` | — | nothing was shaded, or nothing parsed |
+| `flat` | all painted rows one triple | **the coordinate is not reachable this way; M6.1 cannot stay parked** |
+| `no_x_ramp` / `no_y_ramp` | one axis alive | a field-level finding, not a null |
+| `mixed` | some rows wrong | off-by-a-texel-row ⇒ origin/divisor (tile-relative); unpredictable ⇒ a race |
+| `ramp_sampled` | every painted row matches | **M6.3 is unblocked without M6.1** |
+
+`program_absent` is the one that must never be read as a finding. It is the exact reading b635
+produced — and b635's rows were then explained **6/6 with zero residual** as `fo1` plus `c0.xy`
+(`0xff800119` / `0xff800227` / `0xff800336`, one dword per draw). A shader that never ran produces a
+perfectly self-consistent wrong answer.
+
+### The instrument, proven before the flash
+
+    fixtures 21, distinct verdicts 21
+    RESULT: PASS -- one verdict per log, and every outcome reachable.
+    controls mid_tie, two_layers -> ramp_sampled (both PASS; exclusivity only)
+    PREFLIGHT_ONLY=1 -> sha256 is b637's; PAGE + RESTORE + RBRC + RBRCOTHER in;
+                        b636's marker GONE; op2gt=1 metal=2 cpus=2 op2_gpu=2047
+    RESLICE=1 TAG=b636 -> VERDICT: wrong_image
+
+The `program_absent` fixture carries the **full correct ramp** alongside a page that holds another
+program, so deleting the precondition would turn a never-ran shader into a PASS. The last line is
+the one that matters most: the b636 capture is refused by the b637 runner, which is what makes
+"b637 booted" a claim the image can support rather than one the operator asserts.
+
+### What would make it unreadable again
+
+The three-boot instability (§7.188 fault 3) is **not fixed** and this boot does not address it. If
+the log carries more than one identity marker or more than one page-C allocation, the rows span more
+than one boot and the ramp comparison has no single subject — whatever the numbers say. The
+discriminator is `grep -ac 'b637 M6.3c STATERESTORE'` = 1.
+
