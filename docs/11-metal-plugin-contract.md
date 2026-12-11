@@ -14859,3 +14859,68 @@ Preflight: sha256 is b639's, `IDX16` in, `b638 C0SCALE` GONE, `op2gt=1` `cpus=2`
 
 **Not flashed: the device left fastboot during the build.** Image built, packaged and verified in
 both directions; waiting for the power cycle.
+
+---
+
+## §7.193 — b639 result: the operand cannot name c2, and the verdict was my own defect
+
+Flashed, 240 s, 2,054,129 B, PANIC 0, **three sessions** (b637 had one, b638 two — the instability is
+variable, not fixed). Instrument green: page readback `10100000 40c00004`, restore reproduced,
+`RBRC 0xc260` bin 38 coord 3, `b634 BAND` zero.
+
+    TEXELS SAMPLED : 96 samples -> 68 exact + 28 byte-cleared, 5 distinct texels
+                     set(tx,ty): (16,0) (64,0) (0,2) (16,2) (64,2)
+
+**That is b637's set, exactly** — same five texels, same order. b637 ran operand `0x1008`, b639 ran
+`0x1010`, `kFsConst[0..1]` was (0.25, 0.5) in both, and **the output did not move by one texel.**
+
+### The answer, and it is pre-registered outcome 2
+
+> index 16 is not honoured, and `kFsConst[0..1]` is still read → **(16,2)** as in b637 → the operand
+> field is narrower than 5 bits.
+
+Confirmed. Combined with b638 — where changing `kFsConst[0..1]` **did** move the texel — the two
+boots bracket the field:
+
+| index used | expected if the field were 5 bits | observed |
+|---|---|---|
+| 8 (b637) | `kFsConst[8]` = 1/1242 → (0,0) | (16,2) = `kFsConst[0]` |
+| 16 (b639) | `kFsConst[16]` — out of range | (16,2) = `kFsConst[0]` |
+
+`8 & 7 = 0` and `16 & 7 = 0`. A 4-bit field would have given `8 & 15 = 8` and produced (0,0) in b637,
+which it did not. **So the constant index field is 3 bits and spans `kFsConst[0..7]` — c0 and c1.
+`c2` is not reachable from an FS instruction at all.**
+
+That is a design-level finding, not a boot-level one: `kFsConst[8..9]` was created as "the fragment
+coordinate's scale" and **no instruction can name it.** The driver's own per-draw writes are `c[2]`
+(c0.z) and `c[4]` (c1.x) — both inside the reachable window — which is why they have always worked.
+
+**So a scale for the fragcoord program must live in c0 or c1.** b638 put it in c0 and the multiply
+did reach the sampler; the output was one texel because `r0` is (1,1). The constant was never the
+blocker. `r0` is.
+
+### And the verdict was false — the runner encoded a stale literal
+
+`wrong_program` fired on `10100000 40c00004 != 10080000 40c00004`: the criterion carried **the
+fragcoord program's bytes from the build it was written for**, so the build that changed exactly
+that field was rejected. This is the b565 lesson — *an inherited check that rejects a correct image*
+— living in a **verdict branch** instead of the preflight, where this project had already learned it.
+
+Fixed: the expected program is now **the driver's own statement**, taken from the `b635 RAMP` line
+(printed from the same `kOp2FsProgs[]` entry on the same boot), and a name disagreement between the
+BAND and RAMP lines is a second way to reach `wrong_program`. A criterion may not remember a value
+from a previous build.
+
+Re-sliced the same capture: `mixed`, 0 of 32 rows. No re-flash for a criterion defect (b577/b578).
+
+**b637's and b638's verdicts stand** — their op dwords were `10080000 40c00004`, which is what the
+old literal demanded. Only b639 was affected.
+
+### What b639 leaves open
+
+`r0 = (1,1)` in three boots now (b637, b638, b639). The next question is why, and it has a cheap,
+zero-risk answer: **read back `A3XX_HLSQ_CONTROL_1_REG` (0x2201)**. fd3 sets
+`FRAGCOORDXYREGID(regid(0,0)) | FRAGCOORDZWREGID(regid(0,2))`; this driver has **never written that
+register** and §7.186's reasoning rests on "its reset value is 0". If the reset value is not 0, the
+coordinate is being placed in a register the shader does not read — which is exactly `r0 = (1,1)`.
+A readback is not added draw code, so it does not carry the b603/b606/b607 panic risk.

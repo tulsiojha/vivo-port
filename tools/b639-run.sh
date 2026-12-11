@@ -357,6 +357,16 @@ RXM=$(printf '%s' "$TXS" | cut -d' ' -f5)
 RXL=$(printf '%s' "$TXS" | cut -d' ' -f6)
 TYPAT=$(printf '%s' "$TXS" | cut -d' ' -f7)
 RH=$(printf '%s' "$RAMP" | sed -n 's/.*RAMP [0-9]\{1,\}x\([0-9]\{1,\}\) .*/\1/p')
+# --- THE PROGRAM, AS THE DRIVER ITSELF NAMES IT. ---
+# The BAND line and the RAMP line are both printed from kOp2FsProgs[gOP2BandProg],
+# so they must agree. Comparing the band's bytes against a LITERAL in this runner
+# is what rejected b639: the build changed the fragcoord program's operand, the
+# runner still demanded 10080000 40c00004, and a correct image was refused with
+# `wrong_program`. That is the b565 lesson (an inherited check that rejects a
+# correct image) living in a VERDICT branch instead of the preflight.
+RAMPNAME=$(printf '%s' "$RAMP" | sed -n 's/.* prog \([A-Za-z0-9_]*\) op .*/\1/p')
+RAMPPROG=$(printf '%s' "$RAMP" | sed -n 's/.* op 0x\([0-9a-f]\{8\}\) 0x\([0-9a-f]\{8\}\).*/\1 \2/p')
+BANDNAME=$(grep -a 'b635 BAND ' "$L" | tail -1 | sed -n 's/.* prog \([A-Za-z0-9_]*\) op .*/\1/p')
 # --- THE RAMP LINE MUST FIT THE CONSOLE. IOLog truncates at 255 characters
 #     (measured: b634's DESCPAGEC stops at exactly 255), so a prediction whose
 #     numbers sit past that point is never printed and the runner would refuse
@@ -618,7 +628,7 @@ echo "    bytes                : $SZ"
 echo "    sessions             : $(grep -ac 'SESSION' "$L")"
 echo "    PANIC                : $P"
 echo "    b635 BAND lines      : $BANDN   (b634 BAND lines: $OLDB -- must be 0)"
-echo "    band program (bytes) : ${PROG:-<absent>}   (fragcoord is 10080000 40c00004)"
+echo "    band program (bytes) : ${PROG:-<absent>}   (RAMP names ${RAMPPROG:-<no RAMP>})"
 echo "    page readback        : ${PAGEFIRST:-<no b637 PAGE line>}   (agrees: ${PROGRAM_MATCH}; 2 = no readback)"
 echo "    restore pre/post     : ${RESTA:-<none>} vs ${RESTB:-<none>}   (reproduced: ${REST_OK})"
 echo "    RBRC on the ring     : ${RBRC:-<absent>}   (want ${RBRC_WANT#0x}; without COORD_MASK ${RBRC_NOCOORD#0x})"
@@ -680,12 +690,17 @@ elif (( OLDB > 0 )); then
     echo "    no band draw can reach it, so the selection did not take and the UV"
     echo "    was c0.xy -- a single texel per draw, which cannot produce a ramp"
     echo "    and says nothing about the fragment coordinate."
-elif [[ -n "$PROG" && "$PROG" != "10080000 40c00004" ]]; then
+elif [[ -n "$PROG" && -n "${RAMPPROG:-}" && "$PROG" != "$RAMPPROG" ]]; then
     echo "    VERDICT: wrong_program"
-    echo "    THE BAND DID NOT RUN THE FRAGMENT-COORDINATE PROGRAM: its first"
-    echo "    two instruction dwords are ${PROG}, and kIr3FragCoordTex's are"
-    echo "    10080000 40c00004 (mul.f32 r1.x, r0.x, c2.x). A colour from another"
-    echo "    program is not a reading of the coordinate."
+    echo "    THE BAND DID NOT RUN THE PROGRAM THE DRIVER SAYS IT SELECTED. Its"
+    echo "    first two instruction dwords are ${PROG}; the RAMP line -- printed"
+    echo "    from the same table entry, on the same boot -- names"
+    echo "    ${RAMPPROG}. Two statements from one source that disagree mean the"
+    echo "    draw is not the one the prediction describes."
+elif [[ -n "${BANDNAME:-}" && -n "${RAMPNAME:-}" && "$BANDNAME" != "$RAMPNAME" ]]; then
+    echo "    VERDICT: wrong_program"
+    echo "    THE BAND NAMES ${BANDNAME} AND THE RAMP PREDICTS FOR ${RAMPNAME}."
+    echo "    Same table, two names: the prediction does not describe this draw."
 elif (( DESCC == 0 )); then
     echo "    VERDICT: no_descriptor"
     echo "    THE SUBJECT WAS NEVER WITNESSED. No DESCPAGEC line, so nothing in"
