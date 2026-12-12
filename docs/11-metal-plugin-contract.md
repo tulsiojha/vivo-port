@@ -15504,3 +15504,104 @@ change the plugin without accounting for the runtime state on the system partiti
 **What is NOT claimed here.** That the descriptor is unavailable, that the override is wrong, or that the
 client builds no pipeline. The client built none *in these two boots*; the previous boot built two. "Never
 got there" and "absent" are different, and only the first is measured.
+
+## 7.203 b648 resolved — the plugin killed backboardd, and the boot said so in words
+
+**The cause was one line in the plugin's own logging, and the log named it.** The capture carries:
+
+```
+|backboardd| -[MTLVertexAttributeDescriptorArrayInternal count]: unrecognized selector sent to instance 0x103d17cc0
+|backboardd| *** Terminating app due to uncaught exception 'NSInvalidArgumentException',
+            reason: '-[MTLVertexAttributeDescriptorArrayInternal count]: unrecognized selector sent to instance 0x103d17cc0'
+```
+
+Twenty-seven times in one boot, once per respawn — which is what the "27 plugin loads" in §7.202 actually
+counted. The send is `OP2Metal.m:867`, in `op2_new_pipeline`:
+
+```c
+nattr = op2_msg_ul(op2_msg_id(vd, "attributes"), "count");
+```
+
+**The assumption that failed was mine, and it is worth naming precisely.** §7.202's comment says "`nattr`
+above may be 0 on this runtime" — I treated an absent selector as a getter that answers zero. It is not.
+In Objective-C an unimplemented selector **raises**, and an uncaught exception terminates the process. So
+the fix that was applied at the time (reading four attributes unconditionally, below the send) addressed
+the *use* of the value and left the *call that produced it*. The loop was never reached: the send above it
+threw first. A repair to a consumer is not a repair to a producer.
+
+**Everything §7.202 measured as "the boot changed shape" follows from that crash, and none of it needs a
+second cause.**
+
+| | b646 | b648 |
+|---|---|---|
+| client surfaces (`b478 census`) | **1** (1242x2208) | **0** |
+| `FB SW: swap= begin= end_ok=` | 2 / 2 / 2 | **0 / 0 / 0** |
+| `FB CP: copy=` | 10 (`surf=1242x2208`) | **0 (`surf=0x0`)** |
+| `op2_fb_last_shown_id` | 2 | **0 (never set)** |
+| band draws (`b526 ring draw`) | 40 | **0** |
+| `setVertexBuffer` / `DRAW indexed` | 4 / 2 | **0 / 0** |
+
+The chain is mechanical, not statistical. `present()`'s copy path is the **only** writer of
+`op2_fb_last_shown_id` (`OP2Framebuffer.cpp:3868`, guarded by `src != 0 && bpe == 4 && dstPixels != 0`),
+and the band gate requires it non-zero:
+
+```c
+if (op2_fb_gputest_at != 0 && op2_fb_gputest_n < OP2_FB_GPU_REPS &&
+    fb->fSurface != NULL && op2_fb_last_shown_id != 0 && ...)      /* :2375 */
+```
+
+backboardd died before it created a render surface → the census is 0 → the copy has nothing to copy →
+`op2_fb_last_shown_id` stays 0 → **the band cannot draw, and `drawSurface()` is never entered**, which is
+why `b526 ring draw` is 0. The client likewise never reached `setVertexBuffer`, so the plugin's draw
+counters are 0 for the same reason.
+
+`SwapWait(0, 2147483651, 0) ended=0 done=0` is therefore **not a stalled swap**: `swap=0 begin=0` says no
+swap ever began. It was waiting on an id that no surface had been given. §7.202 read that line as evidence
+of a stalled display path; the counters beside it say the path was never entered.
+
+**The system-partition flash is exonerated as the cause, and the reason is a file date.** The class is not
+in `Metal.framework` — that directory has no binary — it is in the dyld shared cache, which *is* on the
+system partition. But that cache is
+`/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`, **1,276,837,888 bytes, mtime 2022-12-08
+08:43**, the original Apple artefact, never regenerated. A flash rewrites the partition but cannot change a
+method list inside those bytes. And the crash was measured *on image state* — so image-state
+`MTLVertexAttributeDescriptorArrayInternal` has no `-count`, the send throws on any boot, and the plugin
+would have died identically before the flash. The last system flash before b648 was **25 Nov 16:05**; the
+plugin sent no `-count` in any boot before b648, so no earlier boot could have tested it.
+
+**What the flash *did* do, and it is real.** There is no separate data volume: the image carries
+`var -> private/var` and `etc -> private/etc` at the root, so `/private/var` **is** on the system partition
+and every system flash reverts the device's runtime state to the host image's 24 Nov state. That is a
+standing cost of plugin work, it is not a new discovery about b648, and it does mean **b649's baseline is
+not identical to b646's** — if b649 diverges in something the plugin does not touch, `/private/var` is the
+first suspect.
+
+**The fix (b649), two parts.** The guard belongs in the helper, not at each call site:
+
+```c
+static bool op2_responds(id obj, const char *sel)
+{
+    if (obj == nil) return false;
+    return ((bool (*)(id, SEL, SEL))objc_msgSend)(obj,
+        sel_registerName("respondsToSelector:"), sel_registerName(sel));
+}
+```
+
+`op2_msg_ul`, `op2_msg_id` and `op2_msg_id1` all ask first and answer 0/nil when the selector is absent —
+callers already nil-check, so an absent getter degrades to a missing line instead of a dead process. And
+`-count` is gone: the attribute loop is bounded by the constant 4 and `nattr` is its **output**, so the
+`PIPE … attr N` line now reports a count that was **measured** rather than one that was **requested** —
+which is the stronger claim anyway, since a class that implements `-count` can still answer it wrongly.
+
+**Two rules, and the second is the expensive one.**
+
+- *An absent selector raises; it does not answer zero.* Any probe built on `objc_msgSend` must ask
+  `respondsToSelector:` first, because the failure mode of getting it wrong is the death of the process
+  being probed, and a dead client is indistinguishable from a client that declined to draw.
+- *A probe must not be able to kill its subject.* This boot was a **record-only** increment whose entire
+  purpose was to observe. It destroyed the thing it observed. Any change to the plugin should be assumed
+  capable of taking backboardd down until a boot shows it did not.
+
+**What is NOT claimed.** That b648's `-count` is the only defect in the plugin — only that it is the one
+that fired. That `/private/var` drift is harmless — only that it cannot explain this crash. And that b649
+will restore b646's shape: that is the measurement, and it has not been made yet.

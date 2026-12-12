@@ -746,12 +746,45 @@ op2_note_name(const char *n)
 #define OP2_ARG_LOGS 24
 static uint32_t gArgLogs;
 
+/*
+ * b649 -- ASK BEFORE SENDING. b648 died here, and the mechanism is worth
+ * stating in full because the damage was total and the cause was one line.
+ *
+ * `op2_msg_ul(..., "count")` on the vertex attribute array sent a selector
+ * the runtime object does not implement. The class is not the documented
+ * `MTLVertexAttributeDescriptorArray`; it is
+ * `MTLVertexAttributeDescriptorArrayInternal`, and it has no `-count`. The
+ * send raised NSInvalidArgumentException, nothing caught it, and backboardd
+ * TERMINATED -- 27 times in one boot, once per respawn:
+ *
+ *   |backboardd| -[MTLVertexAttributeDescriptorArrayInternal count]:
+ *               unrecognized selector sent to instance 0x103d17cc0
+ *
+ * A probe that can kill the process it probes measures nothing at all, and
+ * the failure is indistinguishable from the client declining to draw. So the
+ * guard belongs in the HELPER, not at each call site: a getter that is
+ * absent returns 0/nil and the caller's existing nil checks handle it.
+ *
+ * This is a logging change and nothing else -- `op2_new_pipeline` still
+ * returns `op2_dummy()`, so the pipeline the client gets is byte-identical
+ * to b648's. The only difference is that the client survives to use it.
+ */
+static bool
+op2_responds(id obj, const char *sel)
+{
+	if (obj == nil) {
+		return false;
+	}
+	return ((bool (*)(id, SEL, SEL))objc_msgSend)(obj,
+	    sel_registerName("respondsToSelector:"), sel_registerName(sel));
+}
+
 /* Typed message send, so a descriptor's own getters can be read without
  * importing Metal headers (no framework is linked -- see build.sh). */
 static unsigned long
 op2_msg_ul(id obj, const char *sel)
 {
-	if (obj == nil) {
+	if (!op2_responds(obj, sel)) {
 		return 0;
 	}
 	return ((unsigned long (*)(id, SEL))objc_msgSend)
@@ -764,7 +797,7 @@ op2_msg_ul(id obj, const char *sel)
 static id
 op2_msg_id(id obj, const char *sel)
 {
-	if (obj == nil) {
+	if (!op2_responds(obj, sel)) {
 		return nil;
 	}
 	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
@@ -773,7 +806,7 @@ op2_msg_id(id obj, const char *sel)
 static id
 op2_msg_id1(id obj, const char *sel, unsigned long a0)
 {
-	if (obj == nil) {
+	if (!op2_responds(obj, sel)) {
 		return nil;
 	}
 	return ((id (*)(id, SEL, unsigned long))objc_msgSend)
@@ -833,6 +866,10 @@ op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 		const char *fname = "?";
 		const char *vname = "?";
 		unsigned long stride = 0, nattr = 0, i;
+		/* b649: read once, printed after the summary line. */
+		unsigned long aFmt[4] = { 0, 0, 0, 0 };
+		unsigned long aOff[4] = { 0, 0, 0, 0 };
+		unsigned long aBuf[4] = { 0, 0, 0, 0 };
 
 		if (fn != nil) {
 			const char *s = ((const char *(*)(id, SEL))objc_msgSend)
@@ -864,7 +901,34 @@ op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 		stride = op2_msg_ul(
 		    op2_msg_id1(op2_msg_id(vd, "layouts"),
 		    "objectAtIndexedSubscript:", 0), "stride");
-		nattr = op2_msg_ul(op2_msg_id(vd, "attributes"), "count");
+		/*
+		 * b649 -- THE ATTRIBUTES ARE READ FIRST, AND THE SUMMARY LINE
+		 * REPORTS HOW MANY ANSWERED.
+		 *
+		 * b648 asked the array for `-count`, which this runtime does
+		 * not implement, and the exception killed backboardd (see
+		 * op2_responds). The count is now MEASURED -- the number of
+		 * slots that returned an object -- instead of REQUESTED, which
+		 * is the stronger of the two anyway: a class that answers
+		 * `-count` can still answer it wrongly, and the loop below is
+		 * the only thing that actually walks the array.
+		 *
+		 * The reads happen before the summary line so the line's shape
+		 * is unchanged for every existing reader, and the per-attribute
+		 * lines still follow it in index order.
+		 */
+		for (i = 0; i < 4; i++) {
+			id a = op2_msg_id1(op2_msg_id(vd, "attributes"),
+			    "objectAtIndexedSubscript:", i);
+
+			if (a == nil) {
+				break;
+			}
+			aFmt[i] = op2_msg_ul(a, "format");
+			aOff[i] = op2_msg_ul(a, "offset");
+			aBuf[i] = op2_msg_ul(a, "bufferIndex");
+			nattr++;
+		}
 		op2_log(@"PIPE %u vstride %lu attr %lu vs %s fs %s",
 		    gPipeLogs, stride, nattr, vname, fname);
 		/*
@@ -887,25 +951,20 @@ op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 		 * b648 -- FOUR ATTRIBUTES UNCONDITIONALLY, NOT `count` OF THEM.
 		 *
 		 * `MTLVertexAttributeDescriptorArray` is documented with
-		 * `-objectAtIndexedSubscript:` and no `-count`, so `nattr`
-		 * above may be 0 on this runtime and a loop bounded by it
-		 * would print the stride and no attribute at all -- the flash
-		 * that carries this costs a 2.9 GB system write, and finding
-		 * that out afterwards would cost a second one. An unset slot
-		 * answers nil and every getter below is nil-safe, so reading
-		 * four always is the same work as reading `nattr` of them.
+		 * `-objectAtIndexedSubscript:` and no `-count`, so a loop
+		 * bounded by that selector would print the stride and no
+		 * attribute at all -- the flash that carries this costs a
+		 * 2.9 GB system write, and finding that out afterwards would
+		 * cost a second one. An unset slot answers nil and every
+		 * getter below is nil-safe, so reading four always is the
+		 * same work as reading `nattr` of them.
+		 *
+		 * b649: the loop above is that read, and it is bounded by the
+		 * constant 4. `nattr` is its OUTPUT, not its bound.
 		 */
-		for (i = 0; i < 4; i++) {
-			id a = op2_msg_id1(op2_msg_id(vd, "attributes"),
-			    "objectAtIndexedSubscript:", i);
-
-			if (a == nil) {
-				break;
-			}
+		for (i = 0; i < nattr; i++) {
 			op2_log(@"  PIPE attr %lu fmt %lu off %lu buf %lu",
-			    i, op2_msg_ul(a, "format"),
-			    op2_msg_ul(a, "offset"),
-			    op2_msg_ul(a, "bufferIndex"));
+			    i, aFmt[i], aOff[i], aBuf[i]);
 		}
 	}
 	return op2_dummy();
