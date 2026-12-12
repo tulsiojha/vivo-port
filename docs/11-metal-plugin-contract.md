@@ -15156,3 +15156,64 @@ Give the band's program its own page, never previously declared, and make the ba
 
 `RAMP` does not apply to this boot either (it assumes the `1/1242` scale); judge on the distinct-dword
 set.
+
+## 7.198 b644 — a new page, a declared address, and the same texel: OBJ_START does not select the program
+
+One boot, one init, one session, PANIC 0 (the only `OP2 PANIC` line is the 300 s cap). Every precondition
+this boot rests on held, and each one is a line in the log:
+
+```
+b644 M6.3j NEWPAGE 0xb94d1000 first 0x10120000 0x40c00004 shaderpage 0x91b3d000 distinct 1 decls 0
+b558 FLIP BIND ... OBJ_START 0xb94d1000, 101 dwords at 7692, fences 4/4
+b558 FLIP BIND ... OBJ_START 0xb94d1000, 101 dwords at 8103, fences 4/4
+b640 HLSQ1 0x02000100 XY 0->r0.x ZW 2->r0.z LANDED
+b637 RBRC  0x0003c260 bin 38 coord 15 w 1242
+b635 BAND  1242x256 prog ca_uber_fragment_lp0_cp0_fo4 op 0x10120000 0x40c00004
+```
+
+The band page is `0xb94d1000`, **distinct** from the shader page, it holds the b643 program
+(`mul.f32 r1.x, r0.x, c0.z`), and the bind the band already owed declared it — twice, at two ring offsets,
+retiring **4/4 fences** both times. No `NOBANDPAGE`.
+
+Result: **8 rows, one distinct dword, `0xff800000` — texel (0,0).** Identical to b641, b642 and b643.
+
+### What this eliminates
+
+Two independent mechanisms are now exhausted:
+
+| boot | what changed | result |
+|---|---|---|
+| b643 | new BYTES at the same address | (0,0) |
+| b644 | new BYTES at a new ADDRESS, declared by a bind with 4/4 fences | (0,0) |
+
+So the fragment program is **not selected by `SP_FS_OBJ_START`**. Writing the page and naming it is
+necessary for the record and sufficient for nothing. §7.186's framing ("`draw_band` writes no FS page at
+all", fixed in b636) was a true statement about the wrong lever: b636 proved a write landed, b644 proves
+the address it landed at does not decide what runs.
+
+### Which program does run, and the shape of the answer
+
+The output is a **texel**, not a colour: `0xff800000` is page C's texel (0,0) in the probe encoding
+`0xff80yyxx`. A program that sampled `(0,0)` with `UV = c0.xy = (1/1242, 1/512)` is `kIr3SamTex` (fo1),
+which is exactly the program the b621 block writes into the FS page at arm draw 1 and which §7.62 says is
+fetched **once** and cached for the whole boot.
+
+This also disposes of the bind's own `CP_LOAD_STATE`: `op2_c3_shader_bind` uploads `kIr3FsPad2XY`, whose
+two movs write `r0.x = c0.x`, `r0.y = c0.y` **to the colour**. A colour would have read `0x3f`/`0x7f` in
+R and A. Every boot reads a texel instead, so that upload never wins either.
+
+### The two survivors, and the one boot that separates them
+
+1. **Ordering.** The arm re-bind declares `gOP2FsPagePhys` (137 times in b643's log) and prints no ring
+   offset. If one of those lands between the band's flip bind and the band's own draw, the band fetches
+   `0xa5854000` and our declaration is simply overwritten. **This log cannot order them** — the flip bind
+   prints its offset, the re-bind does not — so it is not excluded, only unproven.
+2. **The instruction store.** If the SP executes a program loaded by `CP_LOAD_STATE` and never consults
+   `OBJ_START`, then no address can ever matter, and the only lever is the load itself.
+
+Both are closed by the same change, and it is one mechanism: **put `SP_FS_OBJ_START` for the band page in
+the band's OWN draw stream**, beside the per-draw registers `drawPrepare()` already writes (RBRC and the
+clip). Nothing can interleave inside a stream. If the texel becomes `(48,3)`, the ordering was the cause;
+if it stays `(0,0)`, the instruction store is, and the next lever is a `CP_LOAD_STATE` of the band's
+program immediately before the draw — the copy b515 already nominated as "the last one in front of the
+bind, so if any copy reaches the SP this is the one that would win".
