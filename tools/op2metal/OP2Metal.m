@@ -758,10 +758,162 @@ op2_msg_ul(id obj, const char *sel)
 	    (obj, sel_registerName(sel));
 }
 
+/* b648 -- the two typed sends the vertex descriptor needs: one returning an
+ * object, and one taking an index. The array accessors are
+ * -objectAtIndexedSubscript:, so a send with no argument would read garbage. */
+static id
+op2_msg_id(id obj, const char *sel)
+{
+	if (obj == nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel));
+}
+
+static id
+op2_msg_id1(id obj, const char *sel, unsigned long a0)
+{
+	if (obj == nil) {
+		return nil;
+	}
+	return ((id (*)(id, SEL, unsigned long))objc_msgSend)
+	    (obj, sel_registerName(sel), a0);
+}
+
+static unsigned long
+op2_msg_ul1(id obj, const char *sel, unsigned long a0)
+{
+	if (obj == nil) {
+		return 0;
+	}
+	return ((unsigned long (*)(id, SEL, unsigned long))objc_msgSend)
+	    (obj, sel_registerName(sel), a0);
+}
+
+/*
+ * b648 -- M6.3, THE ONE THING THE CLIENT'S DRAW CANNOT BE INTERPRETED WITHOUT.
+ *
+ * The client issues ONE quad -- `count=6 itype=0`, indices `0 1 2 2 3 0`,
+ * viewport 1242x2208 -- and `drawIndexedPrimitives` drops it. To make that
+ * submit, the kernel has to put the client's VERTICES in the vertex page, and
+ * it cannot do that without knowing three numbers the plugin has never
+ * recorded: the vertex STRIDE, and the OFFSET and FORMAT of the position
+ * attribute inside a vertex.
+ *
+ * Those three live in the pipeline descriptor's `vertexDescriptor`, and this
+ * method has returned a dummy without reading anything since b493 -- the log
+ * says so on every frame: `MISS O newRenderPipelineStateWithDescriptor:error:
+ * ... -> dummy`.
+ *
+ * WHY THIS BOOT ONLY RECORDS. The stride could be inferred by staring at the
+ * logged floats, and that is precisely the kind of inference this project has
+ * paid for repeatedly (`RULES.md`: a premise quoted from a comment is not a
+ * measurement). A wrong stride produces a draw that retires, writes pixels and
+ * means nothing -- the failure mode that looks exactly like success. So this
+ * boot measures the three numbers and draws nothing new.
+ *
+ * EVERY SEND IS GUARDED BY A NIL CHECK, and the descriptor is only read when
+ * the client actually supplied one. A crash here is a boot that never reaches
+ * the log, which costs a cycle and tells nothing.
+ */
+#define OP2_PIPE_LOGS 8
+static uint32_t gPipeLogs;
+
+static id __attribute__((ns_returns_retained))
+op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
+{
+	(void)self;
+	(void)_cmd;
+	(void)err;
+
+	if (desc != nil && gPipeLogs < OP2_PIPE_LOGS) {
+		id vd = op2_msg_id(desc, "vertexDescriptor");
+		id fn = op2_msg_id(desc, "fragmentFunction");
+		id vfn = op2_msg_id(desc, "vertexFunction");
+		const char *fname = "?";
+		const char *vname = "?";
+		unsigned long stride = 0, nattr = 0, i;
+
+		if (fn != nil) {
+			const char *s = ((const char *(*)(id, SEL))objc_msgSend)
+			    (op2_msg_id(fn, "name"),
+			    sel_registerName("UTF8String"));
+			if (s != NULL) {
+				fname = s;
+			}
+		}
+		if (vfn != nil) {
+			const char *s = ((const char *(*)(id, SEL))objc_msgSend)
+			    (op2_msg_id(vfn, "name"),
+			    sel_registerName("UTF8String"));
+			if (s != NULL) {
+				vname = s;
+			}
+		}
+		gPipeLogs++;
+		if (vd == nil) {
+			/*
+			 * No vertex descriptor is a RESULT, not a failure: a
+			 * pipeline that fetches from buffers has one, and a
+			 * pipeline that does not says so by its absence.
+			 */
+			op2_log(@"PIPE %u NO vertexDescriptor vs %s fs %s",
+			    gPipeLogs, vname, fname);
+			return op2_dummy();
+		}
+		stride = op2_msg_ul(
+		    op2_msg_id1(op2_msg_id(vd, "layouts"),
+		    "objectAtIndexedSubscript:", 0), "stride");
+		nattr = op2_msg_ul(op2_msg_id(vd, "attributes"), "count");
+		op2_log(@"PIPE %u vstride %lu attr %lu vs %s fs %s",
+		    gPipeLogs, stride, nattr, vname, fname);
+		/*
+		 * Every layout's stride, not just buffer 0's. An attribute
+		 * names its `bufferIndex`, and reading layout 0 while the
+		 * position came from buffer 1 would be the b562 defect again:
+		 * two numbers that must be compared and never were.
+		 */
+		for (i = 0; i < 3; i++) {
+			id l = op2_msg_id1(op2_msg_id(vd, "layouts"),
+			    "objectAtIndexedSubscript:", i);
+
+			if (l == nil) {
+				break;
+			}
+			op2_log(@"  PIPE layout %lu stride %lu",
+			    i, op2_msg_ul(l, "stride"));
+		}
+		/*
+		 * b648 -- FOUR ATTRIBUTES UNCONDITIONALLY, NOT `count` OF THEM.
+		 *
+		 * `MTLVertexAttributeDescriptorArray` is documented with
+		 * `-objectAtIndexedSubscript:` and no `-count`, so `nattr`
+		 * above may be 0 on this runtime and a loop bounded by it
+		 * would print the stride and no attribute at all -- the flash
+		 * that carries this costs a 2.9 GB system write, and finding
+		 * that out afterwards would cost a second one. An unset slot
+		 * answers nil and every getter below is nil-safe, so reading
+		 * four always is the same work as reading `nattr` of them.
+		 */
+		for (i = 0; i < 4; i++) {
+			id a = op2_msg_id1(op2_msg_id(vd, "attributes"),
+			    "objectAtIndexedSubscript:", i);
+
+			if (a == nil) {
+				break;
+			}
+			op2_log(@"  PIPE attr %lu fmt %lu off %lu buf %lu",
+			    i, op2_msg_ul(a, "format"),
+			    op2_msg_ul(a, "offset"),
+			    op2_msg_ul(a, "bufferIndex"));
+		}
+	}
+	return op2_dummy();
+}
+
 /* An object-returning stub: never nil, so no assert downstream fires. */
 static id __attribute__((ns_returns_retained))
-op2_stub_obj(id self, SEL _cmd, ...)
-{
+op2_stub_obj(id self, SEL _cmd, ...){
 	op2_note_once("dummy", sel_getName(_cmd));
 	return op2_dummy();
 }
@@ -2119,6 +2271,24 @@ op2_make_device_class(void)
 	    (IMP)op2_device_name, "@@:");
 	class_addMethod(dev, sel_registerName("maxBufferLength"),
 	    (IMP)op2_max_buffer_length, "Q@:");
+
+	/*
+	 * b648 -- M6.3. The pipeline factory, explicitly rather than through
+	 * the resolver, because the descriptor it is handed is the only place
+	 * the client's vertex layout exists. Until now this method fell
+	 * through to `op2_stub_obj` and returned a dummy without reading
+	 * anything, which is why every draw since b493 has been a log line
+	 * rather than a submission.
+	 *
+	 * Unconditional marker, own word (PIPE), so a preflight can tell
+	 * "wrong image" from "the client built no pipeline".
+	 */
+	op2_log(@"b648 M6.3n PIPE -- the pipeline descriptor's vertex layout "
+	    "is now recorded: vstride, and each attribute's format, offset and "
+	    "buffer index. The client's draw cannot be submitted without them, "
+	    "and inferring them from the logged floats would be a guess");
+	class_addMethod(dev, sel_registerName("newRenderPipelineStateWithDescriptor:error:"),
+	    (IMP)op2_new_pipeline, "@@:@:");
 
 	/*
 	 * The library factories. _MTLDevice implements all six, so none of
