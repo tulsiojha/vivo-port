@@ -15017,3 +15017,62 @@ the same capture.
 - **`CAPTURE_MIN=64` is too low.** A 241-byte shim banner passes it, so the `no_capture` branch never
   fired and the capture was attributed to the image as `wrong_image`. Empty-capture and
   wrong-image are different findings and the threshold has to be above a bare banner.
+
+## §7.196 — b642: the complete mask lands, and the coordinate is still not delivered
+
+fd3 sets **four** coord bits, not two. `fd3_emit.c:507` ORs `XCOORD | YCOORD | ZCOORD | WCOORD` when
+the FS reads `gl_FragCoord`; b635 set only `X|Y` (`0xc000`) on the reasoning that "the program reads
+`r0.xy` only". `COORD_MASK` is bits 14:17, so the complete value is **`0x3c000`** — and a partial mask
+is a state no working driver ever writes.
+
+b642 set it. One field, one register, by VALUE in a packet the stream already emits.
+
+    RBRC on the ring     : 0003c260   (want 0003c260)
+    COORD_MASK readback  : coord 3    (want 15)     <- the DRIVER's decode, not the register
+    rows                 : 64  (all-sentinel: 0)
+    TEXELS SAMPLED       : 192 samples -> 1 distinct texel, set(tx,ty):(0,0)
+    RAMP MATCH           : 0 of 64 painted rows
+
+**The register carries `0x0003c260`, i.e. mask `0xf`.** The "coord 3" beside it is a defect in this
+driver's own print: it decoded `(rbrc >> 14) & 3U`, two bits of a four-bit field, so a complete mask
+reported as a partial one. Fixed to `& 0xfU`. **A decode narrower than its field reports a partial
+value as the whole one** — the packed-register rule, in a log line.
+
+**Result: the band is still one texel.** Two of fd3's three `frag_coord` registers are now closed with
+witnesses (HLSQ_CONTROL_1 in b641, RB_RENDER_CONTROL here). The third, `GRAS_CL_CLIP_CNTL.ZCOORD|WCOORD`
+(bits 23/24, `fd3_emit.c:576`), is still clear — the band writes `0x003b0000` — but those bits name the
+`z`/`w` components, which this program never reads, so they are a poor explanation for `r0.xy`.
+
+### The ambiguity that now matters more than the third register
+
+Every observation from b637 to b642 is equally consistent with **the FS executing a program whose UV is
+`c0` exactly**. The fragcoord program is `mul r1.x, r0.x, c0.x`; with `r0 = (1,1)` that is `c0.x`, which
+is bit-for-bit what `kIr3SamTex`'s `mov r1.x, c0.x` produces. So:
+
+| boot | `c0.x` | observed texel |
+|---|---|---|
+| b637 | 0.25 | (16,2) |
+| b638 | 1/1242 | (0,0) |
+| b639 | 0.25 | (16,2) |
+| b641, b642 | 1/1242 | (0,0) |
+
+All five are `c0`. **"The coordinate is not delivered" and "the executing program is not the one we
+think" are currently the same reading**, and b635 already caught one program-identity defect
+(`program_absent`: the BAND line printed a table lookup while the page held fo1). Building M6.1's
+varying plumbing on top of an unverified program identity would be building on the wrong assumption.
+
+### b643, therefore, is a program-identity discriminator, not another state bit
+
+Keep five instructions and change two operand VALUES (no added code — §7.149's panics here are about
+shape, not scale): SRC2 `0x1010 → 0x1012` and `0x1011 → 0x1013`, so the program multiplies by
+`kFsConst[2..3]` = `(0.75, 1.0)` instead of `c0.xy`. The three outcomes are then distinguishable by one
+dword:
+
+| observed | means |
+|---|---|
+| `0xff800000` texel (0,0) | the executing program ignores `r0` and reads `c0.xy` — **identity is wrong** |
+| `0xff800330` texel (48,3) | the fragcoord program executes and `r0 = (1,1)` — identity right, coordinate absent |
+| `0xff80033f` texel (63,3) | the coordinate **is** in `r0`, clamped by the 0.75 scale — **M6.3 unblocks** |
+
+The RAMP line's prediction does not apply to that boot (it assumes the `1/1242` scale), so the criterion
+must be the distinct-dword set, not `RAMP MATCH`.

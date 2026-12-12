@@ -433,8 +433,23 @@ RCOORD=$(printf '%s' "$RBRCLINE" \
 # match on the word took the EXPLANATION as the value and printed coord 0 on a
 # correct boot. A line that contradicts itself is worse than no line.
 # The value the band stream must carry, computed the way the emitter computes
-# it: BIN_WIDTH is (w >> 5) & 0xff at bit 4, COORD_MASK is X|Y at bits 14:15.
-RBRC_WANT=$(printf '0x%08x' $(( ((BAND_W >> 5) & 0xff) << 4 | 0xc000 )))
+# it: BIN_WIDTH is (w >> 5) & 0xff at bit 4, COORD_MASK is at bits 14:17.
+#
+# b642 -- THE EXPECTED MASK DEPENDS ON THE BUILD, SO IT IS READ FROM THE BUILD.
+# b635 wrote X|Y only (0xc000). b642 writes the complete mask fd3 writes
+# (X|Y|Z|W, 0x3c000). Hard-coding either one makes the runner reject the other
+# as a broken enable -- and this project has already paid for a criterion that
+# remembered a value from a previous build (b639's false wrong_program). So the
+# mask is selected by the build's own identity marker, which prints
+# unconditionally, and an unknown build falls back to X|Y.
+if grep -qa 'b642 M6.3h MASKFULL' "$L"; then
+    COORD_MASK_BITS=0x3c000
+    COORD_WANT=15
+else
+    COORD_MASK_BITS=0xc000
+    COORD_WANT=3
+fi
+RBRC_WANT=$(printf '0x%08x' $(( ((BAND_W >> 5) & 0xff) << 4 | COORD_MASK_BITS )))
 RBRC_NOCOORD=$(printf '0x%08x' $(( ((BAND_W >> 5) & 0xff) << 4 )))
 
 # --- THE PAGE-C SUBJECT WITNESS. Without it a ramp failure could be the
@@ -647,7 +662,7 @@ echo "    band program (bytes) : ${PROG:-<absent>}   (RAMP names ${RAMPPROG:-<no
 echo "    page readback        : ${PAGEFIRST:-<no b637 PAGE line>}   (agrees: ${PROGRAM_MATCH}; 2 = no readback)"
 echo "    restore pre/post     : ${RESTA:-<none>} vs ${RESTB:-<none>}   (reproduced: ${REST_OK})"
 echo "    RBRC on the ring     : ${RBRC:-<absent>}   (want ${RBRC_WANT#0x}; without COORD_MASK ${RBRC_NOCOORD#0x})"
-echo "    COORD_MASK readback  : coord ${RCOORD:-?}   (want 3)"
+echo "    COORD_MASK readback  : coord ${RCOORD:-?}   (want ${COORD_WANT})"
 echo "    RAMP says            : tx ${TX0:-?}/${TXM:-?}/${TXL:-?} at x 0/${RXM:-?}/${RXL:-?}, y pattern ${TYPAT:-?} over 8 rows of an ${RH:-?}-row band"
 echo "                           (line is $RAMP_LEN chars; IOLog cuts at 255)"
 echo "    the runner computes  : tx ${TXM_WANT}/${TXL_WANT}, y pattern ${TYPAT_WANT:-?}"
