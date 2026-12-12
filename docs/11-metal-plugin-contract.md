@@ -15175,10 +15175,12 @@ The band page is `0xb94d1000`, **distinct** from the shader page, it holds the b
 (`mul.f32 r1.x, r0.x, c0.z`), and the bind the band already owed declared it — twice, at two ring offsets,
 retiring **4/4 fences** both times. No `NOBANDPAGE`.
 
-Result: **56 rows, 168 samples, one distinct dword, `0xff800000` — texel (0,0).** Identical to b641, b642
-and b643. (The count matters: the first read of this capture was a 862,662-byte PREFIX of a 1,123,106-byte
-log and showed 8 rows. A verdict taken on the prefix would have reported one seventh of the evidence. The
-set was recomputed over all 56 rows before this section was written.)
+Result: **168 samples, one distinct dword, `0xff800000` — texel (0,0).** Identical to b641, b642
+and b643. (The population is **8 row indices at stride 64 — 0, 64, 128, 192, 256, 320, 384, 448 — read
+back 7 times, three columns each**, which is 56 lines and 168 samples. An earlier draft of this section
+said "56 rows" and that is not the same claim: the readback samples 8 rows, it does not enumerate 56.
+Corrected in b646's capture, where the same 56 lines resolve into 8 indices × 7 passes. The prefix
+episode stands too — the first read was a 862,662-byte prefix of a 1,123,106-byte log.)
 
 ### What this eliminates
 
@@ -15235,8 +15237,8 @@ b640 HLSQ1 0x02000100 XY 0->r0.x ZW 2->r0.z LANDED
 b558 FLIP BIND ... OBJ_START 0xb9a5d000      (four times)
 ```
 
-Result: **56 rows, 168 samples, one distinct dword, `0xff800000` — texel (0,0).** Fourth boot in a row with
-the same reading.
+Result: **168 samples (8 row indices at stride 64, read 7 times, three columns), one distinct dword,
+`0xff800000` — texel (0,0).** Fourth boot in a row with the same reading.
 
 ### What this settles
 
@@ -15279,3 +15281,94 @@ write. Three outcomes, and each names the mechanism rather than a value:
 The third row is why this is worth a boot even though the first two repeat the criterion: it distinguishes
 "the load does not take" from "the load takes and carried the wrong program", which no address experiment
 could ever tell apart.
+
+## 7.200 b646 — the load in the band's own stream, and the record it should have been read from
+
+One boot, one init, PANIC 0 (both `OP2 PANIC` lines are 60 s caps), capture closed at 1,129,250 bytes.
+The change under test: a `CP_LOAD_STATE` of `kOp2FsProgs[gOP2BandProg].prog` **and** of `kFsConst`, both
+inside the band's own submission immediately after the b645 `OBJ_START` write — fd3's order, registers
+then load. Two loads rather than one, because a program that executes against a stale constant block
+reads `(0,0)` for the same reason a program that never executes does.
+
+```
+b646 M6.3l OWNLOAD prog 4 0x10120000 0x40c00004 c0.zw 0x3f400000 0x3f800000
+b637 RBRC  0x0003c260 bin 38 coord 15 w 1242
+b644 M6.3j NEWPAGE 0xb78b1000 first 0x10120000 0x40c00004 shaderpage 0x91b45000 distinct 1
+b645 M6.3k OWNSTART 0xb78b1000 w 1242
+b637 PAGE  0x91b45000 prog 4 first 0x10120000 0x40c00004 prev 0x00000000 0x20244004
+fences 4/4, band draw `geom 1242x256/5120` and `1242x512/5120`
+```
+
+Result: **168 samples — 8 row indices at stride 64, read back 7 times, three columns each — one distinct
+dword, `0xff800000`, texel (0,0).** Fifth boot in a row with the same reading.
+
+### The population, corrected
+
+The readback prints one line per (row, pass). b644's section and b645's said "56 rows"; the 56 is a LINE
+count and the rows are 8 indices at stride 64. Both sections are corrected. This matters beyond
+bookkeeping: "56 rows agree" and "8 rows, seven times over, agree" are different statements about how
+much of the band was sampled, and only the second one is true.
+
+### This boot was predicted inert before it ran, by two measurements already on disk
+
+That is the important part, and it is not a compliment to the design.
+
+**§7.61-7.62** measured that the fragment program is taken **once, by the first draw of the boot, from
+the page's content at that draw**, and that nothing afterwards reaches it:
+
+> The SP takes the program once, from the page the INIT bind named, and neither a new content nor a new
+> address afterwards reaches it. … Deferring the bind to draw 66 is already too late — the fetch it was
+> meant to control had happened 65 draws earlier.
+
+b553 proved the second half with a third colour: initialiser 2 → `0x40404040`, a dword that had appeared
+nowhere. So the rule was measured, twice, in one log.
+
+**§7.66** then said which field is the lever, and it is not the address:
+
+> The fragment program is fetched into an instruction buffer and cached; a declared address is not looked
+> at again while that copy is valid; and `CACHEINVALID` is the field that drops it. … Per-draw program
+> selection is available, by declaring the address and invalidating in the same submission.
+
+b556 measured it: `b556 CTRL0 readback 0x05340414`, `CACHE (bit1=0) cacheinvalid bit2=1`, and the box
+moved `0x80808080 → 0x20202020` across the flip. 60 samples before, 60 after, 0 exceptions.
+
+So b643 (new bytes, same address), b644 (new address via bind), b645 (new address in the draw) and b646
+(the load in the draw) all varied **the address and the payload** — the two things §7.66 says are not
+looked at while the copy is valid — and none of them wrote **the mode**. Four boots, and the one field
+the reference names as load-bearing was never in any of them.
+
+### Why the port believed otherwise, and the rule that is wrong
+
+`MEMORY.md` carried this as settled fact:
+
+> **F4b-2b (b558):** mid-run program change = write the page the bind DECLARES, flush, RE-ARM, draw;
+> `CACHE+CACHEINVALID` = `SP_*_CTRL_REG0` bit1=0 bit2=1 (SP caches by ADDRESS).
+
+Every clause is true and the rule is still wrong for the fragment stage, because **b558 measured the
+VERTEX stage.** §7.69-70 says so in its own title — "the vertex stage is asked the same question", and
+the instrument was the box vanishing when the VS ran the wrong program. The fragment stage is the one
+that has a first-fetch latch (§7.61) and a mode field that must be re-written (§7.66). Applying the
+vertex stage's per-draw protocol to the fragment stage is the exact error that produced b636, b643, b644,
+b645 and b646.
+
+The index is corrected to hold the two fragment-stage facts separately from the vertex-stage result.
+
+### The one gap left, and b647
+
+§7.66's own sentence names it: *"the mode a draw executes under is whatever the last bind left."* That is
+an assumption about ORDER, and it has never been checked against the band's draw. `stateProbe()` writes
+`SP_FS_CTRL_REG0` too — 30 `b556 CTRL0 readback` lines in b646's capture, all `0x05340414`, and **not one
+of them is ordered against the band's draw.** If any writer between the flip bind and the band's RB
+packets leaves BUFFER, the invalidation is overwritten before it is used.
+
+b647 writes the pair **in the band's own submission**, after the `OBJ_START` write and the two loads and
+immediately before the RB packets, where nothing can interleave. The value is the bind's own expression
+with the mode pair forced, and the witness records `flag` — whether `gOP2FsCacheInv` was already set —
+because `flag 1` makes this a question about ORDER and `flag 0` makes it a question about PRESENCE, and
+those are different findings.
+
+| observed | means |
+|---|---|
+| texel (48,3) = `0xff800330` | the mode was being overtaken — the invalidation was written but not last, and the address/payload work has been sound all along |
+| texel (0,0) = `0xff800000` | the fetch does not happen at this draw under any mode this driver can write, and §7.66's mechanism does not extend to the band's path |
+| a COLOUR | the load wins once the cache is actually dropped and carried `kIr3FsPad2XY` — the payload was wrong, not the mechanism |
