@@ -164,6 +164,24 @@
  */
 #define OP2_KMD_SUB_DECLARE 4u
 /*
+ * b650 -- M6.3: the client's geometry crosses to the kernel, and nothing is
+ * drawn. `drawIndexedPrimitives` has been a log-only stub since b493; b649
+ * recorded the quad's SHAPE but not its VALUES. This carries 4 vertices at the
+ * pipeline's stride plus six u16 indices, so the kernel can log what the client
+ * actually wrote. Drawing is a separate boot on purpose -- a wrong colour must
+ * not be able to implicate the transport, and a good transport must not be
+ * claimable from a colour.
+ *
+ * The sizes are duplicated here for the same reason the struct is: this bundle
+ * is built by a different toolchain against a different SDK, and a payload size
+ * that drifts silently would read as "the kernel dropped my bytes".
+ */
+#define OP2_KMD_SUB_QUAD 5u
+#define OP2_KMD_VMAX_VERTS 4u
+#define OP2_KMD_VMAX_STRIDE 64u
+#define OP2_KMD_VMAX_BYTES (OP2_KMD_VMAX_VERTS * OP2_KMD_VMAX_STRIDE)
+#define OP2_KMD_IMAX_BYTES 12u
+/*
  * The one name b554 declares. fo1 -- HALF -- and not fo2, and the choice is
  * the experiment: the kernel's initialiser is index 2 (b553), so the incumbent
  * colour is 0x40404040 and a declare that takes must move it to 0x80808080. A
@@ -201,6 +219,19 @@ struct op2_kmd_submit {
 	 * 0 = the page at offset 984, 1 = the block-6 upload, 2 = both.
 	 */
 	uint32_t fsWhere;
+	/*
+	 * b650 -- the client's geometry. Appended, so every earlier offset is
+	 * unchanged. `vStride` is the pipeline's own stride; `vBytes`/`iBytes`
+	 * say how much of the arrays is real. The kernel clamps and reports
+	 * back what it read, so "sent nothing" and "dropped it" differ.
+	 */
+	uint32_t vCount;
+	uint32_t vStride;
+	uint32_t vBytes;
+	uint32_t iCount;
+	uint32_t iBytes;
+	uint8_t  vData[OP2_KMD_VMAX_BYTES];
+	uint8_t  iData[OP2_KMD_IMAX_BYTES];
 };
 
 struct op2_kmd_submit_out {
@@ -228,6 +259,9 @@ struct op2_kmd_submit_out {
 	uint32_t tailWait;
 	uint32_t tailZpass;
 	uint32_t tailFlush;
+	/* b650: what the kernel actually received, so a null is attributable. */
+	uint32_t vGot;
+	uint32_t iGot;
 };
 
 /*
@@ -852,6 +886,16 @@ op2_msg_ul1(id obj, const char *sel, unsigned long a0)
 #define OP2_PIPE_LOGS 8
 static uint32_t gPipeLogs;
 
+/*
+ * b650 -- M6.3's three remembered facts, declared here because
+ * op2_new_pipeline (below) is what learns the stride, and the draw stub that
+ * sends them is much further down. See op2_submit_quad for what they mean.
+ */
+static const uint8_t *gVB0;
+static unsigned long  gVB0Len;
+static unsigned long  gVStride;
+static uint32_t       gQuadTried;
+
 static id __attribute__((ns_returns_retained))
 op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 {
@@ -901,6 +945,14 @@ op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 		stride = op2_msg_ul(
 		    op2_msg_id1(op2_msg_id(vd, "layouts"),
 		    "objectAtIndexedSubscript:", 0), "stride");
+		/*
+		 * b650 -- the stride is the vertex spacing the CLIENT declared,
+		 * and the draw stub needs it to know how far apart its four
+		 * vertices are. Recorded even when it is 0, because 0 is a
+		 * measurement too: a 0 here makes op2_submit_quad refuse by
+		 * name instead of sending four overlapping vertices.
+		 */
+		gVStride = stride;
 		/*
 		 * b649 -- THE ATTRIBUTES ARE READ FIRST, AND THE SUMMARY LINE
 		 * REPORTS HOW MANY ANSWERED.
@@ -1033,6 +1085,96 @@ typedef struct {
 	double ox, oy, w, h, zn, zf;
 } op2_viewport_t;
 
+/*
+ * b650 -- M6.3, THE CLIENT'S OWN GEOMETRY.
+ *
+ * Three things have to be remembered between the calls that CoreAnimation makes
+ * separately, because the draw is where they meet and it is last:
+ *
+ *   setVertexBuffer:offset:atIndex:0   the vertex storage, PAST its offset
+ *   newRenderPipelineState...          the stride the vertices are spaced by
+ *   drawIndexedPrimitives...           the indices, and the moment to send
+ *
+ * `gVB0` points into the dummy buffer's storage, which is real memory the
+ * client wrote through `-contents` (b493's fix). `gVB0Len` is what is left from
+ * the bound offset, so a copy cannot read past it. The globals themselves are
+ * declared next to gPipeLogs, because op2_new_pipeline learns the stride.
+ *
+ * ONE submission only (`gQuadTried`). The client draws every frame; a submit on
+ * every draw would put an unbounded number of submissions into one boot and
+ * make the ring's contents unattributable. The first draw is the one b649's
+ * `DRAW indexed ... off=320` identifies, and it is the one whose descriptor is
+ * recorded beside it.
+ */
+static void
+op2_submit_quad(unsigned long count, unsigned long itype,
+    const void *idx, unsigned long idxLen)
+{
+	struct op2_kmd_submit in;
+	struct op2_kmd_submit_out out;
+	size_t outSize;
+	io_connect_t conn;
+	kern_return_t kr;
+	unsigned long vbytes;
+
+	if (gQuadTried != 0U) {
+		return;
+	}
+	if (gVB0 == NULL || gVStride == 0UL) {
+		/*
+		 * A refusal, and it says which half was missing. "No vertices"
+		 * and "no stride" are different defects: the first means the
+		 * client bound nothing at index 0, the second means no pipeline
+		 * was built through the overridden method, and only the second
+		 * would implicate b649's recording.
+		 */
+		op2_log(@"b650 QUAD -- NOT SENT: vb %s stride %lu. The draw is "
+		    "real (count %lu itype %lu) but the geometry is not",
+		    gVB0 == NULL ? "none" : "present", gVStride, count, itype);
+		return;
+	}
+	conn = op2_connection();
+	if (conn == 0) {
+		op2_log(@"b650 QUAD -- NOT SENT: no user client");
+		return;
+	}
+	gQuadTried = 1U;
+
+	vbytes = gVStride * (unsigned long)OP2_KMD_VMAX_VERTS;
+	if (vbytes > (unsigned long)OP2_KMD_VMAX_BYTES) {
+		vbytes = (unsigned long)OP2_KMD_VMAX_BYTES;
+	}
+	if (vbytes > gVB0Len) {
+		vbytes = gVB0Len;
+	}
+
+	memset(&in, 0, sizeof(in));
+	in.version = 1;
+	in.kind    = OP2_KMD_SUB_QUAD;
+	in.vCount  = OP2_KMD_VMAX_VERTS;
+	in.vStride = (uint32_t)gVStride;
+	in.vBytes  = (uint32_t)vbytes;
+	in.iCount  = (uint32_t)count;
+	in.iBytes  = (uint32_t)((idxLen < (unsigned long)OP2_KMD_IMAX_BYTES) ?
+	    idxLen : (unsigned long)OP2_KMD_IMAX_BYTES);
+	if (vbytes != 0UL) {
+		memcpy(in.vData, gVB0, (size_t)vbytes);
+	}
+	if (in.iBytes != 0U && idx != NULL) {
+		memcpy(in.iData, idx, (size_t)in.iBytes);
+	}
+
+	memset(&out, 0, sizeof(out));
+	outSize = sizeof(out);
+	kr = IOConnectCallStructMethod(conn, OP2_KMD_SEL_SUBMIT,
+	    &in, sizeof(in), &out, &outSize);
+	op2_log(@"b650 QUAD -> kr 0x%x ok %u vGot %u iGot %u | sent vBytes %u "
+	    "iBytes %u stride %lu count %lu itype %lu vbAvail %lu",
+	    (unsigned)kr, (unsigned)out.ok, (unsigned)out.vGot,
+	    (unsigned)out.iGot, (unsigned)in.vBytes, (unsigned)in.iBytes,
+	    gVStride, count, itype, gVB0Len);
+}
+
 @implementation OP2MetalDummy
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
@@ -1127,6 +1269,22 @@ typedef struct {
 {
 	OP2MetalDummy *b = (OP2MetalDummy *)buf;
 
+	/*
+	 * b650 -- index 0 is the buffer every attribute names (`buf 0` in all
+	 * four `PIPE attr` lines), so it is the one the quad has to carry. The
+	 * pointer is taken PAST `off`: b649's log shows `idx=0 off=64`, and
+	 * reading from the buffer's base would have sent 64 bytes of whatever
+	 * precedes the vertices.
+	 */
+	if (idx == 0UL && b != nil && b->bytes != NULL) {
+		if (off < b->bytesLen) {
+			gVB0 = (const uint8_t *)b->bytes + off;
+			gVB0Len = b->bytesLen - off;
+		} else {
+			gVB0 = NULL;
+			gVB0Len = 0UL;
+		}
+	}
 	if (gArgLogs < OP2_ARG_LOGS) {
 		gArgLogs++;
 		op2_log(@"  setVertexBuffer idx=%lu off=%lu len=%lu", idx, off,
@@ -1177,6 +1335,16 @@ typedef struct {
 			    count * 4);
 		}
 	}
+	/*
+	 * b650 -- THE SUBMIT. Outside the gArgLogs guard on purpose: the log cap
+	 * exists to keep the ring readable, and a submission suppressed by it
+	 * would make this boot measure nothing while still looking healthy. The
+	 * submission is one-shot, so it costs one line either way.
+	 */
+	op2_submit_quad(count, itype,
+	    (b != nil && b->bytes != NULL && off < b->bytesLen) ?
+	    (const char *)b->bytes + off : NULL,
+	    (b != nil && off < b->bytesLen) ? b->bytesLen - off : 0UL);
 }
 
 - (void)drawPrimitives:(unsigned long)type vertexStart:(unsigned long)start

@@ -15675,3 +15675,51 @@ with "capture not closed". That refusal was correct in form and wrong in fact: a
 the capture tool's terminal marker is **complete**, and the boot stopped rather than the file being cut.
 The verdict now accepts either closure and names which one it used; a file that stops mid-line with
 neither marker is still refused, because that is what a killed runner leaves.
+
+## 7.205 b650 — M6.3: the client's geometry crosses the user/kernel line, and it is the viewport
+
+**The change.** `drawIndexedPrimitives` has been a log-only stub since b493. b649 recorded the quad's
+SHAPE (stride 64, `float4` position at 0, indices `0 1 2 2 3 0`, viewport 1242x2208) but not its VALUES,
+because the plugin's float log truncates at eight floats and vertex 0 alone fills them. b650 carries them:
+`setVertexBuffer:atIndex:0` remembers the storage **past its offset** (`idx=0 off=64` — reading from the
+base would have sent 64 bytes of whatever precedes the vertices), `newRenderPipelineState…` remembers the
+stride, and the draw sends `OP2_KMD_SUB_QUAD` with 4 vertices and the six `u16` indices. The kernel logs
+every vertex as **raw hex dwords** — not `%f`, because the kernel has no FP and a float format there would
+be a second assumption — and reports `vGot`/`iGot` back.
+
+**It draws nothing, deliberately.** "Does the client's geometry reach the kernel intact" and "does a draw
+built from it paint the quad" are different questions; a boot answering both could not tell a broken
+transport from a broken stream. A flat panel here is expected.
+
+**The result, and the readback agrees on both sides:**
+
+```
+b650 QUAD -> kr 0x0 ok 1 vGot 256 iGot 12 | sent vBytes 256 iBytes 12 stride 64 count 6 itype 0
+```
+
+| vertex | position (x, y, z, w) |
+|---|---|
+| v0 | (0, 0, 0, 1) |
+| v1 | (1242, 0, 0, 1) |
+| v2 | (1242, 2208, 0, 1) |
+| v3 | (0, 2208, 0, 1) |
+
+Indices `0 1 2 2 3 0`. **The client's quad is the viewport rectangle in PIXEL coordinates** — matching
+`setViewport 0.0,0.0 1242.0x2208.0` in the same capture. The geometry is now a measured number, not an
+inference from a unit-quad guess.
+
+**Only `attr0` is meaningful, and that is worth stating.** For v1–v3 the other three attributes decode to
+1e+27..4e+30, and in the raw dwords they are plainly ASCII (`"Fram"`, `"ewor"`, `"Core"`, `"file:///"`).
+The 64-byte record's tail is unrelated buffer content, not vertex data: either the shader ignores attributes
+1–3 or the client never filled them for this draw. It does not affect the geometry, which is what a draw
+needs — but a later reader must not treat `fmt 29 off 16/24/32` as usable data.
+
+**Boot health alongside:** 0 `unrecognized selector`, 1 client surface, 40 band draws — b649's shape intact,
+so the new submission did not disturb the display path.
+
+**Two things this establishes for the next step.** The quad can be built from four positions and six
+indices, all of which the kernel now has. And the destination is the client's own surface 2, the same one
+`present()` copies over the panel. What it does NOT settle is the fragment program: per §7.61–64 the FS is
+taken once by the boot's first draw, so a quad submitted at the client's draw will run whatever was latched
+then, not `ca_uber_fragment_lp0_cp0_fo1`. **Geometry and program are separate problems, and only the
+geometry is solved.**
