@@ -15175,7 +15175,10 @@ The band page is `0xb94d1000`, **distinct** from the shader page, it holds the b
 (`mul.f32 r1.x, r0.x, c0.z`), and the bind the band already owed declared it — twice, at two ring offsets,
 retiring **4/4 fences** both times. No `NOBANDPAGE`.
 
-Result: **8 rows, one distinct dword, `0xff800000` — texel (0,0).** Identical to b641, b642 and b643.
+Result: **56 rows, 168 samples, one distinct dword, `0xff800000` — texel (0,0).** Identical to b641, b642
+and b643. (The count matters: the first read of this capture was a 862,662-byte PREFIX of a 1,123,106-byte
+log and showed 8 rows. A verdict taken on the prefix would have reported one seventh of the evidence. The
+set was recomputed over all 56 rows before this section was written.)
 
 ### What this eliminates
 
