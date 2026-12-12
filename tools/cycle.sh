@@ -55,10 +55,43 @@ for f in "$B1" "$B2"; do
     [[ -f "$f" ]] || { echo "no image $f" >&2; exit 1; }
 done
 
+# b645 -- ENUMERATION IS NOT LIVENESS.
+#
+# b645's first attempt cost a cycle: `fastboot devices` listed the phone, the
+# flash then died with usb_write e00002ed, and a getvar failed the same way on
+# the READ path. A wedged LK fastboot stack keeps the USB device enumerated, so
+# "does `fastboot devices` print anything" answered a different question from
+# the one being asked -- and answered it yes.
+#
+# The probe is a read: safe on a healthy device, cannot touch the boot
+# partition. It retries a few times first, because a phone that has just
+# re-entered fastboot can enumerate a moment before LK answers, and aborting a
+# healthy cycle on that transient would be worse than the failure being fixed.
+fastboot_alive() {
+    local i out
+    for i in 1 2 3 4 5; do
+        if out=$(fastboot_timeout 20 getvar version 2>&1); then
+            case "$out" in
+            *"version:"*) return 0 ;;
+            esac
+        fi
+        sleep 1
+    done
+    return 1
+}
+
 wait_fastboot() {
     local i
     for i in $(seq 1 "${1:-90}"); do
-        fastboot devices 2>/dev/null | grep -q . && return 0
+        if fastboot devices 2>/dev/null | grep -q .; then
+            fastboot_alive && return 0
+            echo "    !! enumerated but WEDGED -- getvar fails on the read path" >&2
+            echo "    !! a wedged LK fastboot stack clears ONLY on a physical" >&2
+            echo "       power cycle. Unplugging the cable does not clear it." >&2
+            echo "       Hold power until the phone is off, then boot it into" >&2
+            echo "       fastboot again (volume down + power)." >&2
+            return 2
+        fi
         sleep 1
     done
     return 1
@@ -110,7 +143,9 @@ fastboot_timeout() {
 # phone. This is a deliberate policy, not a missing feature.
 usb_needs_replug() {
     echo "    !! flash failed -- the USB endpoint is dead." >&2
-    echo "    !! UNPLUG the phone and plug it back in, then say it is ready." >&2
+    echo "    !! A POWER CYCLE is required, not a replug: unplugging the" >&2
+    echo "    !!  cable leaves the LK fastboot stack wedged. Hold power" >&2
+    echo "    !!  until the phone is off, then volume-down + power." >&2
     echo "    !! (not retrying: a wedged LK fastboot stack only clears on a" >&2
     echo "    !!  physical power cycle, and reboot commands are refused.)" >&2
 }
@@ -214,8 +249,14 @@ wait_leave_fastboot() {
 # 60 s frequently lands entirely between two windows and reports "device not
 # in fastboot" on a phone that is perfectly healthy. Override for the case
 # where the phone is known to be looping.
-if ! wait_fastboot "${FBINIT:-60}"; then
-    echo "!! device not in fastboot" >&2
+# b645 -- two different failures, two different sentences. wait_fastboot
+# returns 1 for "no device" and 2 for "enumerated but wedged", and the wedged
+# branch has already said what to do. Printing "device not in fastboot" over
+# the top of it would send the operator looking for a cable problem.
+wait_fastboot "${FBINIT:-60}"
+FB_RC=$?
+if [[ "$FB_RC" -ne 0 ]]; then
+    [[ "$FB_RC" -eq 1 ]] && echo "!! device not in fastboot" >&2
     exit 4
 fi
 
