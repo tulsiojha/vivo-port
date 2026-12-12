@@ -15220,3 +15220,62 @@ clip). Nothing can interleave inside a stream. If the texel becomes `(48,3)`, th
 if it stays `(0,0)`, the instruction store is, and the next lever is a `CP_LOAD_STATE` of the band's
 program immediately before the draw — the copy b515 already nominated as "the last one in front of the
 bind, so if any copy reaches the SP this is the one that would win".
+
+## 7.199 b645 — the address written inside the band's own submission, and the same texel
+
+One boot, one init, PANIC 0 (both `OP2 PANIC` lines are 60 s caps). The change under test: `SP_FS_OBJ_START`
+for the band's page, emitted by `drawPrepare()` immediately after the band's `RB_RENDER_CONTROL` packet —
+inside the band's own submission, where nothing can be interleaved.
+
+```
+b645 M6.3k OWNSTART 0xb9a5d000 w 1242        (twice)
+b644 M6.3j NEWPAGE 0xb9a5d000 first 0x10120000 0x40c00004 shaderpage 0x91b3e000 distinct 1
+b637 RBRC  0x0003c260 bin 38 coord 15 w 1242
+b640 HLSQ1 0x02000100 XY 0->r0.x ZW 2->r0.z LANDED
+b558 FLIP BIND ... OBJ_START 0xb9a5d000      (four times)
+```
+
+Result: **56 rows, 168 samples, one distinct dword, `0xff800000` — texel (0,0).** Fourth boot in a row with
+the same reading.
+
+### What this settles
+
+§7.198 left two survivors. This boot kills the first one outright:
+
+> an arm re-bind declaring `gOP2FsPagePhys` may land between the band's flip bind and the band's draw
+
+It cannot. The declaration is now a packet inside the band's own stream, after `RB_RENDER_CONTROL`, and the
+RBRC line proves this is the band's stream (`bin 38 coord 15 w 1242`). Both the flip bind and the draw's own
+stream name `0xb9a5d000`, which holds the b643 program. **Nothing between the declaration and the draw can
+name another page.** So the ordering hypothesis is dead, not merely unproven.
+
+**`SP_FS_OBJ_START` is not the lever, by bind or in-stream.** Three routes to it are now closed: same
+address with new bytes (b643), a new address declared by a bind (b644), and a new address declared inside
+the draw (b645).
+
+### The contradiction that now has to be explained
+
+If the program came from the instruction store, the bind's `CP_LOAD_STATE` would be the source — and that
+upload is `kIr3FsPad2XY`, whose movs write `r0.x = c0.x`, `r0.y = c0.y` **to the colour**, i.e. `0x3f`/`0x7f`
+in R and A. It runs before every band draw. No boot has ever read a colour; every boot reads a page-C texel.
+
+So the store is not reloaded by the bind either. **Both candidate sources are excluded, and the program that
+runs samples with `UV = c0.xy`.** The only remaining shape that fits is that the fragment program is fixed
+early in the boot and none of the later mechanisms — page, address, or `CP_LOAD_STATE` in the draw's bind —
+changes it.
+
+### b646
+
+Put the load itself in the band's own stream: a `CP_LOAD_STATE` (`CP_STATE_BLOCK_FS`, `CP_STATE_TYPE_SHADER`)
+of `kOp2FsProgs[gOP2BandProg].prog`, immediately before the draw's own packets, beside the b645 register
+write. Three outcomes, and each names the mechanism rather than a value:
+
+| observed | means |
+|---|---|
+| texel (48,3) = `0xff800330` | the store IS the source and it can be reloaded at draw time — **M6.3 unblocks** |
+| texel (0,0) = `0xff800000` | the store is latched before the draw; the only lever left is the init path, and M6.3's per-draw model is wrong |
+| a COLOUR (`0x3f`/`0x7f` in R and A) | `kIr3FsPad2XY` reached the store — the load works and our payload was not the one that landed |
+
+The third row is why this is worth a boot even though the first two repeat the criterion: it distinguishes
+"the load does not take" from "the load takes and carried the wrong program", which no address experiment
+could ever tell apart.
