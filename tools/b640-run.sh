@@ -319,7 +319,19 @@ CAPTURE_MIN=64
 # NOT `grep -c ... || echo 0`: grep -c prints 0 AND exits 1, so the fallback
 # fires on the ordinary no-panic path and the value becomes "0\n0". A command
 # substitution's EXIT STATUS is part of its VALUE.
-P=$(grep -ac 'OP2 PANIC' "$L" 2>/dev/null); P=${P:-0}
+#
+# b641 -- A CAP RESET IS NOT A PANIC, AND THIS COUNTER SAID IT WAS.
+# The kernel prints the hard boot cap through the SAME "OP2 PANIC:" prefix as
+# a real panic, so `grep -c 'OP2 PANIC'` counted every clean end-of-boot as a
+# crash. b641's capture had two of them -- one per boot image, "hard boot cap
+# 300 s reached" and "hard boot cap 60 s reached" -- and the verdict came back
+# `panicked` on a boot whose 14 band draws, page readback and restore were all
+# green. That is the worst kind of criterion: it fires on the NORMAL path, so
+# a real panic and a successful boot are the same reading. The cap message is
+# the only OP2 PANIC text this kernel emits on purpose, so it is excluded by
+# name rather than by guessing at a wider pattern.
+P=$(grep -a 'OP2 PANIC' "$L" 2>/dev/null | grep -avc 'hard boot cap' 2>/dev/null); P=${P:-0}
+CAPHITS=$(grep -ac 'hard boot cap' "$L" 2>/dev/null); CAPHITS=${CAPHITS:-0}
 BANDN=$(grep -ac 'b635 BAND ' "$L" 2>/dev/null); BANDN=${BANDN:-0}
 ROWN=$(grep -ac 'b590 row ' "$L" 2>/dev/null); ROWN=${ROWN:-0}
 RET=$(grep -ac 'all three tail packets returned' "$L" 2>/dev/null); RET=${RET:-0}
@@ -629,7 +641,7 @@ TXL_WANT=$(( ((BAND_W - 1) * TW) / BAND_W ))
 
 echo "    bytes                : $SZ"
 echo "    sessions             : $(grep -ac 'SESSION' "$L")"
-echo "    PANIC                : $P"
+echo "    PANIC                : $P   (cap resets, not panics: $CAPHITS)"
 echo "    b635 BAND lines      : $BANDN   (b634 BAND lines: $OLDB -- must be 0)"
 echo "    band program (bytes) : ${PROG:-<absent>}   (RAMP names ${RAMPPROG:-<no RAMP>})"
 echo "    page readback        : ${PAGEFIRST:-<no b637 PAGE line>}   (agrees: ${PROGRAM_MATCH}; 2 = no readback)"

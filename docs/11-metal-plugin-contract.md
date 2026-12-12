@@ -14924,3 +14924,96 @@ zero-risk answer: **read back `A3XX_HLSQ_CONTROL_1_REG` (0x2201)**. fd3 sets
 register** and §7.186's reasoning rests on "its reset value is 0". If the reset value is not 0, the
 coordinate is being placed in a register the shader does not read — which is exactly `r0 = (1,1)`.
 A readback is not added draw code, so it does not carry the b603/b606/b607 panic risk.
+
+## §7.194 — b640 was never a measurement, and the register was OURS all along
+
+**The b640 result in the index has no evidence.** `3f3f0100` appears nowhere in the workspace except
+`MEMORY.md`: there is no capture, no `b640-b1.img` (only `-b2`), and this document ended at §7.193.
+A b2 image replays boot 1's ring, so with no b1 boot it had nothing to replay — flashing it produced
+241 bytes of shim banner and a `wrong_image` verdict on a perfectly good image (see the runner defect
+below). **b640 could not have produced a reading by that path.**
+
+**And the number could not have been a reading anyway.** It is bit-identical to the driver's own
+constant:
+
+    #define A306_HLSQ1  ((1U << 8) | (63U << 16) | (63U << 24))     /* 0x3f3f0100 */
+
+emitted into `0x2201` at **six** sites, all of the same form —
+`op2_c3_type0(ring, w, A3XX_HLSQ_CONTROL_0_REG, v, 4)` with `v = {HLSQ0|HLSQ0_KICK, HLSQ1, HLSQ2,
+HLSQ3}` — i.e. in the draw's own stream, four consecutive registers from `0x2200`. A readback of a
+register we write on every draw can only return what we wrote. **This is the "a measurement of the
+writer is not one of the reader" rule, arriving as an index entry rather than a log line.**
+
+**So §7.186's premise was wrong for a reason that is ours.** It said "its reset value is 0 (= `r0`),
+so nothing has to be programmed on that side". The driver *does* program it, to `63`:
+
+    XYREGID 63 = regid(15,3) = r15.w
+    ZWREGID 63 = regid(15,3) = r15.w
+
+The FS reads `r0.xy` (`mul r1.x, r0.x, c2.x`). A coordinate written to `r15.w` is exactly the
+`r0 = (1,1)` that b637, b638 and b639 all solved for, and exactly why the multiply reached the
+sampler while every fragment read one texel.
+
+**The index's b641 target was also wrong.** It recorded `0x00000100`, which sets only bit 8
+(`VSSUPERTHREADENABLE`) and leaves both REGIDs at 63 — a boot that changes nothing, which the
+pre-registration would then have read as "the coordinate is not produced at all". Per `a3xx.xml`
+`FRAGCOORDXYREGID` is bits 16:23 and `FRAGCOORDZWREGID` bits 24:31, both `a3xx_regid` (`r*4 + c`),
+and `fd3_program.c:242` passes `regid(0,0)` and `regid(0,2)`. The correct value is
+`(rb & 0xFFFF) | 0x02000000` = **`0x02000100`**.
+
+## §7.195 — b641: the register lands, and the coordinate still is not delivered
+
+Built with two changes, both forced by the arithmetic above:
+
+1. `A306_HLSQ1` → `0x02000100` (XYREGID 0 → `r0.xy`, ZWREGID 2 → `r0.zw`; low 16 bits preserved).
+2. `kFsConst[0..1]` → `(1/1242, 1/512)` = `0x3a5310e7, 0x3b000000`. **Not optional:** b639 proved the
+   constant-index field is 3 bits, so the program's operand `0x1010` wraps to index 0 and the UV
+   scale *is* `c0.xy`. With `0.25/0.5` left in place and the real pixel coordinate in `r0`, the UV
+   would reach 310 and clamp — a uniform texel that the runner would report as `flat`. A clamp and a
+   constant `r0` are indistinguishable from the output alone.
+
+Two-boot cycle, 1,126,178 B, 2 sessions, **PANIC 0** (2 cap resets). Every precondition witnessed:
+
+| witness | value |
+|---|---|
+| `b640 HLSQ1` | `0x02000100 XY 0->r0.x ZW 2->r0.z` **LANDED**, every draw |
+| `b637 RBRC` | `0x0000c260 bin 38 coord 3 w 1242` — the band's own stream, COORD_MASK X\|Y |
+| `b637 PAGE` | `prog 4 first 0x10100000 0x40c00004`, agrees with `b635 BAND` |
+| `b637 RESTORE` | `00000000 20244004` vs saved `00000000 20244004` — reproduced |
+
+**Result: 56 of 56 rows painted, 1 distinct texel `(0,0)`, 0 of 56 rows matched the ramp.**
+
+### The arithmetic, because the output alone does not say which constant `r0` holds
+
+With the scale now `1/1242`:
+
+    texel_x = floor(r0.x * 64 / 1242) = floor(r0.x / 19.406)
+
+`texel_x = 0` at the **right** column (`x = 1241`) requires `r0.x < 19.406`. A delivered pixel
+coordinate would be `1241` there and give `63`. The same holds on y: `floor(r0.y / 128) = 0` at row
+448 requires `r0.y < 128` where a delivered coordinate would be `448` → texel 3. **So `r0` is small
+and constant, and it is not the fragment position.**
+
+### What that means
+
+`HLSQ_CONTROL_1`'s `FRAGCOORD*REGID` placement is **necessary but not sufficient**. The register now
+says "put the coordinate in `r0`", the enable is on the band's own stream, the program reads `r0` and
+is proven written — and `r0` still does not carry it. The coordinate therefore has to be *produced*,
+and the producer is the rasteriser/VPC IJ path, which this driver programs from the single block
+guarded by `gOP2BandVar != 0` (§7.184). **M6.1 is back on the critical path**; the b635
+pre-registration's second branch is the one that happened.
+
+This is a negative with a complete witness chain, so it is a finding rather than a null: every
+alternative — wrong program, unwritten page, absent enable, failed restore — is excluded by a line in
+the same capture.
+
+### Instrument defects found in the same session
+
+- **The runner counted a cap reset as a panic.** The kernel prints `OP2 PANIC: "OP2: hard boot cap
+  N s reached"` through the same prefix as a real panic, so `grep -c 'OP2 PANIC'` returned 2 on a boot
+  whose every other line was green, and the verdict came back `panicked`. A criterion that fires on
+  the normal path cannot distinguish success from failure. Fixed to exclude `hard boot cap`; the
+  capture was **re-sliced, not re-flashed** (b577/b578), and the verdict became `flat`.
+- **`CAPTURE_MIN=64` is too low.** A 241-byte shim banner passes it, so the `no_capture` branch never
+  fired and the capture was attributed to the image as `wrong_image`. Empty-capture and
+  wrong-image are different findings and the threshold has to be above a bare banner.
