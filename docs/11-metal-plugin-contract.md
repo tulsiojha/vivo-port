@@ -15450,3 +15450,57 @@ independent:
 So the honest sequencing is: submit the quad and read what it paints (that is a real measurement about
 the geometry, the viewport and the destination, and it is M6.3's stated goal); and treat "the client's
 shader runs" as a separate problem whose only known lever is the load-time declare of §7.63-64.
+
+## 7.202 b648 — the pipeline descriptor is not recorded, and the boot changed shape
+
+**The change.** `newRenderPipelineStateWithDescriptor:error:` has fallen through to the stub since b493 —
+every frame says so: `MISS O newRenderPipelineStateWithDescriptor:error: … -> dummy`. So the plugin has
+never known the client's vertex **stride**, nor the **offset** and **format** of the position attribute,
+and the client's quad cannot be turned into vertices the driver's VS can fetch without them. b648
+overrides the method and records every layout's stride, four attributes, and the vertex and fragment
+function names. It changes no GPU state.
+
+**The delivery, which is the expensive part and now known.** The plugin lives in the rootfs HFS, not the
+boot image, so a plugin change is `build.sh` → `install-rootfs.sh` → `tools/flash-system.sh` — **2.8 GB,
+185 s, 40 chunks** — and only then a boot cycle. That is a different class of operation from the 10 MB
+boot images this project has been cycling.
+
+**What the two boots measured: nothing about the descriptor, and a change in boot shape.**
+
+| | b646 (before) | b648 | b648b |
+|---|---|---|---|
+| capture | 1,129,250 B | 607,812 B | 628,384 B |
+| `plugin loaded` | 1 | 27 | 30 |
+| `b554 DECLARE` | 1 | 27 | 30 |
+| `F4b: draw id 2` | 194 | **0** | **0** |
+| `b526 ring draw` | 40 | **0** | **0** |
+| `setVertexBuffer` | 4 | **0** | **0** |
+| `DRAW indexed` | 2 | **0** | **0** |
+| `PIPE … vstride` | 0 | **0** | **0** |
+
+The b648 marker prints (×30), so **the new plugin is on the device and loading.** The DECLARE still works
+and still arrives before any draw (`0 draw(s) before this name`), so the GPU user client and the kernel's
+GPU path are functional. But `drawSurface()` never ran — `b526 ring draw` is 0 — so the kernel drew
+nothing, the client never set a vertex buffer, and no pipeline was built through the overridden method.
+**The descriptor is not recorded and this increment measured nothing.**
+
+Reproduced on two consecutive boots with no flash in between, so it is not variance.
+
+**Two candidates, and neither is yet excluded.**
+
+1. **The plugin change itself.** The override returns `op2_dummy()` explicitly where the forwarding proxy
+   previously answered. If the proxy returned something the caller rejected, ~30 processes now proceed
+   into Metal where b646 saw 1 — and the display path shows `SwapWait(0, 2147483651, 0) ended=0 done=0`,
+   a swap that did not complete. More Metal clients, no swaps, no draws is a coherent chain.
+2. **The system-partition flash.** The device mounts root **read-write** (`emmcrw=1`), so it writes to its
+   own system partition at runtime; flashing the host's 2 Dec image reverts everything it had built since.
+   That is not a neutral operation, and it was not treated as one before it was run.
+
+**The one boot that separates them** is not a measurement of the GPU: restore the previous plugin in the
+HFS, re-flash, and boot. If the boot returns to b646's shape (1 load, 194 draws), the plugin is the cause.
+If it keeps 30 loads and no draws, the flash was — and the finding is that this port cannot afford to
+change the plugin without accounting for the runtime state on the system partition.
+
+**What is NOT claimed here.** That the descriptor is unavailable, that the override is wrong, or that the
+client builds no pipeline. The client built none *in these two boots*; the previous boot built two. "Never
+got there" and "absent" are different, and only the first is measured.
