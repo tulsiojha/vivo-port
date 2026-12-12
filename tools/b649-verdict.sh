@@ -27,16 +27,34 @@ echo "capture: $L  $SZ bytes"
 
 # ---------------------------------------------------------------- preconditions
 #
-# A capture that was not closed is a capture whose tail is missing, and every
-# line this verdict reads is in the tail.
-if ! grep -qa '=== captured ' "$O" 2>/dev/null; then
-    echo "REFUSE: capture not closed -- no '=== captured' line in $O"
+# A capture that was not closed is a capture whose tail may be missing, and the
+# lines this verdict reads are near the end. There are TWO legitimate closures
+# and they must not be conflated with truncation:
+#
+#   - `=== captured N bytes` written by cycle.sh, with N equal to the file size;
+#   - the capture tool's own terminal marker, `##### SILENCE: the port went
+#     away #####`, which it writes when the tty disappears. That is the tool's
+#     LAST write and it exits afterwards, so the bytes on disk are the bytes it
+#     produced -- the boot stopped, the file did not.
+#
+# This device goes silent with no panic (see MEMORY, OPEN), so the second case
+# is normal here and not a defect. What is NOT acceptable is a file that stops
+# mid-line with neither marker, which is what a killed runner leaves.
+LAST=$(grep -av '^[[:space:]]*$' "$L" | tail -1)
+if grep -qa '=== captured ' "$O" 2>/dev/null; then
+    CLOSED=$(grep -a '=== captured ' "$O" | tail -1 | sed 's/.*captured \([0-9]*\) bytes.*/\1/')
+    [ "$CLOSED" = "$SZ" ] || {
+        echo "REFUSE: closed size $CLOSED != on-disk $SZ"; exit 3; }
+    echo "closed:  yes (=== captured, size agrees)"
+elif printf '%s' "$LAST" | grep -q 'SILENCE: the port went away'; then
+    echo "closed:  yes (capture tool's SILENCE marker -- its own last write)"
+else
+    echo "REFUSE: capture not closed -- no '=== captured' line in $O and no"
+    echo "        SILENCE marker. A file that stops mid-line is a killed"
+    echo "        runner, and its tail cannot be trusted."
+    echo "        last line: $(printf '%s' "$LAST" | cut -c1-70)"
     exit 3
 fi
-CLOSED=$(grep -a '=== captured ' "$O" | tail -1 | sed 's/.*captured \([0-9]*\) bytes.*/\1/')
-[ "$CLOSED" = "$SZ" ] || {
-    echo "REFUSE: closed size $CLOSED != on-disk $SZ"; exit 3; }
-echo "closed:  yes"
 
 # The plugin's own class-install marker. Its absence means the bundle did not
 # load, which is a different world from "it loaded and recorded nothing".
@@ -106,15 +124,24 @@ RING=$(grep -ac 'b526 ring draw' "$L"); RING=${RING:-0}
 PIPE=$(grep -ac 'PIPE [0-9]* vstride\|PIPE [0-9]* NO vertexDescriptor' "$L"); PIPE=${PIPE:-0}
 SW=$(grep -a 'FB SW: swap=' "$L" | tail -1 | sed -n 's/.*swap=\([0-9]*\) begin=\([0-9]*\) end_ok=\([0-9]*\).*/\1\/\2\/\3/p')
 CP=$(grep -a 'FB CP: copy=' "$L" | tail -1 | sed -n 's/.*copy=\([0-9]*\).*/\1/p')
-echo "swap:    swap/begin/end_ok ${SW:-?}"
-echo "copy:    ${CP:-?}"
+if [ -n "${SW:-}" ]; then
+    echo "swap:    swap/begin/end_ok $SW"
+else
+    echo "swap:    NOT IN THIS CAPTURE (the FB SW readout prints on a 600-tick"
+    echo "         period and this boot went silent before one landed)"
+fi
+if [ -n "${CP:-}" ]; then
+    echo "copy:    $CP"
+else
+    echo "copy:    NOT IN THIS CAPTURE (same reason -- absence here is not a zero)"
+fi
 echo "draws:   band $RING"
 echo "recorded: pipelines $PIPE"
 
 if [ "$PIPE" -eq 0 ]; then
     echo
     echo "VERDICT: INCONCLUSIVE, and the reason is a limit of this capture, not"
-    echo "         of the boot. No crash and no `PIPE` line is consistent with"
+    echo "         of the boot. No crash and no PIPE line is consistent with"
     echo "         BOTH 'the fixed binary ran and the client built no pipeline'"
     echo "         and 'the old binary ran and never reached the send'. The"
     echo "         device needs a per-build marker before this can be told."
@@ -133,7 +160,7 @@ echo "=== the draw it belongs to ==="
 grep -a 'DRAW indexed\|DRAW type=' "$L" | sed 's/^.*OP2 METAL: //' | head -6
 
 echo
-echo "VERDICT: LANDED. A `PIPE` line cannot print without passing the send that"
+echo "VERDICT: LANDED. A PIPE line cannot print without passing the send that"
 echo "         terminated backboardd in b648, so the new binary is on the device"
 echo "         AND the client built a pipeline through the overridden method."
 echo "         Both halves of b648's failure are answered in one capture."

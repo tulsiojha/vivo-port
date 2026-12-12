@@ -15605,3 +15605,73 @@ which is the stronger claim anyway, since a class that implements `-count` can s
 **What is NOT claimed.** That b648's `-count` is the only defect in the plugin — only that it is the one
 that fired. That `/private/var` drift is harmless — only that it cannot explain this crash. And that b649
 will restore b646's shape: that is the measurement, and it has not been made yet.
+
+## 7.204 b649 — the crash is gone, the boot is back to b646's shape, and the client's vertex layout is recorded
+
+**The fix worked, and the pass condition was a positive one.** `tools/b649-verdict.sh` exits 0 on a
+`PIPE … vstride` line with zero `unrecognized selector`, because that line cannot print without first
+passing the exact send that terminated backboardd in b648. It is not an absence argument.
+
+| | b646 | b648 | **b649** |
+|---|---|---|---|
+| `unrecognized selector` | 0 | **27** | **0** |
+| client surfaces | 1 | 0 | **1** |
+| `b526 ring draw` | 40 | 0 | **40** |
+| `setVertexBuffer` / `DRAW indexed` | 4 / 2 | 0 / 0 | present (2 indexed) |
+| `PIPE … vstride` | 0 | 0 | **8** |
+
+`OP2 FB: b590 M3 band into the COMPOSITOR's surface 2 at vsync 2005 -> 4096 dword(s); the band is
+1242x512 of a 1242x2208 surface` — the band draws again, into the same surface, at the same extent.
+
+**The descriptor, as the client stated it.** Six of eight pipeline builds carry it, identically:
+
+```
+PIPE n vstride 64 attr 4
+  PIPE layout 0 stride 64
+  PIPE layout 1 stride 0
+  PIPE layout 2 stride 0
+  PIPE attr 0 fmt 31 off 0  buf 0
+  PIPE attr 1 fmt 29 off 16 buf 0
+  PIPE attr 2 fmt 29 off 24 buf 0
+  PIPE attr 3 fmt 29 off 32 buf 0
+```
+
+`vstride 64`, one buffer (`bufferIndex 0` for all four), and the offsets are **self-corroborating**: fmt 31
+is `float4` (16 B at 0..15), fmt 29 is `float2` (8 B), and the next offset is exactly the previous offset
+plus the previous width — 0, 16, 24, 32, ending at 40 inside a 64-byte stride. The enum decode and the
+offsets agree, which is a content check rather than a count check.
+
+**`attr 4` is NOT a count the client declared, and must not be read as one.** The loop is bounded by the
+constant 4 (b648's lesson: `-count` is not available), and `nattr` counts slots that answered non-nil. All
+eight pipelines report 4, including the two degenerate ones whose getters return zeros — so the array
+answers an object for every index. What distinguishes a real layout from a degenerate one is the
+**content**: `vstride 64` with the coherent offsets above (6 builds) versus `vstride 0` with all four
+attributes `fmt 0 off 0 buf 0` (2 builds). A count of 4 would have said nothing.
+
+**The draw this belongs to.** `DRAW indexed type=3 count=6 itype=0 off=320` and `off=640` — the client's
+single quad, `count=6`, matching §7.176's record of the one quad (`idx 0 1 2 2 3 0`). It is still dropped
+in userland (`drawIndexedPrimitives` is a log-only stub), so **M6.3's remaining task is unchanged and is
+now fully specified**: the geometry is known (4 vertices, stride 64, position `float4` at offset 0), the
+index buffer is known (6 × u16 at offset 320), and the pipeline's program is known to be whatever was
+latched at the boot's first draw.
+
+**Two things this capture does NOT establish.**
+
+- The `vs`/`fs` names in the `PIPE` line are **garbage** (`’ìÁ°`). The cause is structural, not a bug in
+  the send: the function objects the descriptor hands back are the plugin's dummies, so `-name` returns a
+  dummy and `UTF8String` returns a pointer into nothing. The names are recoverable from
+  `newFunctionWithName:`'s own argument, which the plugin already logs — 11 of them, including
+  `ca_uber_vertex_lp0`, `ca_uber_fragment_lp0_cp0_fo0`, `ca_uber_fragment_lp0_cp0_fo1`,
+  `downsample_4_frag`, `narrow_blur_{7,15,19,23}_frag`. **Pairing a pipeline to its functions is therefore
+  INFERRED, not measured** — the descriptor cannot name them.
+- `FB SW: swap=` and `FB CP: copy=` are **absent from this capture**, not zero. Those readouts print on a
+  600-tick period and this boot went silent before one landed. The verdict now says so in words rather
+  than printing `?`.
+
+**A tooling defect this boot exposed, in the verdict rather than the driver.** The capture ended with the
+tool's own `##### SILENCE: the port went away #####` — the device went quiet with no panic, the standing
+OPEN item — so `cycle.sh` never wrote its `=== captured N bytes` line and the first verdict run refused
+with "capture not closed". That refusal was correct in form and wrong in fact: a file whose last write is
+the capture tool's terminal marker is **complete**, and the boot stopped rather than the file being cut.
+The verdict now accepts either closure and names which one it used; a file that stops mid-line with
+neither marker is still refused, because that is what a killed runner leaves.
