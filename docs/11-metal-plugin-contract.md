@@ -15076,3 +15076,83 @@ dword:
 
 The RAMP line's prediction does not apply to that boot (it assumes the `1/1242` scale), so the criterion
 must be the distinct-dword set, not `RAMP MATCH`.
+
+## 7.197 b643 — the program-identity discriminator answers, and it answers against us
+
+One boot, one session, PANIC 0, cap resets 2. Every state witness green:
+
+```
+b640 HLSQ1 0x02000100 XY 0->r0.x ZW 2->r0.z LANDED
+b637 RBRC  0x0003c260 bin 38 coord 15 w 1242
+b637 PAGE  0x91b82000 prog 4 first 0x10120000 0x40c00004 prev 0x00000000 0x20244004
+b637 RESTORE first 0x00000000 0x20244004 saved 0x00000000 0x20244004  (reproduced)
+b635 BAND  1242x256 prog ca_uber_fragment_lp0_cp0_fo4 op 0x10120000 0x40c00004
+```
+
+`0x10120000` is the b643 instruction: `mul.f32 r1.x, r0.x, c0.z`. The page holds it and reads back as it.
+`kFsConst[0..3]` printed `0x3a5310e7 0x3b000000 0x3f400000 0x3f800000`, so `c0.z` is `0.75` and `c0.w` is
+`1.0` — the multiplier is real.
+
+Result: **8 painted rows, 24 samples, 1 distinct dword, texel (0,0)** — `0xff800000` in all three columns
+of every row. Byte-identical to b641 and b642.
+
+### The criterion's first row fired
+
+`0xff800000` = the executing program ignores `r0` and reads `c0.xy`. The arithmetic is what makes it
+decisive rather than another null:
+
+- b637 and b639 ran `c0 = (0.25, 0.5)` and read texel `(16,2)`. `0.25 x 64 = 16` and `0.5 x 4 = 2`, so the
+  UV was `c0.xy` **exactly**, or `r0 x c0.xy` with `r0 = (1,1)`.
+- b643 multiplies by `c0.z = 0.75`. If the executing program were ours and `r0 = (1,1)`, `r1.x = 0.75`,
+  `tx = 48`, `ty = 4 -> 3`: **`0xff800330`**. Observed `(0,0)`.
+- The escape hatch is `r0 = 0`, and b637/b639 close it: `r0 = 0` there would have read `(0,0)`, not
+  `(16,2)`.
+
+So the operand `c0.zw` never executed. **The fragment shader is not running the program in the page we
+write.**
+
+### What this costs the two preceding results
+
+The HLSQ1 write and the COORD_MASK write both still land — those are facts about registers and they
+stand. But they are **not evidence about the coordinate**, because the executing program contains no
+`mul` and never reads `r0` at all. §7.195's arithmetic ("`r0` is small and constant and is not the
+fragment position") and §7.196's ("the complete mask lands, still one texel") were both computed over a
+program that does not exist in the pipe. The conclusion they reached — that the coordinate is absent —
+is true of the wrong subject: it is absent because nothing asks for it.
+
+This is the b635 `program_absent` defect, and b636 did not close it. b636 proved **the write landed**; it
+never proved **the fetch happened**. A page readback proves the memory, not the pipeline.
+
+### Two mechanisms fit, and one experiment collapses both
+
+1. **Wrong page.** The FLIP BIND prints `OBJ_START 0x91b82000` — the page we write. But the arm re-bind
+   prints `objstart 0xa5854000 (page 0xa5854000)` 137 times, and `0xa5854000` is `gOP2FsPagePhys`. Two
+   bind paths declare two different FS addresses. Which one sits in the stream immediately before the
+   band's own draw was **not established**, so the band may be fetching a page we never write.
+2. **Cached by address.** b522 already measured this and said so in the source: "wrote the page the FS
+   executes with the name-selected program ... and the output did not move -- so the fetch is cached per
+   address." If that holds, every per-draw write to `0x91b82000` is invisible and the SP still runs
+   whatever it fetched at the first draw.
+
+Both predict exactly what b637-b643 saw, and — this is the useful part — **both are collapsed by the same
+change**: declare a page the SP has never fetched, holding the band's program. That is b436's rule (only a
+descriptor at a SECOND ADDRESS collapses the per-arm latch) applied to the program page, and it is what
+b517 was reaching for when it pointed `OBJ_START` at "a page the SP has never fetched from".
+
+### b644
+
+Give the band's program its own page, never previously declared, and make the band's draw declare it:
+
+- allocate `gOP2BandFsPageVirt/Phys`, copy `kOp2FsProgs[gOP2BandProg].prog`, flush;
+- set the declaration the band's draw uses to that address (not `gOP2ShaderFsPhys`);
+- witness, in one line: the declared address, the page's first two dwords, and the fact that the address
+  is one no earlier bind in this boot named.
+
+| observed | means |
+|---|---|
+| texel `(48,3)` = `0xff800330` | the operand executed, `r0 = (1,1)` — **identity right, and the coordinate question reopens on a program that actually runs** |
+| texel `(0,0)` = `0xff800000` | neither page nor cache explains it; the band's draw is not the draw we think, and the next suspect is the draw's own identity |
+| a ramp | the coordinate was in `r0` all along and only the page was wrong — **M6.3 unblocks** |
+
+`RAMP` does not apply to this boot either (it assumes the `1/1242` scale); judge on the distinct-dword
+set.
