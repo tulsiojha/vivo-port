@@ -15372,3 +15372,81 @@ those are different findings.
 | texel (48,3) = `0xff800330` | the mode was being overtaken — the invalidation was written but not last, and the address/payload work has been sound all along |
 | texel (0,0) = `0xff800000` | the fetch does not happen at this draw under any mode this driver can write, and §7.66's mechanism does not extend to the band's path |
 | a COLOUR | the load wins once the cache is actually dropped and carried `kIr3FsPad2XY` — the payload was wrong, not the mechanism |
+
+## 7.201 b647 — built, not flashed: the per-draw fragment-program question is closed
+
+b647 was written, built clean (exit 0, 0 errors, 196 `OP2GPU8916` references) and **not flashed**. The
+reason is that source inspection makes it a provable no-op, and a boot that cannot differ is not worth a
+cycle.
+
+**The change it would have made.** Write `SP_FS_CTRL_REG0` with `CACHE|CACHEINVALID` inside the band's
+own submission, on the theory that the flip bind's write was being overtaken (§7.66: *"the mode a draw
+executes under is whatever the last bind left"*).
+
+**Why it cannot differ.** `A3XX_SP_FS_CTRL_REG0` has exactly four writers in this file — `drawState()`
+(8865), `op2_c3_shader_bind()` (11835), `op2_c3_shader_bind_fd3()` (11952) and the probe path (14053) —
+and **none of them is in the band's stream builder.** The band's path is flip bind → its own packets →
+RB. So the mode the band's draw executes under is the flip bind's, and b646's capture reads it directly:
+
+```
+b558 FLIP BIND at arm draw 120: OBJ_START 0xb9048000 ... fences 4/4
+b556 CTRL0 readback 0x05340414: instrbuffer CACHE (bit1=0) cacheinvalid bit2=1 -- the pair LANDED
+```
+
+The read-back is not a measurement of the reader — it can only return what was written (b640's rule) —
+but that is exactly the claim being checked here: **the writer wrote it.** So b647 would have written the
+same value, in a stream where nothing else touches the field, and read `(0,0)` a sixth time.
+
+### The full inventory, and what it closes
+
+Every lever that exists at a later draw has now been written and measured:
+
+| boot | written at the band's draw | result |
+|---|---|---|
+| b643 | new program BYTES, same address | (0,0) |
+| b644 | new BYTES at a new address, declared by a bind | (0,0) |
+| b645 | the new ADDRESS inside the draw's own stream | (0,0) |
+| b646 | a `CP_LOAD_STATE` of the program **and** the constants | (0,0) |
+| — | the MODE — already `CACHE\|CACHEINVALID` before the draw, no writer between | not a variable |
+
+§7.61-62 measured why, six hundred sections ago: **the fragment program is taken once, by the first draw
+of the boot, from the page's content at that draw, and nothing afterwards reaches it.** b553 proved it
+with a third colour (`0x40404040`) that had appeared nowhere. Every boot in the table above was predicted
+inert by that measurement and every one of them was.
+
+**This closes per-draw fragment-program selection for this driver.** It is not closed as "impossible" —
+§7.64 measured that it works when the program is declared before the first draw, and `0x80808080` came
+back exactly as predicted. It is closed as "not reachable from a draw".
+
+### A defect this boot did find
+
+`gOP2BandFsDecl` is one-shot, and it does not survive to every band submission. At arm 120 the capture
+carries twelve band submissions: the first two declare the band page (`0xb78b1000` at ring 7692 and
+8171), and the other ten declare `0xb9048000`:
+
+```
+FLIP BIND at arm draw 120: OBJ_START 0xb78b1000 ... (x2 per boot)
+FLIP BIND at arm draw 120: OBJ_START 0xb9048000 ... (x10 per boot)
+```
+
+So §7.198's "the bind the band owes declares THAT address, twice with 4/4 fences" is true of the first
+pair of submissions and **false of the other ten.** The band's page reaches `SP_FS_OBJ_START` on those
+ten only because b645 writes it inside the stream. That is worth knowing for its own sake: the
+declaration was never a property of every band draw, and a boot that relied on it (b644) was relying on
+the first submission of the arm.
+
+### What this means for M6.3
+
+M6.3's model was per-draw: submit the client's quad, install the client's program for that draw. The
+second half is now measured to be impossible. What remains of M6.3 is the first half, and it is
+independent:
+
+- **make the client's quad submit** — `tools/op2metal/OP2Metal.m:952-978`,
+  `drawIndexedPrimitives`/`drawPrimitives` are log-only stubs; the client issues one quad
+  (`count=6 itype=0`, idx `0 1 2 2 3 0`), viewport 1242x2208, FS `ca_uber_fragment_lp0_cp0_fo1`;
+- the program that draw runs will be whatever was latched at the boot's first draw. That is the
+  compositor's own program, not the client's, and no draw-time state changes it.
+
+So the honest sequencing is: submit the quad and read what it paints (that is a real measurement about
+the geometry, the viewport and the destination, and it is M6.3's stated goal); and treat "the client's
+shader runs" as a separate problem whose only known lever is the load-time declare of §7.63-64.
