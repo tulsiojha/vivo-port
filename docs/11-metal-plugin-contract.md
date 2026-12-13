@@ -16945,3 +16945,104 @@ Pass criteria, **in this order**, because geometry is the closed stage and must 
 `fences 4/4`; then `changed 4096/4096` with the same box; only then the histogram. If geometry survives and the
 histogram still reads `1 distinct`, the bypass is **exonerated** and the a306-vs-a3xx divergence becomes the only
 remaining explanation — which is a result, not a failure.
+
+## §7.227 b676 RUN 1 — INVALID, and the harness was wrong twice
+
+**This run answered nothing, and the reason is worth more than the run.** It is recorded first, before any
+result, because the failure is of a kind this document has already named twice and it recurred anyway.
+
+**What was built.** Three changes, all meant to be one experiment: the band's per-draw clip value
+`0x01bb0000` → `0x018b0000` (clear `VP_XFORM_DISABLE | PERSP_DIVISION_DISABLE`), `GRAS_CL_VPORT` → scale
+`±w/2`, translate `(w/2, h/2)`, and the band's quad emitted in NDC.
+
+**What actually reached the silicon.** Two of the three. The marker proves the viewport landed —
+
+    b676 VIEWPORT ON band 1242x512 clip 0x018b0000 vp 1142636544 1142636544 1132462080 1132462080 0 1065353216
+
+`1142636544 = 0x441B4000 = 621.0f` and `1132462080 = 0x43800000 = 256.0f`, i.e. `w/2` and `h/2` for 1242x512.
+**The vertices did not change.** The band draw lands on surface 2, so it is built by the *client-quad* branch
+(`:7173`), which returns unconditionally — the band branch the edit was made in (`:7194`) is dead for this
+draw. So the transform was applied to vertices already in window coordinates: `0..1242` read as NDC. The
+signature is exact and was in the capture:
+
+    b590 row 128 x 621..1241 ours 0 zero 0 other 621 sent 621 left 0xffab12cd mid 0x40800000 right 0x40800000
+
+`left 0xffab12cd` is b590's own sentinel, still untouched, while `mid`/`right` hold the drawn value: the quad
+covered only the **right half** of the row. Window x from 0 to 1242 mapped as NDC lands at
+`x·621 + 621`, i.e. 621..∞, clipped to 621..1241. One change had been made in two places and only one took.
+
+**THE HARNESS WAS WRONG TWICE, and both are the project's own named traps.**
+
+1. *The subject was never measured.* `0x40800000` — fo6's dword — appears in **zero histograms** this boot.
+   The surface histograms present were `0x40404040` (fo2), `0xff800000` (page C) and `0xffbf8040` (fo3).
+   The first harness took every `surface histogram:` line and reported the widest, so it read **fo3's** dword
+   and printed `centre_survives`. That is "**a marker must be checked against every other program's output,
+   not just the subject**" — b673 and b674 died of it, and it was written into `RULES.md` afterwards.
+2. *A criterion a change in the number of unrelated draws can satisfy.* The first version of §7.226's
+   instrument note said a ramp inside the 64-px window would show as 13 levels. True, and irrelevant here:
+   the harness never checked that the dword it read could have come from the program under test.
+
+**FIXES, both in the tree before the next boot.**
+
+- `tools/b676-verdict.sh` now requires the reading to be in **fo6's family** (`0x40` prefix, `0x40404040`
+  excluded by value) and returns `no_subject_histogram` otherwise. Re-run against this log it refuses, and
+  names the dwords it saw.
+- The vertex branch now carries the **same predicate** as the viewport (`gOP2FsArm == 0 && band requested`),
+  copied rather than factored so the two sites cannot drift, and it logs `b676 NDCVERTS` **once** — so the
+  capture states which path the vertices came from, which is what was missing.
+- `b676 VIEWPORT ON` no longer embeds the phrase `changed 4096/4096`; a marker that contains a criterion's
+  literal is a trap for the next harness that greps for it unscoped.
+
+**The rule this run adds.** *A change that must be made in two places is not one change until a log line proves
+both took.* The viewport said it had landed; nothing said the vertices had not.
+
+## §7.228 b676 RUN 2 — RESULT `centre_survives`: the bypass is exonerated
+
+**What changed from run 1.** Exactly one thing: the band's vertices. The client-quad branch now carries the
+same predicate as the viewport (`gOP2FsArm == 0 && band requested`) and emits NDC, and it logs `b676 NDCVERTS`
+once so the capture states which path the vertices came from. Nothing else moved — same program (fo6), same
+box, same readback window, same target, same 90 s capture.
+
+**THE PRECONDITIONS, all four, before any number was read.**
+
+| check | evidence |
+|---|---|
+| the image is b676 | `b676 VIEWPORT ON band 1242x512 clip 0x018b0000 vp 621.0 621.0 256.0 256.0 0 1.0` |
+| the **vertices** took the NDC branch | `b676 NDCVERTS band 1242x512 -- client-quad branch emitted NDC (-1..1)` |
+| geometry survived, and this time it genuinely did | 40 `b590 row` scans, every one `x 0..1241 … sent 0`, **zero** rows with `left 0xffab12cd`; `b587 M3 … changed 4096/4096` |
+| the subject was measured | `surface histogram: 1 distinct in 4096 changed dwords -- 0x40800000 x4096`, twice |
+
+Run 1 had failed three of those four. The geometry check is the one that matters most: run 1's capture still
+contained `left 0xffab12cd` with the sentinel alive, and this run contains none.
+
+**THE MEASUREMENT.** With a real viewport transform (`VP_XFORM_DISABLE` and `PERSP_DIVISION_DISABLE` cleared,
+`GRAS_CL_VPORT` mapping NDC -1..1 onto 1242x512) and vertices in NDC, fo6 still writes **`0x40800000`**,
+**1 distinct in 4096**, in both readings. `tools/b676-verdict.sh b676r2` → `centre_survives`.
+
+`0x40800000` is the **same dword b674 measured** with the bypass in place. The FS scale is still `1/w` with
+`w = 1242`, so this is still `r0.z ≈ 0.5`, i.e. `r3.x ≈ 621 = w/2` — the centre of the render target, unchanged
+by a change to the entire window-coordinate pipeline.
+
+**What that means.** The `VP_XFORM_DISABLE` bypass is **exonerated**: it is not what deprives the fragment
+stage of a per-fragment position. That is a real result — it removes the last mechanism this driver could vary
+through the registers, and it was the hypothesis §7.226 named as the one worth a boot.
+
+**What it does not mean.** It is not evidence that a306 has no fragment coordinate. It says that through this
+instrument — fo6, three `mul`s against `c0.x`, a 64x64 readback window inside a 1242x512 draw — the value is
+constant. Two candidate readings remain, and they are now the only ones:
+
+1. **the coordinate is not being generated** for this primitive at all, because of something outside the
+   register set this driver writes (the a306-vs-a3xx divergence); or
+2. **the instrument cannot see it** — `0x40800000` is a `mul` of `r3.x` by `1/1242`, and if the value were
+   delivered to a *different* register than `r3`, the program would not show it. `r4`–`r15` have **never been
+   probed**; b639 closed `r0` and b674 closed `r1`–`r3`.
+
+**The distinction that decides b677.** Those two readings differ in one testable way: if the value is being
+written anywhere, a program that reads `r4`–`r15` will show it; if nothing is written anywhere, every one of
+them will return the same constant. That is a register scan — but of registers that have never been scanned,
+which is not the thing §7.225 ruled out.
+
+**A pattern worth naming.** b675 and b676 are the same result in different clothing: a configuration change
+that the documentation says must matter, producing a byte-identical output. When two independent levers both
+produce `0x40800000`, the prior should shift from "the next lever" to "the value is not coming from where the
+lever acts".

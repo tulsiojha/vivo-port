@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b675 and §7.226 (2026-12-13)
+## Current status — consolidated, through b676 (2026-12-13)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -27,6 +27,7 @@ approaches that failed.
 | 7 | Per-fragment coordinate delivery | **NEGATIVE** | b673 / b674 | `0x40800000`, `1 distinct in 4096`; `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` |
 | 7a | `COORD_MASK` as the enable | **NEGATIVE** | b675 | mask SET and CLEARED in one boot: fo6's dword identical (×2 each), `mask_inert` |
 | 7b | *Where* the coordinate goes | **NEGATIVE (source analysis, no boot)** | §7.226 | register DB has no 4th control; the delivered value is the **target centre** `w/2` |
+| 7c | The viewport transform as the cause | **NEGATIVE** | b676 (run 2) | transform ON + NDC vertices: still `0x40800000`, 1 distinct in 4096, geometry full (`sent 0` on all 40 rows) |
 | 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
 | 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
@@ -55,14 +56,32 @@ the **centre of the band's render target**, constant across all 4096 fragments.
 The value handed to the fragment stage is a **per-primitive position**, not a
 per-fragment one. There was never a ramp to find.
 
-The remaining hypothesis is that the bypass in the band's own clip value —
+The remaining hypothesis was that the bypass in the band's own clip value —
 `0x01bb0000`, which carries `VP_XFORM_DISABLE | PERSP_DIVISION_DISABLE`, logged
 in every capture — leaves the rasteriser with no per-fragment window position to
-report. fd3 never disables that transform. **b676 tests exactly that, and nothing
-else**: a real viewport, NDC vertices, bits 20/21 cleared. Geometry is checked
-first (`changed 4096/4096`) because it is the closed stage; the histogram is only
-read after geometry survives. If it still reads one distinct value, the bypass is
-exonerated and the a306-vs-a3xx divergence is the only explanation left.
+report. fd3 never disables that transform. **b676 tested exactly that, and
+nothing else**: a real viewport, NDC vertices, bits 20/21 cleared.
+
+**b676 run 2 came back NEGATIVE, and it is a clean negative.** All four
+preconditions held — the marker, `b676 NDCVERTS` proving the vertices took the
+NDC branch, full geometry (40 scans, every one `sent 0`, no surviving sentinel),
+and fo6's own dword measured twice. The output was `0x40800000`, **1 distinct in
+4096** — byte-identical to b674, which ran with the bypass in place. So the
+bypass is **exonerated**: it is not what deprives the fragment stage of a
+per-fragment position.
+
+Run 1 is recorded too (§7.227), because it was **invalid**: the band draw is
+built by the client-quad branch, which returns unconditionally, so only the
+transform half of the change applied and window coordinates were read as NDC —
+the quad covered the right half of every row. Its verdict was `centre_survives`
+as well, produced by reading **fo3's** dword because no histogram carried
+fo6's. A right answer from an invalid boot is worse than a wrong one.
+
+**Where that leaves stage 7.** Two readings remain and they are the only ones:
+the coordinate is not generated for this primitive (the a306-vs-a3xx
+divergence), or it is delivered somewhere this instrument has not looked —
+`r4`–`r15` have **never been probed** (`r0` closed by b639, `r1`–`r3` by b674).
+Those differ in one testable way, which is b677.
 
 **Distinctions this document has had to enforce repeatedly**, because each was
 worth several boots:
