@@ -25,21 +25,26 @@ approaches that failed.
 | 5 | Fragment program selectable per draw | **verified** | b671 | client quad ran the program in the page its **bind named** |
 | 6 | Synthetic texture, constant UV | **verified** | b672 | `0xff800009` / `0xff800223` exact, `4096/4096` uniform |
 | 7 | Per-fragment coordinate delivery | **NEGATIVE** | b673 / b674 | `0x40800000`, `1 distinct in 4096`; `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` |
+| 7a | `COORD_MASK` as the enable | **NEGATIVE** | b675 | mask SET and CLEARED in one boot: fo6's dword identical (×2 each), `mask_inert` |
 | 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
 | 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
 | 11 | CoreAnimation GPU composition | **not implemented** | — | — |
 | 12 | General Metal app compatibility | **not established** | — | — |
 
-**The one thing to carry forward from b674.** The fragment coordinate is in **no
-probed GPR**: `r0 ≈ 1.0` (b639, from two independent UV scales), and `r1`, `r2`,
-`r3` measured directly (b674). `COORD_MASK` is 15 on the band's own stream
-(`b637 RBRC 0x0003c260 coord 15`) and `HLSQ_CONTROL_1` reports `XY 0->r0.x
-ZW 2->r0.z LANDED` (b640), so **all three of fd3's conditions hold and the
-coordinate still never reaches the register file.** That moves the fault off the
-*register id* and onto the coordinate's **generation** — the rasteriser's
-coordinate path, and the a306-vs-a3xx divergence from the fd3 reference. That is
-the b675 target.
+**The one thing to carry forward from b674 and b675.** The fragment coordinate
+is in **no probed GPR**: `r0 ≈ 1.0` (b639, from two independent UV scales), and
+`r1`, `r2`, `r3` measured directly (b674). And b675 showed that toggling
+`COORD_MASK` on the band's own stream changes **nothing observable** — the same
+dword, twice in each group. `HLSQ_CONTROL_1` reports `XY 0->r0.x ZW 2->r0.z
+LANDED` (b640), so the two configuration levers this driver knows about are both
+set and neither produces a coordinate.
+
+That is a real narrowing, and it retires an assumption rather than a mechanism:
+**"`COORD_MASK` is the enable" has never been evidence of anything**, because
+every boot that ever ran had it on. The enable — if there is one — must be found
+in `HLSQ`, in **PA/SU primitive setup**, or in the a306 divergence from fd3.
+That is the b676 target, and it is *not* another register probe.
 
 **Distinctions this document has had to enforce repeatedly**, because each was
 worth several boots:

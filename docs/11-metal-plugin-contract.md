@@ -16836,3 +16836,47 @@ a constant colour is produced by every program. What is absent is the
 coordinate's arrival in a readable register, which is a much narrower statement
 than a dead pipeline, and b675 is designed to narrow it further rather than to
 confirm it.
+
+## §7.225 b675 — RESULT `mask_inert`: COORD_MASK has no observable effect
+
+**The experiment.** b674 left one question standing. The coordinate is in no probed GPR, and the driver's only
+lever over its *production* is `RB_RENDER_CONTROL.COORD_MASK` — which **every boot ever run has had ON**. So
+"the mask is honoured and the coordinate is routed elsewhere" and "the mask does nothing on a306" had never been
+distinguishable. b675 alternated the mask across the band's own draws: even band draws keep `X|Y|Z|W`
+(`0x3c000`), odd draws clear all four. One variable, same program (fo6, untouched from b674), same geometry,
+both groups in one capture. Arm and sweep draws keep the full mask.
+
+**THE MEASUREMENT.** Capture 935,005 B, 9,354 lines, `b592 M3 armed`, 253 draws, 309 histograms, `fences 4/4`,
+20 `MASKTOGGLE` lines (10 SET, 10 CLEARED). fo6's own dword — `0x40800000`, the one with `A = 0x40` that page C
+cannot forge — appears **exactly twice in each group, and it is the same dword in both**:
+
+| group | fo6 dwords observed |
+|---|---|
+| `COORD_MASK` SET | `0x40800000` × 2 |
+| `COORD_MASK` CLEARED | `0x40800000` × 2 |
+
+**`r3.x` is 621..626 with the mask on and 621..626 with it off. `r1.x` and `r2.x` are zero either way.**
+`tools/b675-verdict.sh` → `mask_inert`.
+
+**What that means, and what it does not.** It does **not** prove the bit is ignored by the hardware. It proves
+the bit does not reach the registers fo6 reads. The consequence is still sharp: **"turn `COORD_MASK` on" has
+never been evidence of anything in this project**, and §7.156–§7.175's reasoning that leans on the mask being
+the enable is weaker than it reads. The enable — if there is one — must be sought in `HLSQ`, in PA/SU primitive
+setup, or in the a306 divergence from the fd3 reference.
+
+**A HARNESS FALSE POSITIVE, CAUGHT AND KEPT.** The first run of `tools/b675-verdict.sh` returned
+`mask_honoured`, and it was wrong. The two sets differed — but only because the CLEARED window had swallowed
+223 × `0xff800000`, 62 empty histograms, 16 × `0xff800332`, 2 × `0x40404040` and 2 × `0xffbf8040`: ordinary
+control, arm and sweep draws that happened to fall between two CLEARED toggles. The band's own dword was
+identical in both groups all along.
+
+The cause is the positional attribution the harness itself documents as its fragile part, and the defect is one
+of the project's own named traps: **a criterion that a difference in the *number* of unrelated draws can satisfy
+is not a criterion.** The filter now admits only the fo6 family (`0x40` prefix, `0x40404040` excluded because
+fo2 is also `0x40…`), and the exact log shape that fooled it is now a regression fixture in the coverage set,
+where it correctly returns `mask_inert`.
+
+**Consequence for b676.** Not another mask value, and not another register probe in the same place. The register
+file has now been excluded four ways (`r0` by b639, `r1`–`r3` by b674) and the mask has been shown to change
+nothing observable. The next experiment has to attack **primitive setup** — PA/SU/GRAS — or find the enable in
+`HLSQ` that fd3 sets and this driver does not.

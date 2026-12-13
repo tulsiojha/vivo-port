@@ -102,6 +102,24 @@ PAIR=$(awk '
 		sub(/.*-- /, "", line)
 		dw = line
 		sub(/ .*/, "", dw)
+		#
+		# ONLY THE fo6 DWORDS MAY BE COMPARED. Positional attribution is
+		# coarse: every control, arm and sweep histogram that happens to
+		# fall inside a CLEARED window gets attributed to CLEARED. The
+		# first version of this filter did not restrict the family, so the
+		# CLEARED bucket collected 223 x 0xff800000, 62 empties and the
+		# fo2/fo3 dwords, the two sets differed, and the harness reported
+		# mask_honoured -- a false positive produced entirely by sampling.
+		#
+		# The band dword appeared exactly TWICE IN EACH GROUP and
+		# was identical. A criterion that a difference in the number of
+		# unrelated draws can satisfy is not a criterion.
+		#
+		# fo6 writes A = 0x40; fo2 (kIr3MovQuarter) is 0x40404040 and is
+		# excluded by value, the same exclusion the b674 harness needed.
+		#
+		if (dw !~ /^0x40/) next
+		if (dw == "0x40404040") next
 		seen[g " " dw] = 1
 		n[g]++
 	}
