@@ -5,9 +5,15 @@ the template. Each milestone has an exit criterion that must be observed on
 hardware before the next one starts. No flashing of modem/persist/boot
 partitions; use `fastboot boot` where possible.
 
-## Status (2026-11-23)
+## Status (2026-11-23, corrected 2026-12-13)
 
-**M0, M1, M2 closed. M3 closed. M4 in progress.**
+**M0, M1, M2, M3 and M4 are all closed. The port boots to the iOS home screen.
+Current work is the GPU (Adreno 306) — wallpaper and animations.**
+
+This heading said "M4 in progress" until 2026-12-13, which was wrong: the home
+screen was reached at b476 and confirmed on the panel (without a wallpaper). The
+"Where M4 stands (B163)" section below is kept as the record of the wrong
+conclusion and is marked SUPERSEDED. Live GPU findings: `docs/11` §7.
 
 M3's exit criterion — launchd as PID 1 with core daemons exec'ing — is observed
 on hardware (B163):
@@ -133,6 +139,24 @@ that was preventing SpringBoard from getting anywhere is gone. See
 "B176: the cache edit unblocks SpringBoard" at the end of this section.
 
 ### Where M4 stands (B163)
+
+> **SUPERSEDED — M4 PASSED. Read this section as the history of a wrong
+> conclusion, not as the state.**
+>
+> This was written at B163 and concludes that userland "rendered the boot logo
+> 1:1 and then stopped". That was wrong. b476 was the first capture long enough
+> to see the UI and it **reached the iOS home screen** (`swap=120 begin=120
+> end_ok=120`, `presents=143`, `shown=5`), confirmed on the panel — the home
+> screen renders, **without a wallpaper**. The reason the earlier reading was
+> wrong is in `docs/08-gpu-plan.md` b477: the only witness was a content
+> bounding box, which cannot distinguish the boot logo from a home screen whose
+> icons sit on pure black, and two `nz` readings were misread in opposite
+> directions (one capped at 5001 on a 43,056-sample surface; the other printed
+> 410 of a 412-sample cap as though it were 20% when it was 99.5%).
+>
+> The open question at the end of this section — "what should be telling
+> SpringBoard to leave the boot logo" — was therefore never the question. The
+> live question is the **wallpaper**, and it is GPU work. See `docs/11` §7.
 
 The display pipeline is proven up to the last step. SpringBoard allocates and
 presents a 1242×2208 surface, backboardd notifies (types 3 and 5), and our

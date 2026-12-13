@@ -15,21 +15,29 @@ This is a fresh tree. Only these inputs are used:
 - `shim/`, `tools/`, `xnu/` — copies of the reference trees, adapted here
   (`xnu/` is on a new `msm8916` branch; do not push it to Apple's OSS remote)
 
-## Scope (current)
+## Milestones
 
-Foundation first:
+| gate | what it proves | state |
+|---|---|---|
+| **M0** | AArch64 entry from the stock 32-bit LK; shim prints diagnostics | **PASSED** 2026-11-19 |
+| **M1** | XNU Mach-O loaded, ADT + `boot_args` built, jump, live kernel log | **PASSED** 2026-11-19 |
+| **M2** | MSM8916 board config, GICv2 + arch timer, platform expert, BSD init | **PASSED** |
+| **M3** | eMMC/SDHCI, HFS+ root on `system`, `launchd` as PID 1, SpringBoard + backboardd | **PASSED** |
+| **M4** | display: **the iOS home screen renders** on the panel | **PASSED** |
+| next | GPU (Adreno 306) — wallpaper and animations | in progress |
 
-1. **M0** — prove AArch64 entry from the stock 32-bit LK and get a boot shim
-   printing diagnostics to a visible channel.
-2. **M1** — load the XNU Mach-O, build ADT + `boot_args`, jump to XNU, get a
-   live kernel log (ramoops / USB serial / framebuffer).
-3. **M2** — MSM8916 board config, GICv2 + arch timer, platform expert.
-4. **M3** — eMMC/SDHCI driver, HFS+ root on `userdata`, launchd.
-5. Later: framebuffer console, touch/buttons, Battery, GPU (Adreno 306),
-   Wi-Fi, etc.
+**The port boots to the iOS home screen.** It gets there with the CPU doing the
+compositing: SpringBoard allocates a 1242×2208 surface and the driver copies it
+over the 480×854 panel on every present, which needs no GPU rendering at all.
+What is missing is the **wallpaper** — the home screen is icons on black — and
+that is what the GPU work is for. The GPU here is the *acceleration* path, not
+the path to a first frame.
 
-See [`docs/01-port-plan.md`](docs/01-port-plan.md) for details and
-[`docs/02-aarch64-entry.md`](docs/02-aarch64-entry.md) for the M0 gate.
+Findings and their evidence live in
+[`docs/11-metal-plugin-contract.md`](docs/11-metal-plugin-contract.md) (§7) and
+[`docs/08-gpu-plan.md`](docs/08-gpu-plan.md). Plan:
+[`docs/01-port-plan.md`](docs/01-port-plan.md); M0 gate:
+[`docs/02-aarch64-entry.md`](docs/02-aarch64-entry.md).
 
 ## Hardware at a glance
 
@@ -50,19 +58,23 @@ Full constants: [`docs/00-device-analysis.md`](docs/00-device-analysis.md).
 
 ## Safety
 
-- TWRP is installed; keep a recovery cookie armed and a software deadline in
-  every test image.
-- Prefer `fastboot boot` (temporary) over flashing. If a given LK requires
-  flashing the `boot` partition, back it up first and restore from TWRP.
+- **There is no usable TWRP on this device.** Do not plan a recovery around it.
+  What actually works: a software deadline in every test image (`op2_deadline` /
+  `op2_maxboot` in the boot args), and asking the operator to unplug/power-cycle
+  the phone when it stalls — the host must not reboot it. EDL exists but is a
+  last resort and needs explicit approval (`docs/02-aarch64-entry.md`).
+- Prefer `fastboot boot` (temporary) over flashing. Back a partition up before
+  writing it.
 - Never touch modem/persist/frp partitions.
 
 ## Current status
 
 **M0 PASSED (2026-11-19).** A/B timing on hardware proved the AArch64 shim
 executes (12 s programmed → ~13 s logo; ARM32 stub 4 s → ~5 s logo). Stock LK
-handles the state switch; no custom bootloader needed. The command-mode panel
-never repaints, so colour-based readouts are invalid — use timing or the USB
-serial console.
+handles the state switch; no custom bootloader needed. At that stage the
+command-mode panel never repainted, so colour-based readouts were invalid — use
+timing or the USB serial console. (The panel does repaint now that the driver
+owns scanout; see M4 below.)
 
 **M1 PASSED (2026-11-19).** A fake arm64 Mach-O payload (6 s timer → PS_HOLD)
 was loaded through the full handoff: payload detection, segment relocation to
@@ -74,11 +86,27 @@ SMP via `qcom,arm-cortex-acc`) reaches BSD init, and an HFS+ root on the eMMC
 `system` partition brings up `/sbin/launchd` as PID 1 with SpringBoard and
 backboardd exec'd.
 
-**M4 in progress.** The display path works end to end — SpringBoard allocates
-and presents a 1242×2208 surface and our driver scales it to the 480×854 panel
-— but userland draws only the boot logo and then stops. The open question is
-which call SpringBoard is parked in; see `docs/01-port-plan.md`, "Where M4
-stands".
+**M4 PASSED.** The display path works end to end: SpringBoard allocates and
+presents a 1242×2208 surface, and the driver copies it over the 480×854 panel on
+every present. **The iOS home screen renders.** b476 was the first capture long
+enough to see it (`swap=120 begin=120 end_ok=120`, `presents=143`, `shown=5`, a
+full-width 1242×2208 surface) and the result was confirmed on the panel: the
+home screen renders, **without a wallpaper**.
+
+An earlier version of this file claimed userland "draws only the boot logo and
+then stops". That was wrong, and how it went wrong is worth keeping, because the
+same trap is still available: the only witness was a content bounding box, and a
+bounding box cannot tell "the boot logo" from "a home screen whose icons sit on
+black". Two `nz` readings had been misread in opposite directions — one capped at
+5001 on a 43,056-sample surface, the other printed 410 of a **412**-sample cap as
+though it were 20% when it was 99.5%. A home screen with no wallpaper is icons on
+pure black, and black counts as zero. See `docs/08-gpu-plan.md`, b477.
+
+**GPU (Adreno 306) is the current workstream** — wallpaper and animations.
+During GPU boots the panel shows this port's own test output, because those draws
+own the scanout; that is expected and is not a regression. Related: the
+`booted to homescreen: N` counter in older captures is **an instrument that has
+never produced a value**, not a measurement of zero — `docs/11` §7.26.
 
 ### Capturing an early XNU log
 
@@ -180,9 +208,10 @@ Build flags:
 
 ### Channels that do not work on this device
 
-- **Framebuffer text** — the panel is frozen at handoff (LK stops MDP/DSI).
-  `0x83000000` is the right address (`splash_region@83000000`, size
-  `0x1400000`) but nothing repaints; only the vivo logo shows.
+- **Framebuffer text console** — the panel does repaint now (the driver owns
+  scanout and paints it, which is how the home screen shows), but nothing
+  renders *text* into it, so it is not a console. `0x83000000`
+  (`splash_region@83000000`, size `0x1400000`) is not a text surface.
 - **ramoops/pstore via Android** — the DTB has no ramoops/pstore node, so
   `/proc/last_kmsg` on the stock ROM is not backed by `0xbff00000`.
 - **`log stream` on the host** — blocked by the sandbox.
