@@ -15723,3 +15723,797 @@ indices, all of which the kernel now has. And the destination is the client's ow
 taken once by the boot's first draw, so a quad submitted at the client's draw will run whatever was latched
 then, not `ca_uber_fragment_lp0_cp0_fo1`. **Geometry and program are separate problems, and only the
 geometry is solved.**
+
+## §7.206 — b651 result: the geometry decodes exactly, and the submit is 3952 lines too early
+
+b651's model was "b650's four vertices are in the kernel, so draw with them into the surface the
+compositor last presented, and measure extent and colour." The geometry half worked on the first try. The
+destination half did not, and **the reason is an ordering fact rather than a defect** — which is why this
+section is worth writing down instead of moving on.
+
+**The change.** `OP2_KMD_SUB_QUAD` now, after logging the vertices, decodes the quad's bounding rectangle
+from `attr0` of each vertex (`x0,y0,w,h`), asks `op2_fb_band_target()` for the destination, and if it is
+non-zero takes the draw lock, installs the rectangle with `op2_gpu8916_client_quad(w,h)`, calls
+`drawSurface(tgt, 64, &d)`, and clears the globals on both exit paths. **The kernel has no FP**, so the
+extent is logged as four raw dwords and decoded on the host — the same discipline as the vertices.
+
+Two design points that were NOT free:
+
+- **The submit struct could not grow.** It is 380 bytes and the b650 plugin is already on the device, so a
+  field added kernel-side would make `structureInputSize < sizeof(in)` reject every submission. The
+  destination therefore comes from the kernel (`op2_fb_band_target()`, a reader over
+  `op2_fb_last_shown_id`), not from the client.
+- **`op2_c3_vb_quad()` needed a precedence branch.** The band's branch is gated on `gOP2FsArm == 0`, and a
+  client draw can arrive after an FS arm, so reusing it would have silently produced a 64x64 box — a null
+  that reads "the client's quad is not the viewport", which is false. `gOP2ClientQuadW/H` is read
+  unconditionally and first.
+
+**The result.** The extent is exact:
+
+```
+OP2 KMD: b651 QUAD extent x0 0x00000000 y0 0x00000000 w 0x449b4000 h 0x450a0000 (float bits) from 4 verts
+  -> x0 0  y0 0  w 1242  h 2208
+```
+
+`0x449b4000` and `0x450a0000` are 1242.0 and 2208.0 — the viewport rectangle, computed from the client's
+own buffer, agreeing with b650's four positions and with `setViewport 0.0,0.0 1242.0x2208.0`.
+
+**And the draw was refused, by name:**
+
+```
+OP2 KMD: b651 QUAD -- NO DRAW: nothing has been presented yet, so there is no client
+surface to draw into. The geometry above is real and was discarded, not lost
+```
+
+**The ordering, measured rather than inferred.** Everything above `===== END PREVIOUS RAMOOPS =====` is
+the previous boot's ring and dates nothing, so the comparison is taken after it:
+
+| event | line |
+|---|---|
+| `plugin loaded (pid 46 backboardd)` | 4481 |
+| **the client submits its one and only quad** | **4563** |
+| `b650 QUAD -> kr 0x0 ok 1 vGot 256 iGot 12` | 4565 |
+| **this boot's FIRST present** (`present #1 surf 2 … shown 2 nz~212`) | **8515** |
+| `b590 M3 band into the COMPOSITOR's surface 2 at vsync 2065` | 8643 |
+
+**3952 lines separate the submit from the first present.** The compositor does present — it presents
+afterwards. So this is not the b648 chain (client dead, no surface); the client is alive, submits exactly
+once, and is simply early. `op2_fb_last_shown_id`'s only writer is `:3892`, inside `present()`'s copy path,
+so before the first present there is genuinely nothing to draw into.
+
+**Boot health:** panic 0 (non-cap), 0 `unrecognized selector`, 1 client surface, 40 band draws, band into
+surface 2 at vsync 2065 (4096 dwords), `present #1 … nz~212` reproducing b646's shape. The b651 draw path
+cost nothing.
+
+**What this changes about M6.3.** The geometry is now proven end-to-end: measured at the client, carried
+across the user/kernel line, and decoded back to the same rectangle. What remains is not geometry but
+**placement**: the quad must be drawn where a real target exists, i.e. at the present site where the band
+already draws from, not at submit time. The submit should LATCH the rectangle and the draw should happen
+later.
+
+**One limit this boot cannot cross, stated so it is not rediscovered.** `drawSurface()`'s measurement
+window is `box*box` dwords with `box` clamped to `A306_DRAW_BOX_MAX` (64), so `changed` is a statement
+about 4096 dwords in the top-left, never about 1242x2208. The panel is the witness for extent — M3/M4's
+rule, unchanged. And `drawSurface()` sets the rasteriser geometry to 64x64 unless the band's pair is set
+(`:24174`), so a client draw must ALSO reach that branch or the pipe is told a 64x64 viewport while the
+vertex page holds 1242x2208 — the b589 defect in the other direction.
+
+## §7.207 — b652 was a false positive, and the panel said so before the log did
+
+b652's model was: latch the client's rectangle at submit time, draw it from the present site where
+`op2_fb_last_shown_id` is real, and measure the extent with an `nz` delta over the whole surface. The
+operator looked at the device and reported **"full screen red"**. That is the outcome the model predicted,
+and it is what I reported. **It was wrong**, and the capture says so in one comparison.
+
+**The measurement, b651 vs b652 on the same boot shape:**
+
+| boot | last band `before` |
+|---|---|
+| b651 | `nz 9984/43056  content x 0..1240 y 0..504` |
+| b652 | `nz 43056/43056 content x 0..1240 y 0..2200` |
+
+`y 0..504` is the band's 512 rows. `y 0..2200` is the **whole 1242x2208 surface**. The band was drawing
+full-screen, and the band's own tag is red (`c0.z -> R`, §7.598). **The red the panel showed was the band,
+not the client's quad.**
+
+**Defect 1 — the latch leaked into the band's geometry (b560's shape).** `drawSurface()`'s geometry branch
+was gated on `gOP2ClientQuadW > 0`, i.e. "the client's rectangle is armed". But the latch is armed from the
+submit, which precedes **every** band draw, and it is only cleared after all `OP2_FB_GPU_REPS` (8) reps
+have run. So for the entire sweep the band inherited 1242x2208. This is exactly what §7.560 warns about — a
+flag with no writer still set is how one draw's geometry leaks into the next — and I built it anyway while
+quoting the rule. The repair is b599's pattern: `gOP2ClientGeomOn`, one writer and one reader, set
+immediately before `drawSurface()` inside `op2_gpu8916_client_quad_draw()` and cleared on both exit paths.
+
+**Defect 2 — the extent witness could not fail.** The probe filled 64 rows with `0xa5a5a5a5` and read `nz`
+before and after. `nz` counts **nonzero** samples and the sentinel is nonzero, so on a surface already at
+43056/43056 the reading was saturated and the delta was **0** — which is what b652 reported. That zero is
+produced equally by a full-screen quad and by a draw that wrote nothing. A criterion whose failure mode is
+indistinguishable from its success is not a criterion, and this one had been written one boot earlier.
+
+There was a second, independent defect in the same block: `nz0` was sampled **before** the fill, so even on
+an unsaturated surface the delta would have described the pre-existing content rather than this draw. The
+order is the instrument.
+
+**What b652 does establish, narrowly.** The deferred draw fires: `F4b-2c: b652 CLIENT QUAD -> surface 2
+ok 1 fences 4/4 changed 4096/4096 first 0xff800000 outside 1`. So the latch survives the refusal, the
+present-site block runs after the 8 reps, and the draw lands with all four fences retired. Its extent
+remains unmeasured, and `outside 1` is unexplained — possibly an edge rounding, and not to be read as
+agreement until the extent is real.
+
+**Boot 2 never reached the draw** — one rep of 8 inside its 60 s cap, so the client-draw evidence in that
+capture is boot 1's, replayed.
+
+## §7.208 — b653: isolate the geometry, and make the witness able to fail
+
+Two changes, both aimed at the instruments rather than at the draw:
+
+1. **`gOP2ClientGeomOn`** replaces `gOP2ClientQuadW > 0` as the geometry branch's guard, so the band keeps
+   its own rectangle for the whole sweep. **The regression criterion is positive**: b651's numbers must
+   return (`y 0..504`, `nz 9984`). If the band reads `y 0..2200` the latch is still leaking, and the
+   verdict refuses before it looks at the client's numbers — because a client draw into a surface this boot
+   already ruined is not a measurement of the client.
+2. **The witness blanks the whole surface to ZERO** before drawing. The latched program writes
+   `0xff800000`, so zero is a value the draw cannot produce: `nz` after the draw becomes a count of exactly
+   the samples the quad wrote. Full screen ≈ 43056, a 64x64 corner ≤ 64. `nz0` is sampled **after** the
+   fill and is a positive control — it must read near 0, or the fill did not land and the witness is
+   measuring the old content (which is b652's defect, caught explicitly as `exit 13`).
+
+The cost is one 11 MB fill and a panel that blanks for one present. That is acceptable on a measurement
+boot and on no other path.
+
+**Both defects are now refusals in `tools/b653-verdict.sh`, not comments**: `exit 15` for a hijacked band,
+`exit 13` for a fill that did not land.
+
+## §7.209 — b653 result: the client's quad covers the surface, and the band is back to its own rectangle
+
+Three criteria, all positive, all with their own controls. This is the first boot in M6.3 where a wrong
+answer would have been visible as a wrong number rather than as an absent line.
+
+**1. The band kept its own geometry — 8 of 8 reps, exactly b651's shape.**
+
+```
+band 'after' lines: 8   max content y: 504   b651-shape pairs: 8
+    before: surface 2 1242x2208 bpr 5120 nz 9984/43056 content x 0..1240 y 0..504
+```
+
+`gOP2ClientGeomOn` isolates the client's rectangle, so the leak of §7.207 is gone. The gate is deliberately
+over the **whole population** of band lines, not one: the last `before` in a capture can be boot 2's first
+rep, taken before the client's UI rendered (`nz 212`, `y 0..56`), and comparing that against b651's
+`9984/504` would compare two different moments. `max y` over every band line is the leak test; at least one
+pair at `nz 9984 / y 0..504` is the positive control that the band still draws its own rectangle.
+
+**2. The zero fill landed — the witness's own control.**
+
+```
+extent witness nz 0 -> 43056 of 43056 (delta 43056) after a ZERO fill
+```
+
+`nz0 = 0` is the part that matters first: it proves the 11 MB fill actually zeroed the surface, so `nz1`
+is a count of samples **this draw wrote** and not of pre-existing content. That is exactly what §7.207's
+instrument could not say, and it is why the fill is sampled *after* the write.
+
+**3. The quad wrote every sample.**
+
+`nz1 = 43056 of 43056`, delta `43056`. A corner would have moved at most 64 samples. So the client's
+rectangle — the four vertices b650 carried — covers the entire 1242x2208 surface, and the rasteriser
+geometry followed the vertex page. **b589's rule holds for this draw**, which is what b651 could not
+establish because its pipe was told 64x64.
+
+**The draw itself:**
+
+```
+F4b-2c: b652 CLIENT QUAD -> surface 2 ok 1 fences 4/4 changed 4096/4096 first 0xff800000 outside 1 r0-63 c0-63 tail 0/0/0
+```
+
+4/4 fences retired, window 4096/4096, `first 0xff800000` — the latched program's output, dark red in this
+surface's BGRA. Boot health: panic 0, 0 `unrecognized selector`, 2 cap resets (both boots reached their
+caps, which is the normal path here).
+
+**Two things this does not settle, stated so they are not read as settled.**
+
+- **`outside 1` is unexplained.** One dword outside the quad's region, unchanged from b652. With coverage at
+  43056/43056 it is almost certainly an edge sample at the last row or column, but "almost certainly" is not
+  a measurement and it is not to be read as agreement.
+- **The program is still the latched one.** `0xff800000` is what the boot's first draw latched
+  (§7.61-62, §7.197-201), not `ca_uber_fragment_lp0_cp0_fo1`. The red is the band's tag colour reaching
+  `c0.z -> R`. **Geometry and extent are closed; the client's shader is not, and its only known lever
+  remains the load-time declare of §7.63-64.**
+
+**What the panel should show, and why the failure modes are now distinguishable.** The witness blanks the
+whole surface to zero before drawing, so: full red means the fill landed *and* the quad covered the screen;
+a black panel means the fill landed and the draw did not; a 512-row strip means the band drew and the client
+did not. Before b653 all three looked the same, because a nonzero sentinel left a failed draw invisible.
+
+## §7.210 — b654: the declare selects a program the pipe does not execute
+
+b654 asked whether the fragment coordinate reaches the shader. Both halves landed and both are witnessed:
+
+```
+b654 GRAS_CL_CLIP_CNTL 0x01bb0000 (was 0x003b0000; bits 23/24 = ZCOORD|WCOORD added)
+b554 DECLARE "ca_uber_fragment_lp0_cp0_fo4" -> prog 4, 0 draw(s) before this name
+```
+
+The first is printed by the stream that carries the value, so it is a measurement of the ring rather than of
+the binary — which mattered, because `0x01bb0000` appears **zero times** in the kernel image even though the
+object file holds it five times (the compiler materialises it as a `MOVZ/LSL` pair, not a pool entry).
+
+**The result is `0xff800000` × 4096, one distinct dword** — and `kIr3FragCoordTex`'s own source states what
+each dword means, one branch apart:
+
+| dword | meaning |
+|---|---|
+| `0xff800330` | fo4 ran, `r0 = (1,1)` — u 0.75, v 1.0 → texel (48,3) |
+| `0xff80033f` | fo4 ran, `r0` is the coordinate, clamped → texel (63,3) |
+| **`0xff800000`** | **the `mov` program ran — fo1 — u,v = c0.xy = (1/1242, 1/512) → (0,0)** |
+
+So fo4 did not execute. The DECLARE did set `gOP2FsProg` to 4, and the band's line does read
+`prog ca_uber_fragment_lp0_cp0_fo4` — **but that line is a lookup in `kOp2FsProgs[gOP2FsProg]`, and
+`gOP2FsProg` is the value the declare wrote. It reports the selection, never the execution.** That is
+§7.197's b635 `program_absent` defect, in a new place: a kernel-side label agreeing with a kernel-side
+variable.
+
+**The program lever is now closed from five directions, one outcome:**
+
+| boot | lever | result |
+|---|---|---|
+| b643 | new BYTES at the same address | (0,0) |
+| b644 | new BYTES at a new, declared address | (0,0) |
+| b645 | the address inside the draw's own stream | (0,0) |
+| b646 | `CP_LOAD_STATE` of program **and** constants | (0,0) |
+| b654 | the **DECLARE** selecting a different table entry | (0,0) |
+
+Five independent levers. The FS executes fo1 and **no kernel-side selection reaches the pipe**, which is
+the strongest evidence yet that the program is taken before any of this driver's code runs. The clip bits
+landed and changed nothing for the same reason: fo1 never reads `r0`, so completing the coordinate mask is
+inert while fo1 is what executes.
+
+**A defect in my own verdict, caught by the same arithmetic.** b654's first verdict parsed the distinct
+count with a `^` anchor against the whole log line, matched nothing, defaulted the empty result to 0, and
+printed `distinct: 0` — producing the right conclusion for the wrong reason. **A parse that fails must
+refuse, not fall back to a plausible number**; that is the saturated-`nz` defect of §7.207 in a different
+instrument. Fixed: the count is stripped of its prefix before anchoring, and an unparseable line is
+`exit 17`. The criterion was then moved from the COUNT to the DWORD, because a count of 1 is consistent with
+all three branches above and therefore cannot decide between them.
+
+**What this costs the coordinate question.** It was never asked: the program that would answer it did not
+run. The next lever is not in the FS at all — it is whatever decides which program the SP holds before our
+code runs, and the only route left to that is the load-time path rather than any per-draw state.
+
+## §7.211 — b654 reread: the client's quad never drew, and the dwords were the band's
+
+**§7.210 is retracted.** It reported that the DECLARE selecting another table entry still produced `(0,0)`
+and counted that as a fifth closed direction on the program. Three things in b654's own capture, all
+findable without a boot, say that reading is not available.
+
+**1. The client's quad was never drawn.** The one-shot's witness reads
+
+```
+OP2 FB: b653 client quad into surface 2 (1242x2208 bpr 5120) -- extent witness
+        nz 0 -> 0 of 43056 (delta 0) after a ZERO fill
+```
+
+`nz0 = 0` is the fill's control and it passed. `nz1 = 0` says the quad wrote **nothing**. And there is no
+`b652 CLIENT QUAD ->` line anywhere in the capture — 1,142,562 bytes, counted, not sampled. b653 has one at
+line 2432.
+
+The cause is an ordering inversion, and the client's own line names it:
+
+```
+line 1643   the one-shot fires: `nz 0 -> 0`
+line 4689   OP2 KMD: b652 QUAD -- NO DRAW YET: nothing has been presented ...
+```
+
+b651, b652 and b653 all had the submit **before** the boot's first present (b651: 4563 vs 8515). b654 had it
+**after** (4689 vs 1643). `op2_gpu8916_client_quad_draw()` refused on an empty latch — correctly — and the
+caller had already executed
+
+```c
+op2_fb_client_quad_n = 1;                 /* before the draw's result is known */
+```
+
+so the boot's single chance was spent on a present that arrived before the geometry. **The one-shot was
+armed on a PRESENT rather than on a LATCH.**
+
+**2. The dwords the verdict read belong to the band.** `control histogram` is emitted by the band's draws,
+and the band does not use `gOP2FsProg` at all:
+
+```c
+gOP2BandProg = A306_BAND_PROG_FRAGCOORD;   /* = kOp2FsProgs[4], every band draw */
+```
+
+b654 changed `OP2_DECLARE_NAME`, i.e. `gOP2FsProg`. **Those are two different variables and no draw in that
+boot sampled the one b654 moved.** The verdict keyed on a histogram produced by a program that was already
+fo4 in b653.
+
+**3. The capture cannot be told from a no-op.** All 60 sampled arms carry the same dwords as b653's, arm for
+arm, with no exception:
+
+```
+b653  arm 22 0xff800332   b654  arm 22 0xff800332
+b653  arm 52 0xff800332   b654  arm 52 0xff800332
+... 60 of 60 identical
+```
+
+**A boot whose output is identical to the previous boot's is not a measurement of the thing that changed.**
+This is §7.207's shape a third time: a criterion whose two worlds print the same thing.
+
+**And the discriminator itself was blind, which is the deeper defect.** fo4 is
+
+```
+mul.f32 r1.x, r0.x, c2.x      c2.x = 1/1242
+mul.f32 r1.y, r0.y, c2.y      c2.y = 1/512
+sam.f32 r0.xyzw, r1.xy, s#0, t#0
+```
+
+so with `r0 = (0,0)` its UV is `(0,0)` and it samples texel `(0,0)` — **bit for bit what fo1's constant UV
+produces.** `0xff800000` therefore has *two* explanations, "fo1 ran" and "fo4 ran with a zero coordinate",
+and the zero coordinate is precisely the hypothesis under test. §7.210's table lists the second as
+`0xff800330`/`0xff80033f` only, i.e. it silently assumed `r0 ≠ 0`. **The criterion could not fail.**
+
+**What stands.** The program question is closed from **four** directions, not five — b643 (new bytes), b644
+(new declared address), b645 (address inside the draw's own stream), b646 (`CP_LOAD_STATE`) — and every one
+of those four read the band's draws, which run fo4 by override. b654 contributes nothing to it.
+
+**What this changes about the next step.** The load-time path I proposed at the end of §7.210 was the wrong
+inference from the wrong result. The load-time declare is *already measured working*: §7.64's b554 declared
+fo1 at `+load`, `0 draw(s) before this name`, and the box moved to `0x80808080` — the declared program's own
+constant. So the declare reaches the pipe. What has never been measured is whether the **client's own draw**
+runs the declared program, because that draw has fired in exactly two boots (b652, b653) and both of those
+declared fo1, the same program the per-draw path already writes.
+
+**b655, therefore, changes two things and only two.** The one-shot is armed on the latch
+(`op2_gpu8916_client_quad_pending()`) and marked done only by the draw's own return value, so a late submit
+can no longer consume it; and the declared program becomes **fo3** (`kIr3FsTelltale`, constant `0xffbf8040`)
+— a program that reads no register at all, so no missing input can flatten it. `0xffbf8040` on the client's
+surface means the declare selects what the pipe executes and the program was never closed; `0xff800000` means
+it does not, and §7.64 needs a new cause. Neither value can be reached by accident, and the verdict refuses
+(`exit 11`) when the quad line is absent rather than reading a band histogram in its place.
+
+## §7.212 b655 — the declare was overridden before the pipe saw it
+
+**b655 answered nothing, and the reason is in its own capture.** The capture is also a PREFIX (no
+`=== captured`; the runner was cut at 595 s of an 810 s cycle), so by §7.198's rule it is not a closed
+measurement either way. But the ordering defect below is independent of the truncation.
+
+**What the capture says.** `b554 DECLARE "ca_uber_fragment_lp0_cp0_fo3" -> prog 3` — the system flash
+landed and the declare names fo3. The client's quad then reports
+
+```
+b652 CLIENT QUAD -> surface 2 ok 1 fences 4/4 changed 0/4096 first 0xff800000 outside 0 r0-0 c0-0 tail 0/0/0
+b653 client quad into surface 2 ... nz 0 -> 64 of 43056 (delta 64) ... drew 1
+```
+
+`nz0 = 0` is the fill's control and it passed, `nz1 = 64` is the quad's own 64x64 corner — the extent
+witness is sound and the quad DID draw. But `first` is `0xff800000`, not fo3's `0xffbf8040`.
+
+**Why that dword cannot be attributed to the declare.** Count the draws ahead of the quad:
+
+```
+grep -a "F4b: draw id" | head  ->  line 435: draw id 2 ... geom 1242x512/5120 ... first 0xff800000
+                                   nine draws precede the quad, the first at line 435
+```
+
+The boot's **first** draw is a BAND draw (`geom 1242x512`), and it already wrote `0xff800000`. §7.61-62
+established that the FS program is taken once, by the boot's first draw; nothing afterwards reaches it. So
+the quad — draw nine — executes whatever program the band installed, and its dword is that program's output.
+
+**And the band's program is not the declared one.** `OP2GPU8916.cpp:8802` writes
+
+```c
+kOp2FsProgs[(gOP2BandProg != 0U) ? gOP2BandProg : gOP2FsProg].prog
+```
+
+and `draw_band()` sets `gOP2BandProg = A306_BAND_PROG_FRAGCOORD` (line 25335). Every band draw therefore
+runs fo4 **by override**, and `gOP2FsProg = 3` never reaches the page for those draws. The declare was
+overridden before the pipe saw it.
+
+**This is b654's defect in a new form.** b654 changed `gOP2FsProg` and read a histogram the band produced.
+b655 changed the declared program and read a dword the band's program produced. In both cases the variable
+that moved was not the variable that ran. The comment above the quad's block had already said so in plain
+words — *"THE CLIENT'S QUAD, DRAWN ONCE, AFTER THE BAND'S REPS ARE DONE"*, gated on
+`op2_fb_gputest_n >= OP2_FB_GPU_REPS` — which is a statement that this draw is the ninth, written by me, two
+boots before I tried to read a once-per-boot latch through it.
+
+**Instrument defect, from the same three numbers.** `changed 0/4096` and `first 0xff800000` are
+inconsistent with `nz1 = 64` if the before-image were the post-fill surface: a zeroed box that the quad then
+writes would report `changed 4096/4096`. The most likely explanation is that `gOP2DrawBefore` is gathered
+before the zero fill has retired, so `changed`, `outside` and the `r0-0 c0-0` extent are all comparisons
+against a stale surface and carry no information on this path. `first` and the `nz` witness do not depend on
+the before-image and remain valid. Marked as the leading explanation, not as measured.
+
+**b656 — the quad must be the boot's first draw.** The only condition under which a declare can be read is
+the one §7.61-62 names: the draw that takes the program. So the band now yields one present: while client
+geometry is latched and undrawn the band's rep block is skipped, and the quad's block no longer waits for
+`gOP2_FB_GPU_REPS`. If the client never submits, `pending()` is 0 and the band runs exactly as before. The
+quad line gains `seq %u->%u` (`gOP2DrawSeen` on both sides of the call) so "it was the first draw" is a
+reading: `seq 0->2` is this draw's control plus its surface and nothing before it. No plugin change, so no
+3.0 GB system flash.
+
+## §7.213 b662 — THE CPU CAN PAINT THE PANEL. M4's display no longer needs the GPU.
+
+**Result: eight colour bars on the panel, confirmed by the operator's photograph** (red, green, blue,
+white, yellow, cyan, magenta, black across the full width of the top 60%), and by the log:
+
+```
+OP2 FB: b662 CPU BARS painted 9000 time(s) -- 8 columns x rows 0..511 of 480x854 at bpr 1920, in scanout
+```
+
+**Why this was the right question.** `OP2GPU8916.cpp:3950-3980` (b555's own result) had already closed the
+FS program question structurally and I re-derived it the hard way over nine boots:
+
+> "three addresses after the first fetch and not one dword moved: **the address does not reach the SP.
+> The latch is per BOOT, a property of the part.** What is left is structural -- a second pipe or context,
+> or a re-init -- not another register."
+
+Three OBJ_START addresses, each carrying a different program, declared inside the drawing submission, and
+the output never moved. **The FS program is taken once per BOOT and no register selects it.** Every boot
+from b643 to b661 moved a variable on the writer's side of that latch. b657's single `0xffbf8040` is the
+garbage line already flagged in §7.212 (`changed 0/4096`, `0 distinct in 0 changed dwords`, target page
+appearing nowhere before it) and not a reprogram effect; b660's ringStart priming was still after the fetch.
+
+**What b662 did instead.** `fSurface` is `op2_surface_create_physical(fPhys, ...)` — LK's framebuffer, the
+memory the pipe scans out. `op2_fb_band_fill()` has written into it from the CPU since b590, but every
+previous CPU write was immediately overwritten by the GPU's own draw, and every read-back went through a
+`civac` that cannot distinguish "RAM holds this" from "the panel shows this". **A CPU-only write had never
+been shown to be visible.** b662 paints 8 saturated bars, rows 0..511, at the END of `vsyncFired` so that
+nothing in that callback can overwrite them afterwards.
+
+**The panel is 480x854 at pitch 1920, and it is the scanout buffer** — `fPhys != 0`, so the paint is
+displayed and not discarded into the heap fallback. That is a smaller mode than the 1242x2208 surface the
+GPU band draws into, which is why the bars cover 60% of the screen rather than all of it.
+
+**Consequences.**
+
+1. **The display path is solved independently of the shader pipeline.** Any CPU-rendered content can be
+   shown: a console, a logo, a status screen, a framebuffer mirror of the kernel log.
+2. **The uniform red screen is now only a GPU-diagnostic artefact**, not a display limitation. It was
+   never the reason the UI was absent.
+3. **The console is glyph blitting.** No font file is needed — `/System/Library/Fonts` is absent anyway
+   (staging 7 of 93 dirs) — so a built-in bitmap font drawn into this same buffer is the whole remaining
+   work.
+
+**Format, for anything that paints here:** BGRA in memory. The marker `0xff800000` is A=ff, B=00, G=00,
+R=80, so R is bits 16:23, G 8:15, B 0:7, A 24:31.
+
+## §7.214 b663 — "A RE-INIT" IS ELIMINATED, AND THE ELIMINATION NEEDS A RESET PROOF
+
+b555 left two candidates: a second pipe/context, or a re-init. b663 builds the re-init.
+
+**The instrument.** `reinitProbe()` reads `GCC_OXILI_GDSCR` (`0x5901c`), sets `GDSC_SW_COLLAPSE` (bit 0),
+polls up to 20 ms for `GDSC_PWR_ON` (bit 31) to drop, clears the bit, polls for it to return, then calls
+`op2_c3_ring_reprogram()` — because the collapse took `RB_CNTL`/`RB_BASE` with it and `ringStart()` will not
+run a second time (`gOP2C2.ran` is already true). The program override is a NEW single-writer static,
+`gOP2FsForceProg`, set to 3 (fo3 = `kIr3FsTelltale`, exclusive `0xffbf8040`). It cannot be `gOP2FsProg`:
+that has two writers (`op2_c3_fs_select` is called by both the plugin's declare and the per-arm sweep) and
+they fight, which is exactly b658's 1↔2 oscillation.
+
+**The measurement.** `GDSCR 0xa0222000 → 0x68222001 → 0xa0222000`, collapse acknowledged in 0 µs, power
+back in 10 µs. The GPU lost 4 draws across the transition and then recovered. With fo3 forced into the page,
+**53 post-re-init draws still read `0xff800000`/`0xff800332`, and zero read `0xffbf8040`.**
+
+**So a power cycle of the domain does not reload the SP's instruction buffer.** Of b555's two candidates,
+only a second pipe or context is left — or the program is read from a source this driver has never pointed
+at.
+
+**The caveat that keeps this honest, and why it is not a formality.** `GDSC_PWR_ON` dropping is the power
+REQUEST being acknowledged. It is not proof that the rail fell: a retention state — rail held, registers
+kept — produces the same two transitions and the same `GDSCR` values. The restore returned the register to
+exactly the value it had before, which is equally consistent with retention. **The conclusion above is only
+as good as the reset underneath it**, so it is written here as provisional until b664 proves the state
+actually left.
+
+**One line in b663 is garbage and is explained rather than mysterious.** The lone `0xffbf8040` at line 5085
+is PRE-re-init, and it reads `changed 0/4096` — nothing was written to the target page, so the value cannot
+be that draw's output. Same defect as b657's line: a sample taken from a page that was never populated.
+
+**Method note, because this is the third boot to need it.** A reprogram attempted from inside
+`drawPrepare()` — b658 and b659 — WEDGES the submission that follows it, even when armed as a one-shot. That
+route is closed; the re-init has to happen between submissions, which is where b663 puts it.
+
+## §7.215 b664 — THE RESET IS REAL, SO §7.214 STANDS
+
+§7.214 ended on a caveat that had to be discharged before anything could be built on it: `GDSC_PWR_ON`
+dropping is the power REQUEST, and a retention state — rail held, registers kept — produces the same two
+transitions and the same `GDSCR` values. b664 discharges it.
+
+**The instrument, and why it is three writes.** `CP_SCRATCH_REG0` (`0x15e0`) is a full-width R/W register
+already used as a control by b295 (`:22113-22121`), so this reuses a measured fact instead of asserting a new
+one. The probe does:
+
+- **A** — write `0xa5a5c3c3`, read back. Result: **landed**. If it had not, the register is not R/W and the
+  probe is a broken instrument, not a negative result.
+- **B** — collapse, restore, read again. Result: **`0x00000000`** — cleared.
+- **C** — write a DIFFERENT pattern `0x3c3ca5a5`, read back. Result: **took**.
+
+**C is the part that makes B readable.** "Reads 0 after restore" is also exactly what a dead block returns, so
+a cleared register proves nothing on its own. Only because C shows the block writable afterwards can B be
+read as a reset rather than a corpse. Without C the test cannot tell "absent" from "never got there", and
+this is the same defect that made b654 and b661 unreadable.
+
+**Verdict: `real_reset`.** The oxili domain really goes down and comes back. §7.214's conclusion therefore
+stands: **a power cycle of the domain does not reload the SP's instruction buffer.** 722 post-re-init draws
+still read page C's marker with fo3 forced. Of b555's two candidates only **a second pipe or context** is
+left, or the program is read from a source never pointed at.
+
+**A CORRECTION TO b655's DISCRIMINATOR, FOUND ON THE WAY.** b655 used `0xffbf8040` as "fo3 executed" and
+relied on it being a constant with no register read. It is not exclusive: b663 carries `0xffbf8040` at line
+5085, **before anything forced prog 3**, with `changed 4096/4096` — a fully written page. So that dword is
+also the band's own output, and `first 0xffbf8040` cannot be read as "kIr3FsTelltale executed". b664 counts
+the five such lines and explicitly does not count them as fo3. **Any verdict that used this dword as a
+positive fo3 witness is ambiguous and should be re-read.**
+
+**Boot health, noted and not caused by this probe.** b664 panics once with
+`vm_purgeable.c:1581 purgeable_nonvolatile_count > 0`, after SpringBoard takes a `USER_BREAKPOINT` and exits
+with sig 5. b663 carried the same panic twice and 36 `NO SURFACE VERDICT` pipe hangs against b664's 5, so the
+probe is not the cause and b664 is the cleaner boot of the two. The panic lands at line 2508, after the
+probe's C read at 1682, which is why the harness classifies a panic by POSITION rather than refusing
+outright — a panic between A and C would leave a prefix and every reading from it would be void.
+
+## §7.216 b665 — THE ONE-SHOT IS GONE, AND THE CLIENT DRAWS TWICE
+
+Gate (1) of the wallpaper work was: `op2_submit_quad` (`OP2Metal.m:1168`) was gated on `gQuadTried`, so
+exactly one client draw per boot reached the kernel and every later one returned immediately. A driver that
+forwards one draw per boot renders one frame, forever.
+
+**The change.** The one-shot became a bounded cap, `OP2_QUAD_MAX 16`, plus two counters with different jobs:
+`gDrawsSeen` (every draw the plugin is asked to perform) and `gQuadsSent` (how many went on the wire). Every
+draw is logged for the first `OP2_DRAW_LOG` (48) and summarised every `OP2_DRAW_SUMMARY` (256) after that,
+independently of the `gArgLogs` cap — a count suppressed by a log cap is how b654 measured nothing while
+looking healthy. The non-indexed `drawPrimitives:` path is counted too, and is still not forwarded: a draw
+with no index buffer needs a submission shape that has never been tested.
+
+**Result — `draws_plural`, with the cap NOT binding.**
+
+```
+DRAW #1 indexed type=3 count=6 itype=0 off=320 vb present stride 64 sent 0
+DRAW #2 indexed type=3 count=6 itype=0 off=640 vb present stride 64 sent 1
+b650 QUAD -> kr 0x0 ok 1 vGot 256 iGot 12 | vBytes 256 iBytes 12 stride 64 count 6 itype 0
+b650 QUAD -> kr 0x0 ok 1 vGot 256 iGot 12 | vBytes 256 iBytes 12 stride 64 count 6 itype 0
+```
+
+Two draws, both forwarded, both accepted by the kernel (`ok 1`, 256 vertex bytes, 12 index bytes, stride 64).
+The second one is the draw the one-shot was throwing away — so **the cap was the limit for exactly one draw,
+and raising it proved that rather than assuming it.**
+
+**But the cap did not bind: 2 of 16 submissions were used.** A cap can only be called the limit if it was
+reached, and it was not. So the client produced **two draws in the whole boot** — one frame's worth, two
+layers at two index offsets (320 and 640) — and then stopped. Nothing draw-related appears after them for the
+remaining half of the capture. **The next limit is upstream of the plugin: the present path or the runloop,
+not the submission cap.** Raising the cap further would change nothing.
+
+**A second gate is now visible and it is arithmetic, not hardware.** The client-quad witness
+(`op2_gpu8916_client_quad_draw`, `OP2Framebuffer.cpp:2596`) requires
+`op2_fb_gputest_n >= OP2_FB_GPU_REPS` (8), but the rep loop fires every `OP2_FB_GPU_PERIOD` (1800) vsync
+ticks. This boot reached only **`b592 rep 1 of 8`** — one rep, at vsync 2037. Eight reps at 1800 ticks each is
+960 s at 15 Hz against a 300 s boot cap, so **`n >= 8` cannot be satisfied in a boot this short**, and the
+witness can never fire. That is why there is no `b652 CLIENT QUAD ->` line and no `NOT ARMED` line: the outer
+guard was never entered, so neither branch ran. Lowering the gate to the reps that actually happen (or
+`OP2_FB_GPU_REPS` to 1) is the next change, and it is one line.
+
+**Also measured, and relevant to wallpaper:** the client's fragment texture binding is still a MISS
+(`setFragmentTexture:atIndex:` resolves to a `zero` stub), and of the three textures the client carries, only
+one has a surface — `pf=80 1242x2208 surface=0x100a2c2d0 id=2`. The other two are `surface=0x0 id=0`
+(`1242x2208` and `194x237`). So even with draws flowing, the fragment stage has no client texture to sample.
+
+## §7.217 b666 — THE WITNESS FIRES; THE DRAW IT MAKES DOES NOT RETIRE
+
+§7.216 found that the client-quad witness could never run, for an arithmetic reason: it was gated on
+`op2_fb_gputest_n >= OP2_FB_GPU_REPS` (8), and rep k fires at vsync `1810 + k*1800`, so rep 8 needs 14,410
+vsync ticks. b665's capture reached `b592 rep 1 of 8`. The gate was unreachable, and it failed **silently** —
+the outer `if` was never entered, so there was neither a `b652 CLIENT QUAD ->` line nor a
+`b655 client quad NOT ARMED` line. "The draw did not happen" and "the draw was never asked for" were the same
+capture.
+
+**The change.** The witness now waits for `OP2_FB_CLIENT_QUAD_AFTER` (1) rather than the full rep count. What
+it needs is "the band has drawn once, so there is a target and the pipe is alive" — tying that to all eight
+capture-robustness reps made a capture-length assumption into a correctness condition. The rep loop is
+untouched at 8.
+
+**The image now identifies itself.** `b666 gate: the client-quad witness waits for rep >= 1 (b665 and earlier:
+8), rep period 1800 ticks` is printed at arming time. The change has no other visible effect, so without this
+line a b665 capture would read as a plausible b666 one — b655's defect (an old bundle still on the device
+while the log looked healthy). The verdict refuses with `wrong_image` when the line is absent.
+
+**Result: the witness fires.** `b652 CLIENT QUAD -> surface 2 ok 1 fences 0/4 changed 0/0 first 0x00000000
+outside 0 r0-0 c0-0 tail 0/0/0 seq 245->246`. The gate arithmetic was the only thing blocking this path.
+
+**But the draw does not retire: `fences 0/4`, `changed 0/0`, extent `r0-0 c0-0`, `tail 0/0/0`.** The pipe
+accepted the submission and never completed it. `changed 0/0` is a second, independent reading: the TOTAL is
+0, not merely the delta, while the framebuffer's own witness on the same surface reports `of 43056` — so
+`drawSurface()` returned an empty result rather than a small one. **The client-quad draw's submission is now
+the question, not the gate.**
+
+**A harness defect caught in the act.** The first version of `b666-verdict.sh` treated `ok 1` as "the draw
+retires" and printed `witness_fired` over a `fences 0/4` line. `ok` is the call's return value; the fences are
+the pipe's own answer. The verdict now requires `fences 4/4` before it will call anything retired, and refuses
+with `witness_fired_no_retire` otherwise. This is the "a success flag is not a completion" rule, and it would
+have entered the record as a result if the fence check had not been written.
+
+**One boot was unread and was not counted.** b666's first attempt (and its replay) produced no presents and no
+reps at all — `b592 M3 armed` fired but no rep did, because the rep loop also requires
+`op2_fb_last_shown_id != 0` and nothing presented. Both boots initialised the display identically
+(`scanout ON`, `AppleCLCD ... client-ui on`), so the vsync callback simply never ran. That boot says nothing
+about the gate, and the verdict refuses on it with `gate_unreachable` rather than reading the absence.
+
+## §7.218 b667/b668 — THE CLIENT-QUAD DRAW WEDGES THE CP, DETERMINISTICALLY
+
+§7.217 left the witness firing into `fences 0/4 changed 0/0 r0-0 c0-0`. Two changes turned that into a
+diagnosis.
+
+**b667 — a success flag that was a lie.** `drawSurface()` memsets its `DrawResult`, and when the control draw
+does not retire it logged `NO SURFACE VERDICT` and then **`return true`**. So `ok 1` beside an all-zero result
+meant "did not crash", not "drew". `op2_fb_client_quad_n` is set from that return value (the b655 repair), so
+the one-shot marked itself DONE on a draw that did nothing. It now returns false. b667's capture reads
+`ok 0` where b666 read `ok 1`, with the same `fences 0/4`.
+
+**b668 — a failed attempt must not eat the geometry.** The latch was cleared unconditionally after the attempt
+("one draw: cleared on both paths"), so the next present found `pending() == 0`, logged NOT ARMED once, and
+there was never a second try — the retry the b655 repair was built around could not happen. The latch now
+survives a failure, **bounded at 3 attempts** so a draw that always wedges cannot become a per-present wedge
+loop (the b560 "flag that never advances" shape). Success still clears immediately.
+
+**Result — `every_attempt_wedged`.** Three attempts, three `fences 0/4`, zero retirements, and each one
+`rbbm 0x00000001 busy HI` parked at `CP_WAIT_FOR_IDLE` with the fence memory still holding its `0xdeadbeef`
+prefill. **The wedge is deterministic, not a transient early-boot state.** The retry machinery is now correct;
+it is the draw that is wrong.
+
+**The cause, read from the source rather than inferred from the symptom.** `gOP2C3Geom` is a SINGLE global
+(`:10138`, default `&kGeom64`) that both submissions read while their packets are built (`:12653`, `:12678`,
+`:12721`, `:12818`, `:12881`). `drawSurface()` points it at `gOP2DrawGeom`, and under `gOP2ClientGeomOn` that
+struct holds the client's **1242x2208**. So the CONTROL draw — whose target is the driver's own 4096-dword
+page — is told to rasterise 1242x2208 fragments at pitch 5120 into a 16 KB buffer. The surface draw should use
+the client's rectangle; the control draw must stay 64x64. One global cannot serve both.
+
+**This also explains why b653 worked and b666 does not.** b653 measured the client quad through the same
+geometry window, but its control draw was not the failing one; the difference since is the ordering of the
+witness against the band's own draws. The lesson is the one already in RULES.md: a reading taken from the
+writer's side of a shared global is not a reading of the reader's intent.
+
+**Next change, and it is structural:** switch `gOP2C3Geom` to `&kGeom64` before the control submission and
+back to `&gOP2DrawGeom` before the surface submission, so each draw is built with its own rectangle. Until
+that is done, every client-quad attempt is a 2.7-million-fragment draw into a 16 KB page.
+
+## §7.219 b669/b670 — THE CLIENT'S QUAD NOW RETIRES
+
+**b669 tested the hypothesis and FALSIFIED it.** §7.218 blamed the shared `gOP2C3Geom`: one global serving
+both submissions, so the control draw was told 1242x2208 while its target is a 16 KB page. The fix was applied
+— `gOP2C3Geom = &kGeom64` before the control `drawInto`, back to `&gOP2DrawGeom` before the surface draw. The
+control line came back **byte-identical**: `fences 0/4 changed 0/4096 first 0xcdcdcdcd`. The rectangle was not
+the cause.
+
+The change is kept, because it is still correct — the control's stride was already its own (b559) and its
+rectangle should be too — but it is recorded here as a fix that did not fix the thing it was written for.
+
+**The timing found it instead.** In b669 all three client-quad attempts sit at lines 8671, 8704 and 8734,
+**within 128 lines of `b663 REINIT -- DONE` at 8543.** Every other control draw in that boot retires 4/4. The
+first draw after a GDSC collapse/restore is the casualty — and the re-init probe was still running on every
+boot, long after b664 had answered the question it exists to ask.
+
+**b670 gates the probe behind `op2reinit=1`,** default off. A diagnostic that has answered its question should
+not keep taking a payment out of every boot, and deleting it would throw away the ability to ask again on a
+later build. The b666/b667/b668/b669/b670 marker lines print the gate state, so a boot says which of them ran.
+
+**Result — `retired_first_attempt`.**
+
+```
+b652 CLIENT QUAD -> surface 2 ok 1 fences 4/4 changed 4096/4096
+                    first 0xff800000 outside 1 r0-63 c0-63 seq 246->248
+```
+
+- **`fences 4/4`** — the draw retires. This is the first time a client draw has completed in this port.
+- **`changed 4096/4096`** — the whole 64x64 window was written, not a corner.
+- **`r0-63 c0-63`** — the extent is the full box.
+- **`outside 1`** — expected: the measurement window is 64x64 and the quad covers the target.
+- **`first 0xff800000`** — page C's texel (0,0), i.e. the boot's latched FS program ran.
+
+**What this closes and what it does not.** The geometry path is now end-to-end: CoreAnimation's own vertex
+data, submitted by the plugin, drawn by the kernel, retiring with a full-window write. What it does *not* show
+is colour, and that is the known remaining gate — the FS program is taken once per boot (b554/b555, confirmed
+by b664), so the fragment stage produces page C's marker whatever the client's shader says. Wallpaper needs
+per-pipeline shaders, and after b664 the only candidate left for that is a second pipe or context.
+
+**Method note.** b669's hypothesis was wrong and is recorded as wrong rather than quietly replaced. The
+falsification cost one boot and was worth it: the identical control line is what redirected the search to
+timing, and timing is what found the real cause.
+
+## §7.220 b671 — THE "LATCHED PER BOOT" PREMISE IS FALSIFIED BY b670's OWN CAPTURE
+
+**The finding, before the experiment.** Re-reading the b670 capture for the wallpaper question turned up two
+facts that were in the log and in no conclusion:
+
+1. `b660 FS PAGE PRIMED at ring start -- prog 2 (ca_uber_fragment_lp0_cp0_fo2), expect 40404040` (line 3243)
+   wrote fo2 into the FS page before the CP was pointed at the ring, and **no draw in that boot ever produced
+   `0x40404040`**. So b660's premise — "the buffer's first load reads this" — is false as written.
+2. A 64x64 surface draw at **16454 us** produced `0xffbf8040 x4096` — fo3's constant, uniformly, all six
+   spatial samples (`b541`'s histogram, line 4904). **A program this port selects DID reach the pipe.**
+
+(2) is the one measured-positive program event in the port, and it sits in the same boot as 11 control draws
+that read `ARM where 99 prog 2` and produced `0xff800000`. Two programs, one boot, same geometry, same target,
+same `draw id`. **"The FS program is taken once, by the boot's first draw" (§7.61-62) is therefore not a
+description of the hardware; it is a description of every experiment that wrote to the page drawPrepare()
+writes.** b554/b555's "the latch is per BOOT, a property of the part" is retracted as an over-generalisation.
+
+**Why the earlier boots could not see it.** b541 wrote the histogram for exactly this question and gated it on
+`gOP2DrawSeen < 10`. The client's quad is draw ~242 (b656 `seq 242->244`, b670 `seq 246->248`), so the one draw
+whose content decides wallpaper has never had a histogram. Every "the client's quad writes one colour" in this
+port is an inference from `first`, not a measurement of the box — the precise defect b541's own comment names.
+
+**b671 — one variable, two values.** The band's own-page mechanism (`op2_band_fs_own()` + `gOP2BandFsDecl`,
+honoured by the bind at `:23864` for ANY submission, not only band draws) is what produced (2). b671 offers it
+to the client's quad with a **different program in each page**, so the dword identifies which page was read:
+
+| page | program | constant |
+|---|---|---|
+| `gOP2ShaderFsVirt` (drawPrepare's, always written) | fo3 `kIr3FsTelltale` | `0xffbf8040` |
+| `gOP2BandFsVirt` (the page the bind now NAMES) | fo2 `kIr3MovQuarter` | `0x40404040` |
+
+Both are set immediately around the client's `drawSurface()` and cleared after it. Putting the same program in
+both pages would have answered nothing — that is the b654/b661 shape, a change to a value the reader may never
+consult; distinct programs make the page itself the measurement.
+
+Readings, all distinct:
+- `0x40404040` — the SP read the page the bind NAMED. **The program is selectable per draw.** Wallpaper needs a
+  real texture-mapping program there, not a second pipe or context.
+- `0xffbf8040` — the SP read drawPrepare's page; the DECLARE decided nothing for this submission. The client's
+  program is already controllable per draw and the fault is only which index `op2_fs_selected_prog()` returns.
+- `0xff800000` — neither. The client's submission is bound by something this boot does not reach, and the fault
+  is local to the client path. **Not** "the latch, as expected" — that reading is what this boot removes.
+
+Also changed: the histogram gate now includes the client's quad (`gOP2ClientQuadW > 0`), bounded at two extra
+lines per boot. Read-only for the GPU — it changes what the log says, not what the GPU does.
+
+**Verdict harness:** `tools/b671-verdict.sh` — `wrong_image` / `no_attempt` / `no_retire` / `no_histogram` /
+`own_page` / `page_a` / `neither` / `unexpected`. It refuses unless the capture is closed and requires
+`fences 4/4` before reading any dword, and it reports the top bucket's COUNT as well as its value: a partially
+covered box is not a whole-box result.
+
+## §7.221 b671 — RESULT `own_page`: THE FRAGMENT PROGRAM IS SELECTABLE PER DRAW
+
+**The result.** The client's quad, on its first attempt:
+
+```
+b652 CLIENT QUAD -> surface 2 ok 1 fences 4/4 changed 4096/4096 first 0x40404040
+                    outside 1 r0-63 c0-63 seq 246->248
+surface histogram: 1 distinct in 4096 changed dwords -- 0x40404040 x4096
+                   r0 0x40404040 0x40404040 0x40404040 rm 0x40404040 0x40404040 0x40404040
+control histogram: 1 distinct in 4096 changed dwords -- 0x40404040 x4096
+```
+
+`0x40404040` is **fo2 `kIr3MovQuarter`**, the program b671 wrote into the band's private page and named through
+`gOP2BandFsDecl`. It is **not** `0xffbf8040`, fo3's constant, which is the program `drawPrepare()` wrote into
+`gOP2ShaderFsVirt` for this same draw.
+
+**The confound, and why it is excluded.** If `gOP2FsForceProg = 3` had not taken effect, `drawPrepare()` would
+have written fo2 into page A as well (the per-arm sweep leaves `gOP2FsProg = 2`), both pages would have held
+`0x40404040`, and the dword would have proved nothing. The control line immediately before the quad settles it:
+
+```
+control into the driver's own page 0x91bc2000: fences 4/4 changed 4096/4096
+        outside 0 first 0x40404040 (prefill 0xcdcdcdcd) ARM where 99 prog 3 banddecl 1
+```
+
+`prog 3` is `op2_fs_selected_prog()`'s own answer, printed by the same draw that produced `0x40404040`. **The two
+pages held different programs and the SP read the one the bind named.**
+
+**What this closes.**
+- **§7.61-62 is retracted.** "The FS program is taken once, by the boot's first draw" is not a property of the
+  MSM8916 SP. It describes every experiment up to b670, all of which wrote only the page `drawPrepare()` writes
+  and never named a different address in the same submission.
+- **b554/b555's "the latch is per BOOT, a property of the part" is retracted** as an over-generalisation of the
+  same set of experiments.
+- **"A second pipe or context" is no longer required for wallpaper.** b663 eliminated a re-init; b671 shows the
+  address named in the bind is the lever, and it is per draw.
+
+**What it does NOT close.** The box is uniform: `1 distinct`, all six spatial samples identical. A uniform
+`0x40404040` is fo2's whole output — a `mov` immediate — so this boot says the program is selectable, not that a
+sampling program varies across the quad. Wallpaper still needs (a) a texture-mapping program in the named page,
+(b) the client's surface as its `mip[0]`, and (c) a **RAMP** in the histogram, which is the reading that has never
+been taken. The band's own draws in this same boot still show both behaviours (`0xffbf8040 x4096` once,
+`0xff800000 x4096` 171 times), so the sweep is still writing its own page for its own arms — unchanged and
+correct.
+
+**Method note.** Two boots' worth of "the program is latched" collapsed because a capture already on disk
+contradicted it: b670's own log has `0xffbf8040 x4096` at 16454 us beside `0xff800000` at 20073 us, same
+`draw id`, same geometry, same target. The prior conclusion was not re-tested because it had been reached by
+inference from `first` — the exact defect b541's histogram was written to remove, and then gated off for the one
+draw that mattered.
