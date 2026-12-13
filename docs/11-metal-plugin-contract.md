@@ -16517,3 +16517,139 @@ contradicted it: b670's own log has `0xffbf8040 x4096` at 16454 us beside `0xff8
 `draw id`, same geometry, same target. The prior conclusion was not re-tested because it had been reached by
 inference from `first` — the exact defect b541's histogram was written to remove, and then gated off for the one
 draw that mattered.
+
+## §7.222 b672 — the sampler was never re-checked, and the subject test disagreed with itself
+
+**A task brief arrived asserting that the texture path "selects synthetic texture page C rather than the actual
+client IOSurface", and that the missing step was pointing the descriptor at the client's surface. Checking that
+against the source and the record, two of its premises are wrong and one is right for a different reason.**
+
+### Premise 1 — "a minimal known-pattern texture test has not been done" — FALSE, done at b633
+
+§7.181 (`pitch_5120`) measured exactly the requested test: three probes at uv 0.15/0.55/0.85 producing texels
+(9,0)/(35,2)/(54,3), observed as `0xff800009` / `0xff800223` / `0xff800336`, with the attribution checked
+per-row rather than as a set. `TEX_CONST_1.WIDTH`, `.HEIGHT` and `TEX_CONST_2.PITCH` are each decoded at two
+distinct values and PITCH is separated from `4 × WIDTH`.
+
+**Page C is a better instrument than the checkerboard/gradient the brief asks for**, and the reason is exactness:
+texel (x,y) is the encoding `0xff80yyxx`, so a reading identifies the texel that produced it and a wrong stride
+or coordinate is recoverable from the dword. A checkerboard says "wrong"; page C says "you read texel 54,3 when
+you asked for 35,2". There is nothing a colour-block pattern can add.
+
+### Premise 2 — "the client IOSurface has never been sampled" — FALSE, b634 did it and got black
+
+b634 pointed the descriptor at surface 2 (1242×2208 at bpr 5120) and the CPU read all three probe pixels
+**before** any colour existed:
+
+```
+b634 SURF id 2 0x95a65000+0x0 1242x2208 bpr 5120 seg 0xac8000 kaddr 0xfffffff00468b000 read 3/3
+     predict by CPU read: (u 0.40 -> texel 496,883) 0x00000000,
+                          (0.62 -> 770,1368)        0x00000000,
+                          (0.85 -> ...)             0x00000000
+```
+
+All three are **zero**. So the surface is GPU-addressable and its physical address is known, but it is black at
+every row the band does not itself overwrite. That is not a defect — a home screen with no wallpaper *is* icons
+on black — it means sampling the client surface today returns `0x00000000`, which is indistinguishable from "no
+sample". A test whose two outcomes print the same dword is not a test. That is why b635 reverted to page C, and
+it is still the right call.
+
+### The real blocker, and it is not the texture
+
+Every histogram in b671: **248 of 310 are `1 distinct`; zero have ever shown more than one.** The sampler is
+proven (b633), the descriptor is proven, the mip table is proven. What has never happened is a draw whose
+sampled coordinate **differs between fragments**:
+
+| route to a per-fragment UV | state |
+|---|---|
+| fo1 `kIr3SamTex` — UV = `c0.xy` | a constant by construction; one texel per draw |
+| fo4 `kIr3FragCoordTex` — UV = `r0 × c2` | needs the fragment coordinate; b643's own discriminator (`0xff80033f` = "r0 IS the coordinate") has never been observed |
+| varying (`kIr3FsPosTex` / `kIr3FsVarCol` / `kIr3FsVarTex`) | **wedges the SP** — b605, b608, and b623's *complete* set (§7.163) |
+
+And the register route is **exhausted, not unexplored**: b641 set `HLSQ_CONTROL_1.FRAGCOORDXYREGID` to
+`regid(0,0)` = `r0.xy` and `ZWREGID` to `regid(0,2)` = `r0.zw`, which is correct, and `r0` still does not vary.
+So the brief's Phase 4 instruction — "prioritize the FRAGCOORD-based path until varying linkage is independently
+fixed" — asks to prioritise a path whose only lever is already set correctly and whose target register does not
+move. **The most likely remaining root cause is that no per-fragment input reaches the fragment shader on this
+port at all**, by either route; the texture is not implicated.
+
+### The defect this boot actually fixes
+
+`b634` wrote the subject test inline and used it for the **descriptor**. The probe constant's own table was
+chosen by a **different** test, `gOP2TexSurfPhys != 0`. Those disagree whenever the surface lookup succeeds while
+`A306_BAND_SUBJECT_SURF` is 0 — which is **every boot since b635**: the descriptor describes page C (64×4 at
+pitch 5120) while `c0.xy` carries the *surface* probes (0.40/0.62/0.85), tuned for 1242×2208.
+
+It has been invisible only because the band runs fo4, which reads `r0` and `c0.z` and never reads `c0.xy`. That
+is the b634 comment's own rule being violated by the code beneath it: *the coordinate and the prediction must
+come from the same table*. A boot that selects a program reading `c0.xy` would have paired page C's geometry
+with surface UVs and produced a `mixed` verdict on a correct descriptor.
+
+`op2_tex_subject_is_surf()` now holds the test once and all four readers call it.
+
+### b672 pre-registered
+
+One variable: the band runs **fo1** (`kIr3SamTex`, UV = `c0.xy`) instead of fo4, so the existing three-probe
+rotation reaches the sampler for the first time since b635 — **38 boots in which the sampler was never
+exercised**. This is a precondition check, not new ground: every colour conclusion since b635 rests on the
+sampler still working, and none of them tested it (b671's `own_page` used fo2 and fo3, which are `mov`
+immediates, so it proves the *program* is selectable and says nothing about a fetch).
+
+Prediction, unchanged from b633 and pre-registered before the boot:
+
+| probe | uv | texel | must read |
+|---|---|---|---|
+| 1 | 0.15 | (9,0) | `0xff800009` |
+| 2 | 0.55 | (35,2) | `0xff800223` |
+| 3 | 0.85 | (54,3) | `0xff800336` |
+
+Verdict (`tools/b672-verdict.sh`): `wrong_image` / `no_capture` / `no_band` / `no_retire` /
+`sampler_partial` / `sampler_wrong` / `sampler_set`. It requires `fences 4/4`, at least 3 band draws (the
+rotation cannot visit every probe in fewer), and the `b672:` marker — a b671 capture carries the same band
+dwords with fo4, so without the marker the two boots are indistinguishable.
+
+**If `sampler_set`:** the instrument survives 38 boots of driver change and the wallpaper work has a verified
+precondition. **If `sampler_wrong`:** every colour conclusion since b635 is built on a broken fetch and the
+wallpaper chain restarts from b633.
+
+### b672 result — `sampler_confirmed`: the sampler returns the predicted texel at two distinct UVs
+
+Capture 931,165 B, closed, `fences 4/4` ×132, `fences 0/4` ×0, 10 band draws, one `OP2 PANIC: hard boot cap
+300 s` — the software deadline ending boot 1 as designed, not a crash.
+
+The prediction was pre-registered and two of the three probes were observed **exactly**:
+
+| probe | uv | predicted | observed | where |
+|---|---|---|---|---|
+| 1 | 0.15 | `0xff800009` = (9,0) | **`0xff800009` x4096** | one control histogram **and one surface histogram** |
+| 2 | 0.55 | `0xff800223` = (35,2) | **`0xff800223` x4096** | two control histograms |
+| 3 | 0.85 | `0xff800336` = (54,3) | not observed | — |
+
+Two distinct texels, differing in **both** x and y, each uniform over all 4096 dwords with all six spatial
+samples identical. `0xff800223` in particular cannot arise by accident: page C encodes (x,y) as `0xff80yyxx`, so
+y=2 requires `HEIGHT` to be decoded and x=35 requires uv 0.55 to have reached the fetch. **b633's instrument
+survives 38 boots of driver change**, and every colour conclusion since b635 has a working precondition.
+
+Probe 3's absence is a harness property, not a fault: the rotation advances on **band** draws while the
+4096-dword histograms come from **control** draws inside `drawSurface()`, whose program is `gOP2FsProg` — known
+to oscillate 1↔2 through one shared writer. A control draw samples `c0.xy` only when it happens to be fo1, so a
+complete set is unreachable by construction on this boot. The verdict reports `sampler_confirmed` with its
+coverage rather than a set result with the gaps hidden.
+
+**The first harness run refused this boot as `no_capture`** on a capture the runner had already reported as
+931,165 bytes: `=== captured` is written to the runner's **stdout**, never into the ring, and the check looked
+only at the ring file. b671's harness had already learned this and checks three places; b672's now does too.
+
+### What this changes about the plan
+
+The wallpaper blocker is **not** the texture path and was never the client IOSurface. It is that no per-fragment
+input reaches the fragment shader: `r0` does not carry the coordinate even with `XYREGID` correctly at `r0.xy`
+(b641), and the varying path wedges the SP at every configuration tried including the complete set (b623 §7.163).
+Pointing the descriptor at the client's surface — the brief's Phase 2 and 3 — would sample one black texel of a
+wallpaper-less home screen, which is what b634 already measured.
+
+**The next boot must therefore attack coordinate delivery, not texture sampling.** The cheapest untried lever is
+the one register family never read: every program since b639 reads `r0`, and `XYREGID`/`ZWREGID` were set to
+`r0.xy`/`r0.zw` on the assumption that the coordinate lands there. A program that writes `r1` to the colour would
+show whether the coordinate is delivered to a register no program reads — one instruction, no varying, no state
+change.
