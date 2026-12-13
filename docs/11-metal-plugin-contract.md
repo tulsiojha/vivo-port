@@ -16653,3 +16653,117 @@ the one register family never read: every program since b639 reads `r0`, and `XY
 `r0.xy`/`r0.zw` on the assumption that the coordinate lands there. A program that writes `r1` to the colour would
 show whether the coordinate is delivered to a register no program reads — one instruction, no varying, no state
 change.
+
+## §7.223 b673 — the r1 proposal was circular; the instrument that replaces it is a register scan
+
+§7.222 closed with a proposal: "a program that writes `r1` to the colour would show whether the coordinate is
+delivered to a register no program reads — one instruction." **That proposal is withdrawn, and the reason
+matters more than the retraction.**
+
+`r1` is `kIr3FragCoordTex`'s own `mul` destination (`mul r1.x, r0.x, c0.z`). A program that reads `r1` after
+writing it measures its own previous instruction, not the input state. The proposal also shared the defect it
+was meant to fix: b639 solved `r0 ≈ (1.0, 1.0..1.5)` through a **sampler**, and a sampler returns one texel, so
+`floor(u·W)` cannot separate "the register holds the coordinate" from "the register holds a constant". b643 then
+moved the multiplier to `c0.zw`, which changed the scale and not the quantiser — so the "`r0` does not vary"
+conclusion of §7.163-7.175 rests on a **quantised** instrument, and no rearrangement of that instrument can
+repair it.
+
+**The instrument is the output, not a fetch.** b673 adds `kIr3RegScan` (fo5), which reads `r1.x`, `r2.x`, `r3.x`
+and writes them straight to the colour, scaled by `c0.x` = 1/1242, with `mov r0.w, 1.00` as the last
+instruction. No sampler, no texel, no floor: the value in the register *is* the byte in the dword.
+
+The channel map is measured, not assumed (b542, b598, `kFsConst`'s own comment): the FS output reaches the dword
+as `r0.x → B`, `r0.y → G`, `r0.z → R`, `r0.w → A` — which is why `kFsConst` (0.25, 0.5, 0.75, 1.0) reads back
+`0xffbf8040`. So the three probes land in **three different bytes**, and the dword's nonzero-byte pattern names
+the register with no decoding:
+
+| dword | reading |
+| --- | --- |
+| `0xff000000` | `r1.x = r2.x = r3.x = 0` — the coordinate is in none of them |
+| `0xff0000xx` | `r1.x` live (B byte); a sweeping `xx` is the coordinate |
+| `0xff00xx00` | `r2.x` live (G byte) |
+| `0xffxx0000` | `r3.x` live (R byte) |
+| `0xff000034` | that register is exactly 1.0 — a default-filled register |
+| A ≠ `0xff` | this program did not execute; the page or the bind is wrong |
+
+`A = 0xff` is the program-identity witness, and `0xff000000` appears in no other table entry (fo0 `0xffffffff`,
+fo2 `0x40404040`, fo3 `0xffbf8040`, fo1/fo4 page-C texels `0xff800yyxx`), so "the program ran and every probed
+register is zero" is a different dword from "the program did not run".
+
+**Every dword is a measured instruction with at most two fields moved.** The base is `mul.f32 r1.x, r0.x, c0.z`
+= `0x10120000 0x40C00004` (b643); the moved fields are SRC1 (bits 0:15 — `r1.x` 0x0004, `r2.x` 0x0008,
+`r3.x` 0x000c, the same `reg*4 + comp` encoding `mov.f32f32 r0.x, r1.x` uses) and DST (low byte of dword 2 —
+`r0.x` 0x00, `r0.y` 0x01, `r0.z` 0x02). SRC2 stays `0x1010`, which b639 **measured** to wrap onto
+`kFsConst[0]` = `0x3a5310e7` = 1/1242 — the wrap is the route to the dword this program wants, not an obstacle.
+Five instructions, ten dwords: `A306_INSTRLEN` unchanged, the shape §7.149 says the panics in this area are
+about.
+
+**The precondition the verdict enforces.** A uniform reading is evidence only if the readback box is wider than
+one dword; a 1×1 box makes every program look uniform. The harness refuses `box_too_small` rather than
+interpreting it.
+
+**What a negative would mean, and why it is worth a boot.** If all three probed registers read zero, then with
+b639's `r0 ≈ 1.0` the fragment coordinate is in **no GPR at all**. That is a far stronger negative than "`r0`
+does not vary": it moves the fault from the *register id* to the *generation* of the coordinate, i.e. to
+`RB_RENDER_CONTROL.COORD_MASK` and the rasteriser, which is a different part of the pipe with different
+levers.
+
+Harness: `tools/b673-verdict.sh`, pre-registered before the flash and validated against a 13-log synthetic
+coverage set — which caught two defects in the harness itself (`-le 1` classified "no histograms" as a
+too-small box; `sed 's/ distinct//'` left a non-numeric string so a 13-distinct ramp would have reported as
+`r1_constant`). Both are fixed; a real boot would have hidden the second behind a plausible answer.
+
+**Status: built, images made (`out/vivo-xnu-b1.img`, `-b2.img`, cmdline 258 B), not yet flashed** — the device
+was running XNU and not in fastboot, and this project never power-cycles the operator's phone.
+
+## §7.224 b673/b674 — RESULT: the fragment coordinate is in NO probed GPR
+
+**b673 refused itself, correctly.** Its band ran fo5, the page provably held it (`b637 PAGE 0x91b36000 prog 5
+first 0x10100004 0x40c00000 prev 0x00000000 0x20244004`), COORD_MASK was 15 on the band's own stream
+(`b637 RBRC 0x0003c260 coord 15 w 1242`), the draws retired `fences 4/4`, and b672's four probe-texel
+histograms went **4 → 0** — so the sampler really did leave the band's program. But the output was
+`0xff800000`, and that dword is two things at once: page C's texel (0,0), and fo5's own output when
+`r3.x` is 621..626 (`R = r3.x/1242`; `0x80/255 × 1242 = 623`). **`R = 0x80` is exactly `A306_TEX_C_MARK`** —
+the marker collided with the subject's own encoding, which is a design error in the instrument, not a property
+of the part. `tools/b673-verdict.sh` returned `ambiguous_marker` and did not pick the flattering reading.
+
+**b674 resolved it with one field.** `mov r0.w, 1.00` → `mov r0.w, 0.25`, so `A = 0x40`, the one byte page C
+cannot forge (every page C texel is `0xff80yyxx`). Everything else is fo5's dword for dword. First run
+(`b674a`) captured only 260 KB with `b592 M3 armed` absent, 8 draws and **0 histograms** — a short boot, not a
+regression; the tail showed `lsd`/`mstreamd` SIGSEGV, the known rising userspace failure. The re-run (`b674b`)
+booted fully: 940,125 B, 253 draws, 310 histograms, `b592` armed, `fences 4/4`.
+
+**THE MEASUREMENT.** Four histograms read `0x40800000`, `1 distinct in 4096 changed dwords`, both from
+`control` and `surface` draws:
+
+```
+A = 0x40   fo6 executed -- page C cannot produce this byte
+R = 0x80   r0.z = r3.x / 1242 = 0.502  ->  r3.x = 621..626, CONSTANT
+G = 0x00   r0.y = r2.x / 1242 = 0.00   ->  r2.x < 0.5
+B = 0x00   r0.x = r1.x / 1242 = 0.00   ->  r1.x < 0.5
+```
+
+**So: `r1.x` and `r2.x` are ZERO, `r3.x` holds a constant near 623, and there is no ramp anywhere.**
+`tools/b674-verdict.sh` → `R3_constant`.
+
+**What that closes and what it opens.** With b639's `r0 ≈ (1.0, 1.0..1.5)` from two independent scales, the
+fragment coordinate is now measured to be in **no probed GPR**: not `r0` (b639), not `r1`, `r2`, `r3` (b674).
+That is a far stronger statement than "`r0` does not vary", and it **moves the fault off the register id and
+onto the coordinate's GENERATION**. The register id is not the lever: `HLSQ_CONTROL_1` reports `XY 0->r0.x
+ZW 2->r0.z LANDED` (b640) and `COORD_MASK` is 15 on the band's own stream. All three of fd3's conditions are
+in place and the coordinate still is not in the register file, so the remaining candidates are the
+rasteriser's coordinate path itself and the a306-vs-a3xx difference from the fd3 reference.
+
+`r3.x ≈ 623` is worth a line because it is suspiciously `1242/2`: it is a live, constant register in the FS
+register file that no program in this series writes. It is recorded as an observation, not an explanation.
+
+**Harness defects this round cost, and were caught before being believed:**
+- b673's classifier swept `0xff800000` into FOREIGN and printed `program_not_run` — a criterion firing on the
+  normal path. Now `ambiguous_marker`.
+- b674's `A = 0x40` is also fo2's alpha (`0x40404040`), so fo2 passed the identity test and produced a
+  spurious `multi_register`. fo2 is now excluded by value. **`A = 0x40` is unique only among the dwords this
+  program can produce, not globally** — the lesson is that a marker must be checked against every other
+  program's output, not just against the subject.
+- `-le 1` classified "no histograms" as a too-small box; `sed 's/ distinct//'` left `"histogram: 13"` so a
+  13-distinct ramp would have reported `R3_constant`. Both were caught by the synthetic coverage set, not by a
+  boot.
