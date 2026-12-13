@@ -16880,3 +16880,68 @@ where it correctly returns `mask_inert`.
 file has now been excluded four ways (`r0` by b639, `r1`–`r3` by b674) and the mask has been shown to change
 nothing observable. The next experiment has to attack **primitive setup** — PA/SU/GRAS — or find the enable in
 `HLSQ` that fd3 sets and this driver does not.
+
+## §7.226 b676 — source analysis: the coordinate that arrives is the TARGET'S CENTRE
+
+**Why there is no boot in this section.** Part 7 of the brief requires source-level analysis before the next
+device change. This one produced a result without touching the phone, and it changes what b676 should be. Every
+claim below is either quoted from a file in this repo or from a capture already on disk; the one hypothesis is
+labelled as a hypothesis.
+
+**THE REGISTER DATABASE IS EXHAUSTED.** `grep -i coord ref/mesa-22.3.6/a3xx.xml` returns **four** fields and no
+more: `GRAS_CL_CLIP_CNTL.ZCOORD` (bit 23), `.WCOORD` (24), `RB_RENDER_CONTROL.COORD_MASK` (14:17), and
+`UNNORM_COORDS` (31, a texture flag, `a3xx.xml:1677`). There is **no fourth control for fragment x/y**. Three
+consequences:
+
+- §7.225's "find the enable in `HLSQ`" branch is closed *by the reference itself*. `HLSQ_CONTROL_1`
+  (`a3xx.xml:1116-1121`) carries `FRAGCOORDXYREGID` (16:23) and `FRAGCOORDZWREGID` (24:31) and nothing else
+  coordinate-related; `HLSQ_FS_CONTROL` (0x2205) is `CONSTLENGTH | CONSTSTARTOFFSET | INSTRLENGTH` only
+  (`a3xx.xml:1090-1094`), with **no fragcoord bit**. There is no hidden enable to find.
+- **b654's change could never have delivered x or y.** `a3xx.xml:794` annotates ZCOORD as *"set when
+  gl_FragCoord.**z** is enabled in frag shader"*. ZCOORD and WCOORD gate **z and w**. The band sets both; x and
+  y are not theirs to gate. b654 was a correct and necessary completion of fd3's three registers, and it was
+  never going to produce an x.
+- `COORD_MASK` is the only other candidate, and b675 showed it inert.
+
+**THE NUMBER 623 IS NOT A COORDINATE, AND "HALF OF 1242" IS THE INSTRUMENT.** b674 read `0x40800000`, i.e.
+`R = 0x80`, i.e. `r0.z ≈ 0.5` from `mul r0.z, r3.x, c0.x`. Three facts that were recorded separately now
+combine:
+
+| fact | source |
+|---|---|
+| the band's target is **1242x256**, the readback window is `box` 64 | capture: `b623 band 1242x512`, `b674 BAND 1242x256`, `box 64` |
+| the quad is built spanning `(0,0)..(w,h)` with `w = gOP2M3BandW` | `op2_c3_vb_tri` calls at `:7186-7187` |
+| the FS scale constant is `1/w`, **derived from that same width** | `:7191`, `const float w = (float)gOP2M3BandW` |
+
+So `r0.z = r3.x / 1242`, and `R = 0x80` means `r3.x = 621 = w/2` — **the centre of the band's own render
+target**, not the centre of the 64-px readback window. And `1 distinct in 4096` says every fragment in that
+window reports the *same* value. A per-fragment coordinate inside a 64-px window cannot do that.
+
+**INTERPRETATION (measured, not hypothesised).** The value the fragment program receives is constant across the
+primitive and equals the **centre of the render target**. It is a per-primitive position being handed to a
+per-fragment stage. That is why no probe of `r0`–`r3` ever found a ramp: there was never a ramp to find, and
+`r3.x ≈ 623` was never evidence about the coordinate's *routing* — it is evidence about its *content*.
+
+**A second instrument defect, recorded so it is not repeated.** Because the probe divides by the band width
+(1242) while the readback window is 64 px wide, a genuine per-fragment x inside that window would map to
+`R = 0..12` — at most 13 of 256 levels. That is not why the current reading is `1 distinct` (13 distinct would
+still be 13), but any future coordinate probe must scale by the **readback window**, not the band width.
+
+**HYPOTHESIS (not measured, and the reason b676 exists).** The band's draws run with `VP_XFORM_DISABLE` and
+`PERSP_DIVISION_DISABLE` **set**. `A306_D4_CLIP_COORD` is `0x01bb0000`, which contains `0x003b0000` = bits
+16, 17, 19, **20, 21**, and the capture confirms the stream carries it: `b654 GRAS_CL_CLIP_CNTL 0x01bb0000`.
+fd3 never does this — it writes a real viewport (`fd3_emit.c:665-671`) and lets the transform run, and its
+`GRAS_CL_CLIP_CNTL` carries no `VP_XFORM_DISABLE` (`fd3_emit.c:570-582`). The bypass is what lets this driver's
+vertex shader write **window** coordinates directly, which is why geometry works. It is plausibly also what
+leaves the rasteriser with no per-fragment window position to report, in which case the centre is what is left.
+
+**b676, as designed.** One conceptual change — give the band a real viewport transform instead of the bypass:
+
+1. per-draw clip value `0x01bb0000` → `0x018b0000` (clear bits 20/21 only; ZCOORD|WCOORD and the rest stay);
+2. `GRAS_CL_VPORT` (`0x2048`) → `XSCALE w/2, XOFFSET w/2, YSCALE -h/2, YOFFSET h/2, Z 0/1`;
+3. build the quad in NDC `(-1,-1)..(1,1)` instead of `(0,0)..(w,h)`.
+
+Pass criteria, **in this order**, because geometry is the closed stage and must not be traded for a coordinate:
+`fences 4/4`; then `changed 4096/4096` with the same box; only then the histogram. If geometry survives and the
+histogram still reads `1 distinct`, the bypass is **exonerated** and the a306-vs-a3xx divergence becomes the only
+remaining explanation — which is a result, not a failure.

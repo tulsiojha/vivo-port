@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b674 (2026-12-13)
+## Current status — consolidated, through b675 and §7.226 (2026-12-13)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -26,6 +26,7 @@ approaches that failed.
 | 6 | Synthetic texture, constant UV | **verified** | b672 | `0xff800009` / `0xff800223` exact, `4096/4096` uniform |
 | 7 | Per-fragment coordinate delivery | **NEGATIVE** | b673 / b674 | `0x40800000`, `1 distinct in 4096`; `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` |
 | 7a | `COORD_MASK` as the enable | **NEGATIVE** | b675 | mask SET and CLEARED in one boot: fo6's dword identical (×2 each), `mask_inert` |
+| 7b | *Where* the coordinate goes | **NEGATIVE (source analysis, no boot)** | §7.226 | register DB has no 4th control; the delivered value is the **target centre** `w/2` |
 | 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
 | 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
@@ -42,9 +43,26 @@ set and neither produces a coordinate.
 
 That is a real narrowing, and it retires an assumption rather than a mechanism:
 **"`COORD_MASK` is the enable" has never been evidence of anything**, because
-every boot that ever ran had it on. The enable — if there is one — must be found
-in `HLSQ`, in **PA/SU primitive setup**, or in the a306 divergence from fd3.
-That is the b676 target, and it is *not* another register probe.
+every boot that ever ran had it on.
+
+**§7.226 (source analysis, no boot) then closed the other two branches and
+found what the coordinate actually is.** `a3xx.xml` contains exactly four
+`coord` fields and **no fourth control** for fragment x/y; `HLSQ_FS_CONTROL` has
+no fragcoord bit; and `ZCOORD`/`WCOORD` are annotated as gating **z and w** only
+— so b654 could never have produced an x. More importantly, the band's FS scale
+is `1/w` with `w = gOP2M3BandW = 1242`, so `R = 0x80` means `r3.x = 621 = w/2`:
+the **centre of the band's render target**, constant across all 4096 fragments.
+The value handed to the fragment stage is a **per-primitive position**, not a
+per-fragment one. There was never a ramp to find.
+
+The remaining hypothesis is that the bypass in the band's own clip value —
+`0x01bb0000`, which carries `VP_XFORM_DISABLE | PERSP_DIVISION_DISABLE`, logged
+in every capture — leaves the rasteriser with no per-fragment window position to
+report. fd3 never disables that transform. **b676 tests exactly that, and nothing
+else**: a real viewport, NDC vertices, bits 20/21 cleared. Geometry is checked
+first (`changed 4096/4096`) because it is the closed stage; the histogram is only
+read after geometry survives. If it still reads one distinct value, the bypass is
+exonerated and the a306-vs-a3xx divergence is the only explanation left.
 
 **Distinctions this document has had to enforce repeatedly**, because each was
 worth several boots:
