@@ -1,5 +1,37 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
+> ## Latest status (through b674, 2026-12-13)
+>
+> **This file is the forensic record. It is not the roadmap.** For the current
+> roadmap and the consolidated stage table, read
+> [`08-gpu-plan.md`](08-gpu-plan.md) first.
+>
+> Nothing here is deleted when it is superseded. A retracted conclusion is kept
+> with its retraction attached, because the reason a plausible reading was wrong
+> is usually more useful than the reading that replaced it.
+>
+> **Where the GPU work stands:**
+>
+> | stage | state | evidence |
+> |---|---|---|
+> | hardware init, firmware load, ring, fences | verified | early bring-up, Stage B |
+> | controlled 64 × 64 draw | verified | §7.219, b670 |
+> | fragment program selectable per draw | verified | §7.221, b671 |
+> | synthetic texture, constant UV | verified | §7.222, b672 |
+> | per-fragment coordinate | **negative** | §7.223–§7.224, b673 / b674 |
+> | per-fragment varying (`ldlv`) | not achieved | §7.166–§7.175 |
+> | wallpaper, CoreAnimation, Metal apps | not implemented | — |
+>
+> **The live conclusion:** the fragment coordinate is in **no probed GPR**.
+> `r0 ≈ 1.0` (b639), and `r1`, `r2`, `r3` read zero / constant (b674). With
+> `COORD_MASK` = 15 on the band's own stream and `HLSQ_CONTROL_1` reporting its
+> register ids landed, the fault is the coordinate's **generation**, not the
+> register id. b675 attacks that.
+>
+> **Two section numbers are cited by the rest of the repository:** §7 is the
+> evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
+> b671–b674 results. Section numbers are stable — do not renumber to tidy up.
+
 Everything below was read out of `out/ios12-root/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64`
 with `tools/dsc_dis.py` and the class walker in this note. No part of it is
 inferred from Apple documentation, from another device, or from a macOS build.
@@ -16767,3 +16799,40 @@ register file that no program in this series writes. It is recorded as an observ
 - `-le 1` classified "no histograms" as a too-small box; `sed 's/ distinct//'` left `"histogram: 13"` so a
   13-distinct ramp would have reported `R3_constant`. Both were caught by the synthetic coverage set, not by a
   boot.
+
+### §7.224a b672–b674: measurement, interpretation, hypothesis — kept apart
+
+Three kinds of statement are made in this area and they must not be conflated.
+
+**MEASURED (b674b, 940,125 B capture, one full boot):**
+253 draws, 310 histograms, `fences 4/4` on every judged control draw, four
+histograms reading `0x40800000` with `1 distinct in 4096 changed dwords`, and
+`b592 M3 armed` present. Decoded through the measured channel map (`r0.x → B`,
+`r0.y → G`, `r0.z → R`, `r0.w → A`): `A = 0x40` (the program's own marker,
+unforgeable by page C), `R = 0x80` → `r3.x / 1242 = 0.502`, `G = B = 0x00` →
+`r2.x < 0.5` and `r1.x < 0.5`. `r3.x` is therefore 621..626 and **constant**.
+
+**MEASURED (b672):** with fo1 (constant UV) the band produced `0xff800009`
+(UV 0.15 → texel 9,0) and `0xff800223` (UV 0.55 → texel 35,2) exactly,
+`4096/4096` uniform each, `fences 4/4` ×132. Page C's texel `(x,y)` is
+`0xff80yyxx`, so a reading is exact and a wrong coordinate is recoverable from
+the dword itself.
+
+**INTERPRETATION (follows from the measurements, not beyond them):** the
+texture-fetch path works when the UV is a constant. Per-fragment coordinate
+values were **not found in the examined registers** — `r0` (b639), `r1`, `r2`,
+`r3` (b674). No ramp has ever been observed in any histogram.
+
+**HYPOTHESIS (unproven, and labelled as such):** the coordinate is not being
+*generated* into the register file. `COORD_MASK` is 15 on the band's own stream
+and `HLSQ_CONTROL_1` reports `XY 0->r0.x ZW 2->r0.z LANDED`, so the two
+configuration levers this driver knows about are already set. The remaining
+candidates are the rasteriser's coordinate path itself and an a306-vs-a3xx
+divergence from the fd3 reference.
+
+**WHAT IS NOT CLAIMED.** The rasteriser is not "broken". Draws retire, coverage
+is correct (`changed 4096/4096` over the 64 × 64 box), and fragments are shaded —
+a constant colour is produced by every program. What is absent is the
+coordinate's arrival in a readable register, which is a much narrower statement
+than a dead pipeline, and b675 is designed to narrow it further rather than to
+confirm it.

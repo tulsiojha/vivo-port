@@ -10,6 +10,52 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
+## Current status — consolidated, through b674 (2026-12-13)
+
+**This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
+this section is the historical record and is kept deliberately, including the
+approaches that failed.
+
+| # | stage | state | experiment | how it was verified |
+|---|---|---|---|---|
+| 1 | Hardware init (GDSC, GCC clocks, identification) | **verified** | early bring-up | id/revision registers readable |
+| 2 | `a300_pm4` + `a300_pfp` firmware | **verified** | Stage B | micro-engine RAM read back word-for-word |
+| 3 | Ring + CP submission + fences | **verified** | ring bring-up | `fences 4/4`, tail packets returned |
+| 4 | Controlled 64 × 64 draw | **verified** | b670 | `ok 1 fences 4/4 changed 4096/4096` |
+| 5 | Fragment program selectable per draw | **verified** | b671 | client quad ran the program in the page its **bind named** |
+| 6 | Synthetic texture, constant UV | **verified** | b672 | `0xff800009` / `0xff800223` exact, `4096/4096` uniform |
+| 7 | Per-fragment coordinate delivery | **NEGATIVE** | b673 / b674 | `0x40800000`, `1 distinct in 4096`; `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` |
+| 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
+| 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
+| 10 | Wallpaper on the GPU | **not implemented** | — | — |
+| 11 | CoreAnimation GPU composition | **not implemented** | — | — |
+| 12 | General Metal app compatibility | **not established** | — | — |
+
+**The one thing to carry forward from b674.** The fragment coordinate is in **no
+probed GPR**: `r0 ≈ 1.0` (b639, from two independent UV scales), and `r1`, `r2`,
+`r3` measured directly (b674). `COORD_MASK` is 15 on the band's own stream
+(`b637 RBRC 0x0003c260 coord 15`) and `HLSQ_CONTROL_1` reports `XY 0->r0.x
+ZW 2->r0.z LANDED` (b640), so **all three of fd3's conditions hold and the
+coordinate still never reaches the register file.** That moves the fault off the
+*register id* and onto the coordinate's **generation** — the rasteriser's
+coordinate path, and the a306-vs-a3xx divergence from the fd3 reference. That is
+the b675 target.
+
+**Distinctions this document has had to enforce repeatedly**, because each was
+worth several boots:
+
+- Constant-UV texture sampling working says nothing about per-fragment
+  coordinates. Stage 6 and stage 7 are independent.
+- A program being *present in a page* is not a program *executing*. b671 settled
+  that the page a draw's **bind names** is what runs.
+- `ok 1` is the call's return value; **the fences are the pipe's answer**. A
+  verdict must require `fences 4/4`.
+- A uniform `1 distinct` reading is not a failure and not a success — it is a
+  statement that nothing varied, and it needs a positive control in the same
+  boot to be readable at all.
+- A boot whose output matches the previous boot's measures nothing about what
+  changed.
+
 ## The reference architecture
 
 Their runtime path, verbatim:

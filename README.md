@@ -1,219 +1,427 @@
-# iOS 12 on vivo Y21L (MSM8916) — clean port
+# Native iOS 12.5.7 on the vivo Y21L — Qualcomm MSM8916 / Adreno 306
 
-Goal: boot Apple's open-source XNU (`xnu-4903.270.47`, iOS 12.5.7 generation,
-from the iPhone 6 Plus IPSW in this directory) on the **vivo Y21L / PD1309F_EX**
-using [Veerhooda/iOS](https://github.com/Veerhooda/iOS) as the reference
-implementation. The reference runs the same iOS build on a OnePlus 2 (MSM8994);
-this port re-targets it to the MSM8916.
+A from-scratch port of Apple's open-source **XNU** kernel to the **vivo Y21L
+(PD1309F_EX)**, a Qualcomm **MSM8916** handset with an **Adreno 306** GPU, running
+a real **iOS 12.5.7 (16H81)** userspace.
 
-This is a fresh tree. Only these inputs are used:
+**The port boots to the iOS home screen.** That was achieved with CPU
+compositing, before any GPU rendering. GPU acceleration is a *separate*
+milestone — it is the path to the wallpaper and to animations, not the path to a
+first frame. Read §7 and §12 before reading any GPU claim in this file.
 
-- `device-info/` — `vivo-y21l-profile.md`, `getprop.txt`, stock `boot.img`,
-  `emmc_appsboot.mbn`, OEM zips
-- `vivo.dtb` — device tree extracted from the device
-- `iPhone_5.5_12.5.7_16H81_Restore.ipsw` — the exact IPSW the reference uses
-- `shim/`, `tools/`, `xnu/` — copies of the reference trees, adapted here
-  (`xnu/` is on a new `msm8916` branch; do not push it to Apple's OSS remote)
+> **Naming.** Source files in `xnu/` are prefixed `OP2` (OnePlus 2). That is a
+> historical naming convention inherited from the reference port
+> ([Veerhooda/iOS](https://github.com/Veerhooda/iOS)), which targets an MSM8994 /
+> Adreno 430 device. The prefix does **not** indicate which silicon a file drives.
+> `OP2GPU.cpp` is the legacy MSM8994 / Adreno 430 driver and is preserved
+> untouched. `OP2GPU8916.cpp` is this device. See §17.
 
-## Milestones
+---
 
-| gate | what it proves | state |
+## 1. Project overview
+
+This repository is the host-side half of the port: build scripts, the ARM64
+shim that bridges the stock 32-bit bootloader to an arm64 Mach-O, the rootfs
+image builder, the diagnostic runners, and the engineering documentation. The
+kernel itself lives in a **nested git repository** at `xnu/` on branch
+`msm8916`.
+
+The work is documented as a forensic log rather than a tutorial, because almost
+every conclusion here was reached by falsifying a plausible alternative first.
+Where a claim was retracted, the retraction is kept — see `docs/11` §7, which is
+the primary evidence record.
+
+## 2. Project objectives
+
+1. Boot an unmodified-generation XNU on non-Apple ARM64 silicon.
+2. Reach a real iOS userspace: `launchd` as PID 1, SpringBoard, backboardd.
+3. Drive the panel and get the home screen on screen.
+4. Bring up the Adreno 306 enough to render a **wallpaper** and **animations**
+   on the GPU instead of the CPU.
+5. Approach Metal compatibility incrementally, with each stage verified
+   independently on hardware.
+
+Objectives 1–3 are met. Objective 4 is in progress. Objective 5 is not started
+beyond the contract analysis in `docs/11`.
+
+## 3. Target hardware specifications
+
+| | |
+|---|---|
+| Device | vivo Y21L, model **PD1309F_EX** |
+| SoC | Qualcomm **MSM8916** (Snapdragon 410 class) |
+| CPU | 4 × **Cortex-A53**, arm64 (AArch64), booted with `cpus=2` |
+| RAM | ~1 GiB at physical base `0x80000000`; port maps from `0x90000000` |
+| GPU | **Adreno 306** (a3xx family, `kgsl-3d0@01c00000`) |
+| Display panel | **480 × 854** physical, NT35510S, MDSS DSI command mode |
+| SpringBoard surface | **1242 × 2208**, BGRA, bytes-per-row 5120 |
+| Storage | eMMC via Qualcomm SDHCI, root filesystem HFS+ |
+| Touch | Synaptics RMI4 / 3202 on BLSP I²C-5, address `0x20` |
+| USB | ChipIdea HSUSB @ `0x78d9000` (the shim's console) |
+| Bootloader | **32-bit ARM LK**, hands off to an AArch64 payload |
+
+Full register constants: [`docs/00-device-analysis.md`](docs/00-device-analysis.md).
+
+## 4. Software and kernel versions
+
+| Component | Version |
+|---|---|
+| XNU | `xnu-4903.270.47` (Apple OSS, iOS 12 generation) |
+| iOS userspace | **12.5.7**, build **16H81** (`iPhone_5.5_12.5.7_16H81_Restore.ipsw`) |
+| Root filesystem | HFS+ on the eMMC `system` partition |
+| Kernel config | `DEVELOPMENT`, `ARM64`, machine `MSM8916` |
+| Board config | `ARM64_BOARD_CONFIG_MSM8916` |
+| Host toolchain | Apple clang from the 10.14 SDK, plus `aarch64-linux-gnu-ld` for the shim |
+
+The IPSW is used as a **source of userspace binaries and the dyld shared
+cache**, not as a bootable image. Nothing Apple-signed is modified.
+
+## 5. Architecture overview
+
+```
+ stock 32-bit LK / XBL
+        │  (SMC state switch, x0 = DTB)
+        ▼
+ shim/  ── AArch64 entry, USB console, ramoops replay, ADT + boot_args
+        │
+        ▼
+ xnu/   ── Mach + BSD, platform expert, GICv2, arch timer
+        │
+        ├── bsd/dev/op2_emmc.c        eMMC block device
+        ├── bsd/op2_hfs/              HFS+ root
+        ├── iokit/.../OP2Framebuffer  MDSS scanout + compositor copy
+        ├── iokit/.../OP2Surface      client surface tracking
+        ├── iokit/.../OP2Digitizer    touch + consumer HID
+        └── iokit/.../OP2GPU8916      Adreno 306 (see §9–§11)
+        │
+        ▼
+ iOS 12.5.7 userspace: launchd → SpringBoard → backboardd
+```
+
+The GPU driver is an **in-kernel KMD**. There is no Vulkan, no Turnip and no
+DRM user client in the MSM8916 path — see §11.
+
+## 6. Boot process
+
+1. **LK** validates and loads the boot image. This device's bootloader is 32-bit
+   ARM and refuses `fastboot boot` while locked, so images go through the **boot
+   partition** and are triggered with `fastboot reboot`.
+2. **shim** runs as AArch64, brings up the ChipIdea core (the PHY is already
+   configured by XBL — see `docs/06-live-console.md`), optionally exposes a
+   CDC-ACM console, replays the previous boot's ramoops ring, then builds the
+   ADT and `boot_args` and jumps.
+3. **XNU** initialises MMU (4 KB granule), GICv2, the arch virtual timer, the
+   platform expert, and secondary cores through the SCM boot-address call (PSCI
+   is not usable on this firmware).
+4. **BSD init** mounts HFS+ from eMMC and execs `/sbin/launchd` as PID 1.
+5. **SpringBoard** starts, allocates a 1242 × 2208 surface, and presents.
+
+Every test image carries a **software deadline** (`op2_deadline` / `op2_maxboot`
+in the boot arguments). It is the only reliable watchdog on this device.
+
+## 7. Current boot and userspace status
+
+**The port reaches the iOS home screen.** Evidence: a capture long enough to see
+it (`swap=120 begin=120 end_ok=120`, `presents=143`, `shown=5`, a full-width
+1242 × 2208 surface), confirmed visually on the panel.
+
+**The home screen has no wallpaper** — it is icons on black. That is expected:
+SpringBoard's wallpaper layer is a GPU-composited layer, and the GPU is not yet
+producing per-fragment output. It is not a regression and not a display bug.
+
+Two status distinctions that this project had to learn the hard way:
+
+- A **content bounding box** cannot distinguish "the boot logo" from "a home
+  screen whose icons sit on black". Black counts as zero. An earlier version of
+  this README claimed userland "draws only the boot logo and then stops"; that
+  was a measurement artefact, and the correction is kept in `docs/08-gpu-plan.md`.
+- The `booted to homescreen: N` counter in older captures is **an instrument
+  that has never produced a value**, not a measurement of zero (`docs/11` §7.26).
+
+## 8. Display implementation
+
+The current display path is **CPU compositing plus a framebuffer copy**, and it
+needs no GPU rendering:
+
+- SpringBoard allocates a **1242 × 2208** BGRA surface (bytes-per-row 5120) at a
+  physical address the driver learns from the surface's own geometry.
+- On every present the driver copies that surface over the **480 × 854** scanout
+  buffer (`fSurface`, pitch 1920, BGRA) with CPU downsampling.
+- The scanout buffer is what the panel shows; `direct=` flips are a different,
+  unimplemented path.
+
+During **GPU** boots the panel instead shows this port's own diagnostic output,
+because those draws own the scanout. That is expected behaviour, not a
+regression, and it is why a GPU capture and a UI capture look different.
+
+## 9. Adreno 306 GPU architecture
+
+The A306 is an **a3xx-generation** core, and several things that are true of
+newer Adreno parts are simply absent:
+
+| | Adreno 740 (reference stack) | Adreno 306 (this device) |
 |---|---|---|
-| **M0** | AArch64 entry from the stock 32-bit LK; shim prints diagnostics | **PASSED** 2026-11-19 |
-| **M1** | XNU Mach-O loaded, ADT + `boot_args` built, jump, live kernel log | **PASSED** 2026-11-19 |
-| **M2** | MSM8916 board config, GICv2 + arch timer, platform expert, BSD init | **PASSED** |
-| **M3** | eMMC/SDHCI, HFS+ root on `system`, `launchd` as PID 1, SpringBoard + backboardd | **PASSED** |
-| **M4** | display: **the iOS home screen renders** on the panel | **PASSED** |
-| next | GPU (Adreno 306) — wallpaper and animations | in progress |
+| Power management | GMU firmware, signed | **no GMU at all** — RBBM/CP driven directly |
+| CP firmware | `a740_sqe.fw`, `gmu_gen70200.bin` | **`a300_pm4.fw` + `a300_pfp.fw`** |
+| IOMMU | Arm SMMU-v2, per-instance page tables | **Qualcomm IOMMU**, `gfx_iommu`, secure id 18 |
+| Command stream | a6xx/a7xx PM4 | **a3xx PM4** |
+| Vulkan | Turnip has an a6xx+ backend | **Turnip has no a3xx backend** |
 
-**The port boots to the iOS home screen.** It gets there with the CPU doing the
-compositing: SpringBoard allocates a 1242×2208 surface and the driver copies it
-over the 480×854 panel on every present, which needs no GPU rendering at all.
-What is missing is the **wallpaper** — the home screen is icons on black — and
-that is what the GPU work is for. The GPU here is the *acceleration* path, not
-the path to a first frame.
+Consequence, and it is load-bearing for the whole GPU plan: **an A306
+implementation cannot adopt the A740 Metal→Vulkan→Turnip architecture**, because
+the Vulkan backend does not exist for this generation. The A306 path is a direct
+NIR → IR3 implementation against a native KMD.
 
-Findings and their evidence live in
-[`docs/11-metal-plugin-contract.md`](docs/11-metal-plugin-contract.md) (§7) and
-[`docs/08-gpu-plan.md`](docs/08-gpu-plan.md). Plan:
-[`docs/01-port-plan.md`](docs/01-port-plan.md); M0 gate:
-[`docs/02-aarch64-entry.md`](docs/02-aarch64-entry.md).
+Register and bitfield truth comes from this device's own sources — `vivo.dtb`,
+the MSM8916 GCC clock driver, and Mesa/freedreno's `a3xx.xml` — not from an
+A330, A430, A640 or A740 driver. See `docs/08-gpu-plan.md`.
 
-## Hardware at a glance
+## 10. GPU driver implementation
 
-| | Reference (OnePlus 2) | This device (vivo Y21L) |
-|---|---|---|
-| SoC | MSM8994, 4×A53 + 4×A57 | MSM8916, 4×A53 |
-| RAM | ~4 GiB, physBase `0x10200000` | ~1 GiB @ `0x80000000`, plan physBase `0x90000000` |
-| Boot | 64-bit LK, x0=DTB | **32-bit ARM LK**, SMC state switch needed |
-| Boot.img | v0, kernel @ `0x00080000`, page 4096 | v0, kernel @ `0x80008000`, page **2048** |
-| eMMC | SDHCI @ `0xf9824900` | SDHCI @ `0x7824900` |
-| Display | MDP5 1080×1920, fb @ `0x03401000` | MDSS NT35510S 480×854, fb @ `0x83000000` |
-| GPU | Adreno 430 (A4xx) | Adreno 306 (A3xx) |
-| Touch | Synaptics S3320, I²C-4 `0x20` | Synaptics RMI4/3202, I²C-5 `0x20` |
-| UART | PL011 (ramoops console) | msm-lsuart `0x78b0000` (no connector?) |
-| USB | DWC3 | ChipIdea HSUSB @ `0x78d9000` |
+`xnu/iokit/Kernel/arm/OP2GPU8916.cpp` is the native KMD. Its stages:
 
-Full constants: [`docs/00-device-analysis.md`](docs/00-device-analysis.md).
+- **Power and clocks** — GDSC power domain (`gdsc@185901c`), GCC oxili branch
+  clocks and `gfx3d_clk_src` parents. On MSM8916 the clock tree is **GCC**, and
+  there is no RPM GPU clock vote; none of the MSM8994 addresses transfer.
+- **Identification** — reads the chip-id and revision registers from
+  `kgsl-3d0@01c00000`.
+- **CP bring-up** — ME held halted, VBIF/RBBM/CP programmed from mainline
+  `a3xx_hw_init()`'s a306 branches, both microcodes loaded and **verified by
+  reading the micro-engine's RAM back**.
+- **Ring and submission** — a circular command ring, `CP_MEM_WRITE` fences, and
+  a "control draw" harness that submits a bounded draw and then reads the
+  destination back on the CPU.
+- **Programs** — a small table of hand-encoded IR3 fragment programs
+  (`kOp2FsProgs[]`), each 10 dwords (`A306_INSTRLEN` = 5), written into a page
+  the bind names.
+- **Texture** — a synthetic 64 × 4 RGBA8 page whose texel `(x,y)` encodes itself
+  as `0xff80yyxx`, plus a sampler and descriptor.
 
-## Safety
+The soft reset that `a3xx_recover()` performs is **not** done: silicon showed it
+kills the boot at that instruction, and it was never needed because the ME
+already reads halted.
+
+## 11. Metal integration approach
+
+Metal is **not** claimed. The approach is to establish the driver contract from
+this device's own binaries before writing any of it — `docs/11` decodes the
+`Metal.framework` → `IOAcceleratorES` binding, the `AGXMetalA8` bundle, and the
+QuartzCore/SpringBoardFoundation surface contract out of the dyld shared cache.
+
+The intended stack, once the hardware stages below it are real:
+
+```
+ Metal.framework
+      ↓  (driver ABI, decoded from the cache)
+ custom Metal driver implementation
+      ↓
+ NIR → IR3 shader compilation
+      ↓
+ native XNU Adreno 306 KMD   (OP2GPU8916.cpp)
+      ↓
+ Adreno 306
+```
+
+There is no Vulkan layer and no Turnip, for the reason in §9. **No Metal
+application has been run against this driver**, and nothing in this repository
+should be read as claiming Metal compatibility.
+
+## 12. Verified GPU milestones
+
+Read the **verification** column, not the source column. A driver function
+existing proves nothing; only a measured dword from a retiring draw does.
+
+| # | milestone | experiment | verification (measured) | state |
+|---|---|---|---|---|
+| G1 | GPU power domain + clocks on | early bring-up | identification registers readable, clocks stable | **verified** |
+| G2 | Hardware identification | early bring-up | chip-id / revision read from `kgsl-3d0` | **verified** |
+| G3 | `a300_pm4` + `a300_pfp` loaded | Stage B | micro-engine RAM read back, word-for-word | **verified** |
+| G4 | Ring + CP submission | ring bring-up | `fences 4/4`, tail packets returned | **verified** |
+| G5 | Controlled 64 × 64 draw | **b670** | `ok 1 fences 4/4 changed 4096/4096` | **verified** |
+| G6 | Fragment program selectable per draw | **b671** | client quad ran the program in the page its bind **named** (`0x40404040`), not the one written elsewhere | **verified** |
+| G7 | Synthetic texture fetch, constant UV | **b672** | `0xff800009` and `0xff800223` observed exactly, `4096/4096` uniform, `fences 4/4` ×132 | **verified** |
+| G8 | Per-fragment coordinate delivery | **b673 / b674** | `0x40800000`, `1 distinct in 4096` — `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` | **negative result** |
+| G9 | Per-fragment UV / varying | — | hangs the SP in every configuration tried | **not achieved** |
+| G10 | Client IOSurface sampling | b634 | sampled, read `0x00000000` (correct: no wallpaper) | **partial** |
+| G11 | Wallpaper rendered on GPU | — | — | **not implemented** |
+| G12 | CoreAnimation GPU composition | — | — | **not implemented** |
+| G13 | General Metal app compatibility | — | — | **not established** |
+
+**What G8's negative actually says.** With b639's `r0 ≈ 1.0` measured from two
+independent UV scales, and b674 measuring `r1`, `r2`, `r3`, the fragment
+coordinate is in **no probed GPR**. `COORD_MASK` is 15 on the band's own stream
+and `HLSQ_CONTROL_1` reports its register ids landed, so the fault is not the
+register id — it is the coordinate's **generation**. That is a hypothesis, not a
+measurement; `docs/11` §7.224 keeps the two apart.
+
+## 13. Known limitations
+
+- **No wallpaper and no animations.** The UI is composited on the CPU.
+- **No per-fragment shading.** Any shader that reads a varying (`ldlv`) wedges
+  the SP; this has been reproducible since b605/b608.
+- **No second GPU context.** Not required for the wallpaper, but not available.
+- **No usable TWRP.** Do not plan a recovery flow around it. EDL exists and is a
+  last resort requiring explicit approval.
+- **Console is unreliable on long boots.** It goes silent with no panic while the
+  display counter keeps running, so the kernel is alive; a serial capture can
+  therefore end early for reasons unrelated to the code under test.
+- **`lsd` / `logd` / `mstreamd` crash with SIGSEGV at a rising rate**, which
+  shortens some boots. A short capture is not automatically a regression — re-run
+  before concluding. b674a vs b674b is the worked example.
+- **`setFragmentTexture:atIndex:` is unimplemented** (zero stub), so client
+  textures arrive by a different route.
+- **Legacy MSM8994 code is present and unmaintained** in `OP2GPU.cpp`,
+  `OP2Framebuffer.cpp`'s MDP5 path, and `pexpert/.../MSM8994.h`.
+
+## 14. Development roadmap
+
+Immediate work, in order, with no step skipped:
+
+1. **Fragment-coordinate generation** (b675). `COORD_MASK` is set and nothing
+   arrives; the lever is the rasteriser's coordinate path, not another register
+   probe.
+2. Synthetic texture with **varying** UVs — a horizontal then vertical gradient.
+3. **Client IOSurface** import as the texture's `mip[0]`.
+4. IOSurface sampling with a varying UV.
+5. Alpha blending.
+6. Multiple texture composition.
+7. **CoreAnimation surface composition.**
+8. Wallpaper rendering.
+9. Broader Metal application support.
+
+Each step needs its own four-fence, reproducible, non-uniform measurement before
+the next begins. A constant-colour result is not success.
+
+## 15. Build instructions
+
+```bash
+# 1. the kernel (nested repo)
+tools/build-xnu-msm8916.sh
+
+# 2. the two boot images (boot 1 = fast handoff, boot 2 = ramoops replay)
+BASE_CMDLINE="$(sed 's/ op2_deadline=[0-9]* op2_maxboot=[0-9]*//' out/cmdline-good.txt)" \
+MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50 \
+tools/mkimages.sh
+
+# 3. the two-boot cycle (needs the device in fastboot)
+tools/cycle.sh 90 out/<tag>-cycle.log
+```
+
+Output: `xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916`,
+and `out/vivo-xnu-b1.img` / `out/vivo-xnu-b2.img`.
+
+Two build traps worth knowing before they cost a cycle:
+
+- `out/cmdline-good.txt` is authoritative and carries **`op2gt=1`**, which arms
+  the GPU band. Without it no band draw runs and every string check still passes.
+- `mkimages.sh`'s own default `BASE_CMDLINE` is **stale**; always pass it
+  explicitly, and strip the `op2_deadline`/`op2_maxboot` pair first because
+  `mkimages` appends its own and refuses the line past 288 bytes.
+
+Flashing needs the vendor fastboot binary: `/opt/homebrew/bin/fastboot` cannot
+write this partition. Use `~/Downloads/vivo_fastboot/fastboot`.
+
+## 16. Testing and diagnostic procedures
+
+The project's testing discipline is the most transferable thing in it.
+
+**The two-boot cycle.** Boot 1 runs XNU and self-resets; boot 2 replays the
+previous boot's ramoops ring over USB. `=== captured <bytes>` is written to the
+**runner's stdout only**, never into the ring — a harness that checks only the
+ring file will refuse a perfectly good capture.
+
+**Verdict harnesses.** Every experiment gets `tools/b<NNN>-verdict.sh`, written
+**before** the flash and emitting exactly one `VERDICT:` line. Rules that were
+each paid for:
+
+- `ok 1` is not "retired" — **the fences are**. Require `fences 4/4`.
+- A capture must **identify its own image** with a marker line, or a change is
+  indistinguishable from the previous build.
+- A diagnostic that answered its question must **stop running by default**.
+- A verdict must **refuse** when its own precondition failed, rather than report
+  the failure as a result.
+- Validate the harness against a **synthetic coverage set** before trusting it.
+  That is what caught four defects in b673/b674's own harnesses — including a
+  criterion that fired on the normal path.
+
+**Reading a log.** `docs/11` §7 is the evidence index. `tools/verdict-exclusive.sh`
+checks that a harness emits one verdict per log.
+
+## 17. Repository structure
+
+```
+README.md                  this file
+docs/
+  00-device-analysis.md    hardware constants, registers, memory map
+  01-port-plan.md          milestone plan and history
+  02-aarch64-entry.md      M0 gate: ARM64 entry from the 32-bit LK
+  03-touch-bringup.md      Synaptics RMI4
+  04-kernel-changes.md     the diff against stock XNU
+  05-rootfs.md             HFS+ root image construction
+  06-live-console.md       USB CDC-ACM console
+  07-version-ceiling.md    why iOS 12.5.7
+  08-gpu-plan.md           GPU roadmap and current status   ← start here
+  09-purpose-port.md       scope and intent
+  10-gpu-acceleration-plan.md  earlier acceleration plan
+  11-metal-plugin-contract.md  forensic log (§7 = the evidence index)
+  12-wifi-plan.md          Wi-Fi (not started)
+shim/                      AArch64 entry, USB console, ramoops replay
+tools/                     build, image, runner and verdict scripts
+device-info/               device tree, profile, stock images
+xnu/                       NESTED GIT REPO, branch msm8916
+  iokit/Kernel/arm/
+    OP2GPU8916.cpp/.h      Adreno 306 KMD  ← this device
+    OP2GPU8916Ucode.h      a300_pm4 / a300_pfp microcode
+    OP2Framebuffer.cpp     MDSS scanout and compositor copy
+    OP2Surface.cpp         client surface tracking
+    OP2AGX.cpp             AGX/Metal compatibility shim
+    OP2GPU.cpp/.h          LEGACY MSM8994 / Adreno 430 — not this device
+    OP2CPU.cpp, OP2Digitizer.cpp, OP2Battery.cpp, OP2I2C.cpp
+  pexpert/pexpert/arm64/
+    MSM8916.h              this device's register maps
+    MSM8994.h              LEGACY, not this device
+```
+
+`xnu/` is a **separate repository**. The outer `git status` says nothing about
+driver edits; verify those with `git -C xnu status`.
+
+## 18. References and acknowledgements
+
+- [Veerhooda/iOS](https://github.com/Veerhooda/iOS) — the OnePlus 2 / MSM8994
+  reference port this tree was seeded from. The shim, the HFS+ work and much of
+  the boot plumbing originate there.
+- Apple's open-source **XNU** (`xnu-4903.270.47`).
+- **Mesa / freedreno** — `a3xx.xml`, `fd3_emit.c`, `fd3_gmem.c`, `ir3` compiler.
+  The A306 register behaviour in this port is read out of those sources, with
+  a3xx-specific care rather than a6xx assumptions.
+- **Linux `msm` / `adreno`** — `a3xx_hw_init()` and the GCC MSM8916 clock driver.
+- The **UniXNU porting notes**, which document a Metal-on-Adreno stack on an
+  Adreno 740 and are the reason §11 has a shape at all — and the reason §9
+  explains why that shape does not transfer directly.
+
+## 19. Safety precautions
+
+**This device currently has a working native iOS boot environment. Preserve it.**
 
 - **There is no usable TWRP on this device.** Do not plan a recovery around it.
-  What actually works: a software deadline in every test image (`op2_deadline` /
-  `op2_maxboot` in the boot args), and asking the operator to unplug/power-cycle
-  the phone when it stalls — the host must not reboot it. EDL exists but is a
-  last resort and needs explicit approval (`docs/02-aarch64-entry.md`).
-- Prefer `fastboot boot` (temporary) over flashing. Back a partition up before
-  writing it.
-- Never touch modem/persist/frp partitions.
+- **The host must never reboot the phone.** When it stalls, ask the operator to
+  unplug and power-cycle. `/dev/cu.usbmodem*` present with `fastboot devices`
+  empty means the phone is running XNU, not that it is broken.
+- **Prefer temporary testing.** `fastboot boot` is unavailable while the
+  bootloader is locked, so images go through the boot partition — back the
+  partition up before writing it.
+- **Never touch modem / persist / frp partitions.**
+- **Do not overwrite stock recovery.**
+- **Every test image carries a software deadline** (`op2_deadline` /
+  `op2_maxboot`). It is the only watchdog that works here.
+- **Never flash merely to check a preflight.** Build, inspect, then flash once.
+- EDL is a last resort and requires explicit approval.
+- Preserve previous working kernels and images; keep a rollback path.
 
-## Current status
+## 20. License information
 
-**M0 PASSED (2026-11-19).** A/B timing on hardware proved the AArch64 shim
-executes (12 s programmed → ~13 s logo; ARM32 stub 4 s → ~5 s logo). Stock LK
-handles the state switch; no custom bootloader needed. At that stage the
-command-mode panel never repainted, so colour-based readouts were invalid — use
-timing or the USB serial console. (The panel does repaint now that the driver
-owns scanout; see M4 below.)
-
-**M1 PASSED (2026-11-19).** A fake arm64 Mach-O payload (6 s timer → PS_HOLD)
-was loaded through the full handoff: payload detection, segment relocation to
-PA `0x90000000`, ADT/boot_args construction, and jump. The progress ladder
-produced the predicted ~20 s logo duration on hardware.
-
-**M2 and M3 PASSED.** MSM8916 platform bring-up (GICv2, arch timer, two-core
-SMP via `qcom,arm-cortex-acc`) reaches BSD init, and an HFS+ root on the eMMC
-`system` partition brings up `/sbin/launchd` as PID 1 with SpringBoard and
-backboardd exec'd.
-
-**M4 PASSED.** The display path works end to end: SpringBoard allocates and
-presents a 1242×2208 surface, and the driver copies it over the 480×854 panel on
-every present. **The iOS home screen renders.** b476 was the first capture long
-enough to see it (`swap=120 begin=120 end_ok=120`, `presents=143`, `shown=5`, a
-full-width 1242×2208 surface) and the result was confirmed on the panel: the
-home screen renders, **without a wallpaper**.
-
-An earlier version of this file claimed userland "draws only the boot logo and
-then stops". That was wrong, and how it went wrong is worth keeping, because the
-same trap is still available: the only witness was a content bounding box, and a
-bounding box cannot tell "the boot logo" from "a home screen whose icons sit on
-black". Two `nz` readings had been misread in opposite directions — one capped at
-5001 on a 43,056-sample surface, the other printed 410 of a **412**-sample cap as
-though it were 20% when it was 99.5%. A home screen with no wallpaper is icons on
-pure black, and black counts as zero. See `docs/08-gpu-plan.md`, b477.
-
-**GPU (Adreno 306) is the current workstream** — wallpaper and animations.
-During GPU boots the panel shows this port's own test output, because those draws
-own the scanout; that is expected and is not a regression. Related: the
-`booted to homescreen: N` counter in older captures is **an instrument that has
-never produced a value**, not a measurement of zero — `docs/11` §7.26.
-
-### Capturing an early XNU log
-
-The XNU serial sink writes `kprintf` output to the persistent 260,000-byte
-ramoops ring at `0xbff00000`. Build the next test image with
-`VIVO_DUMP_RAMOOPS=1`; on the following boot the shim exposes a temporary
-CDC-ACM device, copies the *previous* boot's ring to it, then proceeds with
-the usual payload handoff.
-
-Run this before booting the image, then keep the phone connected by USB:
-
-```
-python3 tools/capture-ramoops.py out/ramoops-dump.log
-VIVO_DUMP_RAMOOPS=1 python3 shim/build.py --payload out/vivo-xnu-payload.bin \
-  --output out/vivo-xnu-ramoops.img
-```
-
-The capture tool records up to four USB re-enumerations. Each log is delimited
-by `===== PREVIOUS RAMOOPS =====` and `===== END PREVIOUS RAMOOPS =====`, and
-the banner carries two diagnostics:
-
-```
-phy 04241234 host=up
-```
-
-`phy` is the ULPI vendor/product ID read back from the PHY (`0x00000000` or
-`0xffffffff` means the PHY is unpowered or unclocked). `host=` reports whether
-the configuration was actually selected.
-
-### USB console: how it actually works
-
-**The shim must not touch the PHY or the clock tree.** LK/XBL hand over a fully
-configured HSUSB block; the shim only takes over the ChipIdea *core*:
-
-```c
-wr(CI_PORTSC1, PORTSC_PTS_ULPI);
-wr(CI_ENDPTLISTADDR, QH_BASE);
-wr(CI_USBMODE, USBMODE_DEVICE);
-wr(CI_ENDPTFLUSH, 0xffffffff);
-delay 20 ms; wr(CI_USBSTS, read);
-qh_init(EP0 OUT/IN); ep_enable(EP0 both dirs);
-wr(CI_USBINTR, 0);
-usb_phy_attach();              /* USBCMD |= RUN | ATTACH */
-```
-
-That is the whole bring-up. The host enumerates `/dev/cu.usbmodemV001M1` in
-about a second and the shim streams its console.
-
-This is the reference project's "LK leaves USB alive" rule, and it is load
-bearing: a PHY power-on reset wipes the vendor registers XBL programmed, and
-the shim has no SPMI driver to re-enable `HSUSB_1p8`/`HSUSB_3p3`, so the PHY
-never recovers. ULPI then reads `0x0000` forever and the host sees no connect
-at all. Enabling the GCC clock tree and forcing the VBUS mimic
-(`ULPI_MISC_A`, `GENCONFIG_2`, `USBCMD.SESS_VLD_CTRL`) were each measured to
-make things worse, not better. That path is preserved behind
-`VIVO_USB_FULL_PHY_INIT` for reference only.
-
-`vivo.dtb` explains why the PHY side is a trap: `qcom,hsusb-otg-otg-control`
-is `<2>` (`OTG_PMIC_CONTROL`), so VBUS validity comes from the PMIC over SPMI,
-not from the PHY comparator.
-
-#### Gadget-side requirements (these are real and were each broken once)
-
-1. **EP0 control transfers complete their status stage** — the status stage
-   runs in the opposite direction to the data stage and has to be primed
-   explicitly; a missing status stage makes macOS time out and never publish
-   `/dev/cu.*`.
-2. **The data endpoints are enabled** — EP1 (interrupt IN), EP2 (bulk OUT)
-   and EP3 (bulk IN) need `ENDPTCTRL` RXE/TXE set after `SET_CONFIGURATION`,
-   otherwise `AppleUSBCDCACMData` fails to start.
-3. **dTDs carry IOC (token bit 15)** — without it `ENDPTCOMPLETE` is never
-   raised and the bulk ring stalls after the first 64-byte packet.
-4. **The wait loop must poll** — `poweroff_after()` calls `usb_console_poll()`
-   while it spins. A bare spin loop never services EP0, so enumeration stalls
-   even though the pull-up is up.
-
-### Reading the log
-
-The host only opens the port after enumeration, so anything printed earlier is
-gone. The ring still holds it: write `D` to the port and the shim replays the
-whole ramoops log.
-
-```
-python3 tools/shim-console.py D        # dump the log
-python3 tools/shim-console.py R        # reboot the phone into fastboot
-```
-
-`R` drops PS_HOLD, which is what makes host-side iteration possible with no
-physical access to the phone.
-
-Build flags:
-
-| flag | effect |
-|---|---|
-| `VIVO_USB_REMOTE_RESET=1` | adds the `D`/`R` command channel on EP2 OUT |
-| `VIVO_USB_HOLD=1` | never power off; service USB indefinitely |
-| `VIVO_USB_PROBE=1` | 3-bit timing-channel probe (`usb_probe_mimic()`) |
-| `VIVO_USB_FULL_PHY_INIT=1` | the old PHY bring-up, known not to work |
-
-### Channels that do not work on this device
-
-- **Framebuffer text console** — the panel does repaint now (the driver owns
-  scanout and paints it, which is how the home screen shows), but nothing
-  renders *text* into it, so it is not a console. `0x83000000`
-  (`splash_region@83000000`, size `0x1400000`) is not a text surface.
-- **ramoops/pstore via Android** — the DTB has no ramoops/pstore node, so
-  `/proc/last_kmsg` on the stock ROM is not backed by `0xbff00000`.
-- **`log stream` on the host** — blocked by the sandbox.
-- **`ioreg` alone** — macOS creates no `IOUSBHostDevice` on failed
-  enumeration, so it cannot distinguish "no connect" from "bad descriptors".
+The XNU source in `xnu/` is covered by the **Apple Public Source License (APSL
+2.0)**; see `xnu/LICENSE`. The port's own additions — shim, tools, docs — are
+provided as-is for interoperability and research. Apple's iOS binaries are not
+redistributed here; the IPSW must be obtained separately and is used only as a
+source of userspace components on a device the owner controls.
