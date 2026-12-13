@@ -17108,3 +17108,239 @@ still provisional.
 the first time; all four readings are uniform over 1242x512 with no ramp; and a live per-draw value is
 visible in the registers the third `mul` reads. It also names the next instrument requirement — a
 simultaneous in-draw reference and full-surface attribution — before any further verdict is trusted.
+
+## §7.230 — b678: the instrument is repaired and then validated, before any boot
+
+b677 ended with a refusal and two named instrument defects. b678 does not change a GPU register. It
+fixes the two defects, proves the fix against synthetic logs whose answers are known in advance, and
+only then boots.
+
+### Defect A, located exactly
+
+`drawInto()` printed the surface histogram only when
+
+```c
+if (gOP2DrawSeen < 10U || gOP2ClientQuadW > 0.0f) {
+```
+
+`gOP2DrawSeen` is a count of draws since the b532 edge fill reset it. The band cycles its programs
+across **draws**, so which families were histogrammed was decided by how many draws happened to precede
+them. b677's capture has 5 `surface histogram:` lines against 132 `control histogram:` lines, and they
+are `0xffbf8040`, `0xff800000`, `0x60800000`, `0x70800000`, `0x40404040` — i.e. fo7 and fo8 only, plus
+two pre-band draws and the client quad. fo9 (`0x80`) and fo10 (`0x90`) ran, retired `fences 4/4` and
+filled `4096/4096`, and were never measured.
+
+That is the whole of Defect A. The criterion was not too strict and it was not mis-read: **the emitter
+was gated on a property of the draw's position, not of the draw's content.** A draw ordinal is not a
+property of the draw it admits, so it can never be the right gate for a measurement attributed by
+content.
+
+The fix keeps the measurement unconditional (4096 dwords, four comparisons) and gates only the print,
+on the draw's own changed dwords carrying a registered marker byte:
+
+```c
+for (k = 0; k < hn; k++) { if (op2_diag_marker(hv[k])) { mark = 1U; } }
+if (gOP2DrawSeen < 10U || gOP2ClientQuadW > 0.0f || mark != 0U) { ... }
+```
+
+The first two terms preserve the b590 full-surface measurement and the b671 client-quad reading. The
+third is new, and it is a **superset** of the subject: a client frame with a semi-transparent pixel can
+carry `A = 0x40` and produce an extra line. That is the safe direction — an extra line is auditable
+noise, a missing line was a silent false conclusion.
+
+The line also stopped being anonymous. It now carries `seq`, `box`, `stride` and `tgt`, and
+`b587 M3 surface` carries `seq a..b prog <name>`. `drawSurface()` submits a control and then a surface,
+so the surface's histogram must sit at `b-1`. That is a **claim the verdict checks**, not an ordering it
+assumes; a histogram outside every band range is `invalid_misattributed`, which is the b676 run 1 defect
+expressed as a refusal.
+
+### Defect B, and the encoding it was hiding
+
+`regid = 4*reg` was measured by b392 (`SP_FS_MRT[0].REGID` 0→r0, 4→r1) and is derived by
+`ir3-common.xml`:
+
+```xml
+<bitset name="#reg-gpr" size="8">
+  <field name="SWIZ" low="0" high="1" .../>
+  <field name="GPR"  low="2" high="7" .../>
+  <map name="GPR">src->num >> 2</map>
+  <map name="SWIZ">src->num & 0x3</map>
+```
+
+Two independent sources, and the comments in `OP2GPU8916.cpp` contradicted both. `kIr3ScanDEF`'s
+`0x10100004 / 0x1010000c / 0x10100008` are r1, r3, r2 — not the r3, r1, r2 its comments claimed — so
+the verdict's two expected dwords (`0x90000080`, `0x90800000`) were both wrong, and the observed
+`0x90400000` matched neither.
+
+There is now one place where a register becomes bits: **`tools/ir3.py`**. The C++ file holds literals,
+the Python file holds the rules, and `tools/ir3.py check` fails if the literals are not the words the
+rules produce. It reproduces all twelve scan `mul` words and all four marker `mov` words from the file
+exactly, which is an independent re-derivation of sixteen literals.
+
+It immediately caught an assumption nobody had written down: fo6's alpha immediate is `0x3e800000`
+(**0.25 exactly**), not `0x40/255` (`0x3e808081`) that the later programs use. `0.25 * 255 = 63.75`
+quantises to `0x40`, so the marker is right and the immediate is not the pattern — a checker comparing
+literals against rules finds the assumptions you did not know you had.
+
+**What the encoding file cannot do, and says so.** The a6xx XML says `mul.f` is bits 53:58 = `000011`.
+The measured control word `0x40C00000` has `000110` there, which the same XML calls `absneg.f` — a
+one-source opcode that cannot carry the `SRC2` every one of these words carries. Either the cat2 opcode
+field sits at 54:59 on a3xx, or a3xx numbers its cat2 opcodes differently; both readings give the same
+instruction and the same rule: **the opcode is a template taken from measurement, never decoded from the
+a6xx XML.** The register fields *are* derivable, and are.
+
+### The discriminator that needs no reference
+
+fo10 could not answer its own question because its reference values came from earlier draws, and this
+capture shows them drifting (`0x60400000` early, `0x60800000` later, same program). fo11 replaces it:
+
+```
+B <- r1.x     G <- r3.x     R <- r1.x     A <- 0xa0
+```
+
+Three reads, one draw, one instruction word. So
+
+| observation | conclusion |
+|---|---|
+| `B == R` and `G != B` | the SRC1 regid **selects** the register |
+| `B != R` | the regid is **ignored** (slot order gives B=r1, R=r3) |
+| `B == R == G` | degenerate: every probed register is equal, answers nothing |
+| all `0x00` | the registers are zero, answers nothing |
+| all `0xff` | saturation collapsed distinct values into one byte, answers nothing |
+
+The last three **refuse**. A test whose failure mode can be mistaken for its success is not a test, and
+each is a way for "the regid works" to be reported by hardware that never read r1 twice. `B != R` is
+sound in the other direction for the same reason: if the regid were honoured, B and R are the same
+instruction on the same register and cannot differ.
+
+The prediction is an **equality between two fields of the same record**, not a number. That is what
+makes it survive the two things this port has never been able to pin down — which ALU op the control
+word is, and what scale `c4.x` holds.
+
+### The harness is tested before the hardware is asked
+
+`tools/b678-fixtures.py` builds 19 synthetic captures and requires each to produce its own verdict
+through the same entry point a real capture uses:
+
+```
+honoured  ignored  varying  varyingbad  dupmarker  wrongvalue  encoding  degenerate
+saturated  misattributed  wrongimage  missinghist  nohist  noband  noenc
+noretire  nocapture  geometry  nolog
+```
+
+19 fixtures, 19 distinct verdicts. Two sharing one would mean an outcome is unreachable, so one of the
+two fixtures would be proving nothing. The verdict's tokens are `<category>_<reason>` with category one
+of `pass` / `negative` / `partial` / `invalid` / `gpu`, and the coverage check is that the reason halves
+are unique.
+
+Two fixture failures on the way are worth keeping. The first control-line format written into the
+generator was `control into the driver's own page … fences 4/4`, which no boot prints on the success
+path — the driver prints `F4b: control: fences 4/4 rbbm …`. The fixture caught the *fixture*, which is
+the same class as b673/b674/b676r1 catching the *verdict*: a string you remember is not a string the
+code emits. The second was `printf '%s\n' "$L" | grep …` in the verdict, which greps the filename
+rather than the file and made every fixture return `partial_no_encoding_evidence`.
+
+## §7.231 — b678 measured: SRC1's regid does not select the register
+
+Image `out/b678-b1.img` `126c86a3…` / `b2` `375f1b26…`, kernel `e22d115`, cmdline from
+`out/cmdline-good.txt` with caps `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`.
+Capture `out/b678-cycle.log`, 978,333 bytes, 9,322 lines, `=== captured` present, 139 `control: fences 4/4`.
+
+### The four programs, all measured
+
+Every one of the ten band draws reported `landed 4 changed 4096/4096`, and every one was histogrammed —
+which b677's gate could not do for two of its four:
+
+| program | marker | `src1` words | registers decoded from them | dword observed | draws |
+|---|---|---|---|---|---|
+| fo6 | `0x40` | `04 08 0c` | r1.x, r2.x, r3.x | `0x40400000` ×2, `0x40800000` ×1 | 3 |
+| fo7 | `0x60` | `10 14 18` | r4.x, r5.x, r6.x | `0x60400000` ×2, `0x60800000` ×1 | 3 |
+| fo8 | `0x70` | `1c 20 24` | r7.x, r8.x, r9.x | `0x70400000` ×2 | 2 |
+| fo11 | `0xa0` | `04 0c 04` | r1.x, r3.x, r1.x | `0xa0400000` ×2 | 2 |
+
+13 `surface histogram:` lines and 140 `control histogram:` lines, against 5 and 132 in b677. The
+missing family problem is gone.
+
+### The result
+
+fo11 asks for **r1, r3, r1** into B, G, R. If the `src1` field selected the register, the first and
+third instructions would read the same register and produce the same byte, so `B == R` was the
+prediction. Observed, twice:
+
+```
+0xa0400000   A=0xa0  R=0x40  G=0x00  B=0x00      B != R
+```
+
+**`B != R` is proof, not a hint.** Two instructions with the identical control word reading the
+identical register cannot differ; they differed. And the values are not degenerate — `R = 0x40` while
+`B = 0x00`, so r1 and r3 are not equal in that draw and the comparison had room to fail.
+
+The observed RGB, `00 00 40`, is **exactly fo6's** RGB in the same region of the same boot, although fo6
+asks for r1, r2, r3 and fo11 asks for r1, r3, r1. Two programs with different `src1` fields cannot
+produce identical output unless the fields are not being consulted. That is the second, independent
+confirmation — same boot, different programs.
+
+Verdict: **`negative_regid_ignored`**.
+
+### What this withdraws
+
+b677's fo10 returned `0x90400000`. Read as slot order that is B = r1 = `0x00`, G = r2 = `0x00`,
+R = r3 = `0x40` — the same RGB again. **fo10 was already saying `regid_ignored`**; the harness could not
+say so because its two expected dwords had been derived from comments that were themselves wrong. The
+b678 verdict refuses to compare against any fixed dword and asks the equality instead, and the same
+observation becomes a conclusion.
+
+So the readings of fo5, fo6, fo7, fo8, fo9 and fo10 do **not** describe r4-r12. They describe whatever
+the hardware reads in slot order. Consequences, stated as consequences and not as new facts:
+
+- **README G8's "the fragment coordinate is in no probed GPR" is WITHDRAWN.** The probes did not read the
+  registers they named, so they are not evidence about r4-r12 at all. They remain evidence that *the
+  registers read in slot order* are `0x00, 0x00, ~0x40` and constant across the box.
+- **§7.226's `r3.x = 621 = w/2` is no longer a statement about r3.** It is a statement about the third
+  register the fragment stage is handed. The value and the "target centre" reading of it are unaffected
+  as a *reading*; only the register's name was wrong.
+- **Nothing about the coordinate's existence changes.** This boot says the instrument could not address
+  the file. It does not say the file is empty.
+
+### What is still open
+
+1. **What selects r1/r2/r3.** Instruction order is the leading hypothesis (fo10 and fo11 both fit it and
+   nothing else does), but it is not measured. A program whose three instructions read in an order that
+   is *not* the slot order cannot be built while the field is ignored — which is why the next test must
+   change the mechanism, not the operands.
+2. **Whether cat1's source field behaves the same.** `mov r0.x, rN.x` encodes its source in a different
+   field from cat2's `SRC1` (bits 0:7 of the low dword for a GPR, versus the 16-bit multisrc at 0:15).
+   If cat1 honours its source and cat2 does not, the fault is localised to the cat2 source path and the
+   register file becomes addressable again without any register change.
+3. **The value's meaning.** `0x40` and `0x80` in the third slot, changing between draws and constant
+   within one — unchanged by this boot, and still not a fragment coordinate.
+
+### b679, recommended
+
+One program, one variable: replace the three `mul` reads with three **cat1 `mov`** reads of the same
+three registers, keeping the marker and the `B == R` structure. Same discriminator, different encoding
+path. `tools/ir3.py` already emits both forms and `check` will hold the literals to them.
+
+- `B == R` with cat1 → the register file is addressable through cat1 and the coordinate search can
+  resume with a working instrument.
+- `B != R` with cat1 → both source paths ignore the field, and the fault is above the encoding: the SP
+  is not using the instruction's source operand at all, which points at how the program is installed
+  (page, length, or the `A306_INSTRLEN` copy) rather than at the instruction.
+
+### Reproducible
+
+A second boot with the same images (`out/b678-cycle2.log`, 976,281 bytes, 140 `control: fences 4/4`,
+10 band draws, 13 surface histograms) returns the **identical verdict and the identical ten dwords**:
+
+```
+fo11=0xa0400000 fo11=0xa0400000 fo6=0x40400000 fo6=0x40400000 fo6=0x40800000
+fo7=0x60400000 fo7=0x60400000 fo7=0x60800000 fo8=0x70400000 fo8=0x70400000
+```
+
+Both runs, same order, same values — including the per-draw `0x40`/`0x80` split in the third slot,
+which is the drift b677 recorded and the reason a fixed expected dword could never have worked.
+
+One harness note: `=== captured` is printed by `cycle.sh` to its own stdout, not into the capture, so
+the verdict's TAG must match the cycle's output naming (`out/<tag>-cycle.out`). Run 2 first returned
+`gpu_no_capture` for that reason alone — the refusal was correct about the evidence it was given, which
+is the behaviour that was asked for.

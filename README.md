@@ -240,19 +240,25 @@ existing proves nothing; only a measured dword from a retiring draw does.
 | G5 | Controlled 64 × 64 draw | **b670** | `ok 1 fences 4/4 changed 4096/4096` | **verified** |
 | G6 | Fragment program selectable per draw | **b671** | client quad ran the program in the page its bind **named** (`0x40404040`), not the one written elsewhere | **verified** |
 | G7 | Synthetic texture fetch, constant UV | **b672** | `0xff800009` and `0xff800223` observed exactly, `4096/4096` uniform, `fences 4/4` ×132 | **verified** |
-| G8 | Per-fragment coordinate delivery | **b673 / b674** | `0x40800000`, `1 distinct in 4096` — `r3.x` ≈ 623 constant, `r1.x = r2.x = 0` | **negative result** |
+| G8 | Per-fragment coordinate delivery | **b673 / b674** | `0x40800000`, `1 distinct in 4096` — one register reads ≈ 0.5 and two read 0 | **negative result, name withdrawn (b678)** |
+| G8a | SRC1's regid selects the GPR | **b678** | `0xa0400000`: `B = 0x00`, `R = 0x40`, both read r1 — they differ, so the field is ignored | **negative result** |
 | G9 | Per-fragment UV / varying | — | hangs the SP in every configuration tried | **not achieved** |
 | G10 | Client IOSurface sampling | b634 | sampled, read `0x00000000` (correct: no wallpaper) | **partial** |
 | G11 | Wallpaper rendered on GPU | — | — | **not implemented** |
 | G12 | CoreAnimation GPU composition | — | — | **not implemented** |
 | G13 | General Metal app compatibility | — | — | **not established** |
 
-**What G8's negative actually says.** With b639's `r0 ≈ 1.0` measured from two
-independent UV scales, and b674 measuring `r1`, `r2`, `r3`, the fragment
-coordinate is in **no probed GPR**. `COORD_MASK` is 15 on the band's own stream
-and `HLSQ_CONTROL_1` reports its register ids landed, so the fault is not the
-register id — it is the coordinate's **generation**. That is a hypothesis, not a
-measurement; `docs/11` §7.224 keeps the two apart.
+**What G8's negative actually says — and what b678 took back.** b673/b674 read
+three registers and found one live constant and two zeros, and that was recorded
+as "the coordinate is in no probed GPR". **b678 withdraws the name, not the
+reading.** A same-draw discriminator (`fo11`: read `r1`, `r3`, `r1`) returned
+`B = 0x00` and `R = 0x40` where an honoured register id forces `B == R`, so
+SRC1's regid **does not select the register**: the fragment stage reads its
+inputs in slot order and the scans of fo5-fo10 described registers they do not
+name. The readings stand; the register names attached to them do not.
+`COORD_MASK` is 15 on the band's own stream and `HLSQ_CONTROL_1` reports its
+register ids landed, so the fault is not the *field* — it is that the field is
+not consulted. See `docs/11` §7.230-231.
 
 ## 13. Known limitations
 
