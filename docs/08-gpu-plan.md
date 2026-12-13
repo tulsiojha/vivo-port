@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b676 (2026-12-13)
+## Current status — consolidated, through b677 (2026-12-13)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -28,6 +28,7 @@ approaches that failed.
 | 7a | `COORD_MASK` as the enable | **NEGATIVE** | b675 | mask SET and CLEARED in one boot: fo6's dword identical (×2 each), `mask_inert` |
 | 7b | *Where* the coordinate goes | **NEGATIVE (source analysis, no boot)** | §7.226 | register DB has no 4th control; the delivered value is the **target centre** `w/2` |
 | 7c | The viewport transform as the cause | **NEGATIVE** | b676 (run 2) | transform ON + NDC vertices: still `0x40800000`, 1 distinct in 4096, geometry full (`sent 0` on all 40 rows) |
+| 7d | Unprobed GPRs r4-r12 | **INCONCLUSIVE — harness refused** | b677 (run 2) | all four programs ran and retired; `partial_measurement` (2 of 4 histogrammed). Full-surface scans show uniform dwords with no ramp; live per-draw value changed `0x40` → `0x80` between cycles. Regid discriminator mis-specified — question still open |
 | 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
 | 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
@@ -80,8 +81,18 @@ fo6's. A right answer from an invalid boot is worse than a wrong one.
 **Where that leaves stage 7.** Two readings remain and they are the only ones:
 the coordinate is not generated for this primitive (the a306-vs-a3xx
 divergence), or it is delivered somewhere this instrument has not looked —
-`r4`–`r15` have **never been probed** (`r0` closed by b639, `r1`–`r3` by b674).
-Those differ in one testable way, which is b677.
+`r4`–`r15` had **never been probed** (`r0` closed by b639, `r1`–`r3` by b674).
+
+**b677 read r4-r12 for the first time (§7.229), and the harness refused.** All
+four programs ran, retired and filled the box, but only two were histogrammed,
+so the verdict is `partial_measurement` — not a finding. The capture's
+full-surface scans show each program's dword uniform across 317,952 pixels with
+**no ramp**, while the third `mul`'s source changed between cycles (`R=0x40` →
+`0x80`), i.e. a live **per-draw** value rather than a per-fragment one. The
+regid discriminator was mis-specified (wrong register comments, wrong expected
+dwords, and a reference taken from earlier draws), so whether SRC1 selects a
+register is still open. Next instrument needs a simultaneous in-draw reference
+and full-surface attribution, fixture-validated before another boot.
 
 **Distinctions this document has had to enforce repeatedly**, because each was
 worth several boots:

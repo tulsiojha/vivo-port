@@ -17046,3 +17046,65 @@ which is not the thing §7.225 ruled out.
 that the documentation says must matter, producing a byte-identical output. When two independent levers both
 produce `0x40800000`, the prior should shift from "the next lever" to "the value is not coming from where the
 lever acts".
+
+## §7.229 b677 RUN 2 — harness REFUSES (`partial_measurement`); the capture still contains a result and two instrument defects
+
+**Build and preconditions.** Build 3, `BUILD_EXIT=0`, `MK_EXIT=0`; the image identifies itself with
+`b677 SCAN r4-r12 + DISCRIM -- fo7/fo8/fo9 scan r4-r6/r7-r9/r10-r12, fo10 reorders r1-r3 to test the regid`.
+`tools/cycle.sh 90 out/b677-cycle.log` → `CYCLE_EXIT=0`, `=== captured 959901 bytes`, a full-size capture
+(9,628 lines) comparable to b674b's 940,125 B. The verdict's first five gates all passed: image, closed
+capture, 1,024 `control:` lines with `fences 4/4`, band draws, `changed 4096/4096`, and **all four** programs
+(`fo7` ×3, `fo8` ×3, `fo9` ×2, `fo10` ×2) with explicit `b674 BAND … src1` lines naming every register read.
+
+**THE VERDICT IS A REFUSAL, NOT A FINDING.** `tools/b677-verdict.sh b677` →
+`partial_measurement -- 2 of 4 marker families produced a histogram ( 60:1 70:1 )`. Only **five**
+`surface histogram:` lines were emitted in the whole 90 s capture: `0xffbf8040`, `0xff800000`,
+`0x60800000`, `0x70800000`, `0x40404040`. `fo9` and `fo10` retired, filled the box, and were never
+histogrammed. Under the rule "a missing histogram is not a constant reading", the harness is right to
+refuse, and `r10`-`r12` cannot be called measured *by that instrument*.
+
+**WHAT THE CAPTURE NEVERTHELESS CONTAINS.** Every band draw's readback is logged independently of the
+histogram emitter, and the full-surface `b590` scan prints the distinct dword set over the whole
+1242x512 surface. Each of the five presents reports **exactly two dwords, 317,952 dwords each** — the
+two band heights — so every one of the four programs produced a **uniform** colour over its entire band:
+
+| program | registers named by its `src1` dwords | `b587 … first` across the boot | full-surface scan |
+|---|---|---|---|
+| fo7 | r4, r5, r6 (`0x10100010/14/18`) | `0x60400000` ×2, then `0x60800000` | `60400000/317952` ×2, then `60800000/317952` |
+| fo8 | r7, r8, r9 (`0x1010001c/20/24`) | `0x70400000` ×2, then `0x70800000` | `70400000/317952` ×2, then `70800000/317952` |
+| fo9 | r10, r11, r12 (`0x10100028/2c/30`) | `0x80400000` ×2 | `80400000/317952` ×2 |
+| fo10 | r1, r3, r2 (`0x10100004/0c/08`) | `0x90400000` ×2 | `90400000/317952` ×2 |
+
+The `A` byte in each case is that program's unique marker, so attribution is by value, not by position.
+**No reading in any program, in any cycle, shows more than one dword inside its band.** There is still no
+per-fragment ramp — not in r4-r6, r7-r9, r10-r12, nor in the r1/r2/r3 reorder.
+
+**A live value did change, but between draws, not across fragments.** Cycles 1 and 2 give `R = 0x40`
+for *all four* programs; cycle 3 gives `R = 0x80` for fo7 and fo8 (the two histograms confirm
+`0x60800000 x4096` and `0x70800000 x4096`). With the FS scale `1/1242`, that is a change from ≈311 to
+≈621 in the register read by the third `mul`. It is a real change in a register that was never probed
+before this boot, but it is **constant within each draw** — a per-draw value, not a fragment coordinate.
+
+**INSTRUMENT DEFECT 1 — histogram emission is not a precondition a draw controls.** Four programs ran
+and retired; only two were histogrammed. A verdict that requires four histograms is correct to refuse,
+but it cannot serve this experiment until the emitter is made to cover each attributed draw. The fix is
+not to weaken the criterion after seeing the data: `b587 first` alone is exactly the reading b655 showed
+to be ambiguous, so any successor harness must pair it with the full-surface distinct-dword count that
+is already in the same capture. That change must be made and fixture-validated **before** another boot.
+
+**INSTRUMENT DEFECT 2 — the discriminator was mis-specified, and its premise was unstable.** The
+`kIr3ScanDEF` comments claim `0x10100004` reads r3 and `0x1010000c` reads r1. Under the measured encoding
+`regid = 4*reg`, they read **r1 and r3 respectively**; the program actually reorders fo6's (r1,r2,r3)
+into (r1,r3,r2). Consequently the two outcomes written into `tools/b677-verdict.sh` — `0x90000080` for
+"honoured" and `0x90800000` for "ignored" — were both wrong (the correct pair, at b674's values, is
+`0x90008000` and `0x90000080`). The observed dword, `0x90400000`, is neither. It is also not a fair test:
+b674's r1/r2/r3 values were measured in **earlier draws**, and this capture itself shows the third `mul`'s
+source changing between cycles. A discriminator must carry its own simultaneous reference from the same
+draw; comparing against a value from another draw or another boot is not a comparison. **Whether SRC1's
+regid selects a register remains an open question**, and every scan conclusion that depends on it is
+still provisional.
+
+**Net result.** b677 does not close the register scan. It adds three things: r4-r12 have now been read for
+the first time; all four readings are uniform over 1242x512 with no ramp; and a live per-draw value is
+visible in the registers the third `mul` reads. It also names the next instrument requirement — a
+simultaneous in-draw reference and full-surface attribution — before any further verdict is trusted.
