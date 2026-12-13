@@ -56,7 +56,11 @@ for attempt in $(seq 1 "$ATTEMPTS"); do
     sleep 8
 
     rm -f "$LOG"
-    if fb "$FB" flash system "$IMG" -S150M > "$LOG" 2>&1; then
+    # b654 -- -S64M, not -S150M. 150 MB chunks die at `e00002ed` after 2 of 21
+    # chunks on this bootloader; 64 MB is the measured-good size and completes
+    # the 3.0 GB image in ~185 s. The value was 150M here while the notes said
+    # 64M, which is how a "known-good" script keeps failing.
+    if fb "$FB" flash system "$IMG" -S64M > "$LOG" 2>&1; then
         echo "    OK -- $(tr '\r' '\n' < "$LOG" | grep -ac OKAY) chunks OKAY"
         tr '\r' '\n' < "$LOG" | tail -2 | sed 's/^/    /'
         exit 0

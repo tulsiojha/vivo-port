@@ -27,7 +27,21 @@ cd "$(dirname "$0")/../.."
 HFS=out/ios12-root.hfs
 SRC=out/op2metal/OP2Metal.bundle
 DEST_NAME=OP2Metal.bundle
-UNMOUNT=0
+# b654 -- UNMOUNT BY DEFAULT, and this is a repair to a misleading failure.
+#
+# The default used to be to LEAVE the image attached, and the script's last
+# line tells the reader to run tools/flash-system.sh next. But fastboot reads
+# the IMAGE FILE, and a mounted image is in use: the flash dies with
+#
+#     fastboot: error: Failed reading from system
+#
+# before transferring a byte, which names the partition and not the cause. It
+# cost two attempts and a detour through `file` (which reports the volume
+# header's "(mounted)" flag) to find /dev/disk8 on /Volumes/root.
+#
+# `--keep-mounted` restores the old behaviour for inspection.
+UNMOUNT=1
+[ "${1:-}" = "--keep-mounted" ] && UNMOUNT=0
 [ "${1:-}" = "--unmount" ] && UNMOUNT=1
 
 if [ ! -d "$SRC" ]; then
