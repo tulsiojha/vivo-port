@@ -188,7 +188,65 @@
  * declare of fo2 would predict the colour already on the panel and could pass
  * with nothing having happened.
  */
-#define OP2_DECLARE_NAME "ca_uber_fragment_lp0_cp0_fo1"
+/*
+ * b655 -- fo3, AND THE REASON IS THAT b654'S CRITERION COULD NOT FAIL.
+ *
+ * b654 declared fo4 and read `0xff800000`. That dword was taken to mean "fo1
+ * executed, so the declare does not reach the pipe". It does not mean that.
+ * fo4 is
+ *
+ *     mul.f32 r1.x, r0.x, c2.x      c2.x = 1/1242
+ *     mul.f32 r1.y, r0.y, c2.y      c2.y = 1/512
+ *     sam.f32 r0.xyzw, r1.xy, s#0, t#0
+ *
+ * so with r0 = (0,0) its UV is (0,0) and it samples texel (0,0) -- the SAME
+ * dword fo1's constant UV produces. "fo1 ran" and "fo4 ran with a zero
+ * fragment coordinate" are therefore one reading, and the coordinate is
+ * exactly the thing under suspicion. A criterion whose two hypotheses print
+ * the same value is not a criterion.
+ *
+ * fo3 is kIr3FsTelltale: a CONSTANT 0xffbf8040, no register read at all. No
+ * coordinate, no sampler, nothing a missing input can flatten. So the dword
+ * separates the two worlds for the first time:
+ *
+ *   0xffbf8040   the declare selects the program and the pipe executes it
+ *                -> the program was never closed; the coordinate is the fault
+ *   0xff800000   the declare does not select, and b554's result needs a cause
+ *
+ * And 0xffbf8040 has never appeared in this series, so it cannot be reached
+ * by accident.
+ */
+#define OP2_DECLARE_NAME "ca_uber_fragment_lp0_cp0_fo3"
+/*
+ * b654 -- fo1 UNTIL NOW, AND WHY IT HAD TO CHANGE.
+ *
+ * b554 declared fo1 (kIr3SamTex) to prove the declare itself works: predicted
+ * 0x80808080, measured 0x80808080, and the program on the page at the first
+ * fetch was the one the declare selected. That experiment succeeded and the
+ * mechanism has been left alone since -- which is why every draw in this
+ * project, including the client's own quad, has been running fo1.
+ *
+ * fo1 is `mov r1.x, c0.x`. It never reads r0, so its UV is a CONSTANT: every
+ * fragment samples texel (0,0) and the surface comes out one flat colour no
+ * matter what the geometry is. §7.197's arithmetic proved exactly that -- the
+ * `mul` by c0.z never executed, because the executing program contains no mul.
+ * So b641-b643 were measuring fo1's output while attributing it to fo4's.
+ *
+ * fo4 is kIr3FragCoordTex -- `mul r1.x, r0.x, c2.x`. It is the only program in
+ * the table that reads the fragment coordinate, and it has therefore NEVER
+ * ACTUALLY EXECUTED in this project. Declaring it is what gives the coordinate
+ * question a subject that can answer.
+ *
+ * It goes together with the kernel's GRAS_CL_CLIP_CNTL.ZCOORD|WCOORD bits
+ * (A306_D4_CLIP_COORD): fo4 without the coordinate still samples r0 = (1,1),
+ * one texel, and the clip bits without fo4 change nothing because fo1 ignores
+ * r0. Neither half is a measurement alone, which is why they ship together
+ * rather than as a bisect.
+ *
+ * THE PREDICTION IS ONE NUMBER: distinct dwords > 1. A ramp means r0 is
+ * delivered and M6.1's varying plumbing has a foundation. One dword means the
+ * coordinate is absent for a reason the mask does not reach.
+ */
 /*
  * kIOReturnNotFound, taken from the header rather than typed out.
  *
@@ -896,6 +954,38 @@ static unsigned long  gVB0Len;
 static unsigned long  gVStride;
 static uint32_t       gQuadTried;
 
+/*
+ * b665 -- THE DRAW-LIST BOOT.
+ *
+ * b650-b664 established what the KERNEL does with a draw. They never
+ * established that the CLIENT produces more than one of them, because
+ * `gQuadTried` made the plugin a one-shot: the first draw was forwarded and
+ * every later one returned immediately. That was the right call while the
+ * question was "can one draw be decoded at all", and it is the wrong call now:
+ * the goal is wallpaper and animation, and an animation is many draws per
+ * second. A driver that forwards exactly one draw per boot can render exactly
+ * one frame, forever.
+ *
+ * So this boot counts and forwards a BOUNDED number of draws and logs every
+ * one it sees. The bound exists because the ring is a 256 KiB circular buffer
+ * that keeps the TAIL: an unbounded number of submissions would push the
+ * early evidence out and leave a capture that describes only the last frame.
+ *
+ *   gDrawsSeen  every client draw, counted whether forwarded or not
+ *   gQuadsSent  how many were actually put on the wire
+ *
+ * The pair is the measurement. `gDrawsSeen` alone says the client is drawing;
+ * `gQuadsSent` says the kernel saw them. If the two diverge, the plugin is the
+ * gate; if `gDrawsSeen` is 1, CoreAnimation really is drawing once and the
+ * problem is upstream of here.
+ */
+#define OP2_QUAD_MAX     16U   /* submissions per boot, bounded for the ring */
+#define OP2_DRAW_LOG     48U   /* one line per draw, then a periodic summary */
+#define OP2_DRAW_SUMMARY 256U  /* summary every N draws after the log cap */
+
+static uint32_t gDrawsSeen;
+static uint32_t gQuadsSent;
+
 static id __attribute__((ns_returns_retained))
 op2_new_pipeline(id self, SEL _cmd, id desc, id *err)
 {
@@ -1100,11 +1190,14 @@ typedef struct {
  * the bound offset, so a copy cannot read past it. The globals themselves are
  * declared next to gPipeLogs, because op2_new_pipeline learns the stride.
  *
- * ONE submission only (`gQuadTried`). The client draws every frame; a submit on
- * every draw would put an unbounded number of submissions into one boot and
- * make the ring's contents unattributable. The first draw is the one b649's
- * `DRAW indexed ... off=320` identifies, and it is the one whose descriptor is
- * recorded beside it.
+ * BOUNDED, NOT ONE-SHOT (b665). Until b664 this forwarded exactly one draw and
+ * then returned. That was correct while the question was "can one draw be
+ * decoded", and it is wrong now: an animation is many draws per second, and a
+ * driver that forwards one draw per boot renders one frame forever. So the cap
+ * is `OP2_QUAD_MAX` submissions rather than one. It is still a CAP and not
+ * "every draw", because the ring keeps the tail -- an unbounded stream would
+ * push the early evidence out of the capture. The first draw remains the one
+ * b649's `DRAW indexed ... off=320` identifies.
  */
 static void
 op2_submit_quad(unsigned long count, unsigned long itype,
@@ -1117,7 +1210,7 @@ op2_submit_quad(unsigned long count, unsigned long itype,
 	kern_return_t kr;
 	unsigned long vbytes;
 
-	if (gQuadTried != 0U) {
+	if (gQuadsSent >= OP2_QUAD_MAX) {
 		return;
 	}
 	if (gVB0 == NULL || gVStride == 0UL) {
@@ -1139,6 +1232,7 @@ op2_submit_quad(unsigned long count, unsigned long itype,
 		return;
 	}
 	gQuadTried = 1U;
+	gQuadsSent++;
 
 	vbytes = gVStride * (unsigned long)OP2_KMD_VMAX_VERTS;
 	if (vbytes > (unsigned long)OP2_KMD_VMAX_BYTES) {
@@ -1323,6 +1417,25 @@ op2_submit_quad(unsigned long count, unsigned long itype,
 {
 	OP2MetalDummy *b = (OP2MetalDummy *)ib;
 
+	/*
+	 * b665 -- COUNTED FIRST, LOGGED INDEPENDENTLY OF gArgLogs.
+	 *
+	 * The argument log caps at OP2_ARG_LOGS so the ring stays readable, but a
+	 * draw count suppressed by that cap would make this boot measure nothing
+	 * while still looking healthy -- the b654 failure shape. So the count is
+	 * its own, and every draw is one line until OP2_DRAW_LOG, then a summary.
+	 */
+	gDrawsSeen++;
+	if (gDrawsSeen <= OP2_DRAW_LOG) {
+		op2_log(@"b665 DRAW #%u indexed type=%lu count=%lu itype=%lu "
+		    "off=%lu vb %s stride %lu sent %u", gDrawsSeen, type, count,
+		    itype, off, gVB0 == NULL ? "none" : "present", gVStride,
+		    gQuadsSent);
+	} else if ((gDrawsSeen % OP2_DRAW_SUMMARY) == 0U) {
+		op2_log(@"b665 DRAWS %u seen, %u sent, %u past the cap",
+		    gDrawsSeen, gQuadsSent, gDrawsSeen - gQuadsSent);
+	}
+
 	if (gArgLogs < OP2_ARG_LOGS) {
 		gArgLogs++;
 		/* MTLIndexType: 0 = UInt16, 1 = UInt32. */
@@ -1350,6 +1463,19 @@ op2_submit_quad(unsigned long count, unsigned long itype,
 - (void)drawPrimitives:(unsigned long)type vertexStart:(unsigned long)start
     vertexCount:(unsigned long)count
 {
+	/*
+	 * b665 -- the NON-INDEXED path, counted separately. It is still not
+	 * forwarded: op2_submit_quad carries an index buffer, and a draw with no
+	 * indices needs a different submission shape that has never been tested.
+	 * Logging it is what tells us whether CoreAnimation uses this path at
+	 * all -- if every frame is indexed, there is nothing here to build.
+	 */
+	gDrawsSeen++;
+	if (gDrawsSeen <= OP2_DRAW_LOG) {
+		op2_log(@"b665 DRAW #%u direct type=%lu start=%lu count=%lu "
+		    "(not forwarded: no index buffer)", gDrawsSeen, type, start,
+		    count);
+	}
 	if (gArgLogs < OP2_ARG_LOGS) {
 		gArgLogs++;
 		op2_log(@"  DRAW type=%lu start=%lu count=%lu", type, start, count);
