@@ -242,7 +242,7 @@ existing proves nothing; only a measured dword from a retiring draw does.
 | G7 | Synthetic texture fetch, constant UV | **b672** | `0xff800009` and `0xff800223` observed exactly, `4096/4096` uniform, `fences 4/4` ×132 | **verified** |
 | G8 | Per-fragment coordinate delivery | **b673 / b674** | `0x40800000`, `1 distinct in 4096` — one register reads ≈ 0.5 and two read 0 | **negative result, name withdrawn (b678)** |
 | G8a | SRC1's regid selects the GPR | **b678** | `0xa0400000`: `B = 0x00`, `R = 0x40`, both read r1 — they differ, so the field is ignored | **negative result** |
-| G8b | cat1's source field selects the GPR | **b679** | fo12 = fo11's fields through `mov.f32f32`; 27 fixtures pass, image packaged, **not yet booted** | **awaiting boot** |
+| G8b | cat1's source field selects the GPR | **b679** | fo12 = fo11's fields through `mov.f32f32`, booted twice. Form field 53:54 **works** (`A=0xb0` in 4096/4096 from the immediate mov); the GPR sub-field is **not measurable** by a bit copy -- every dword pairs `B==R` at the 0x00 rail, and no scale helps a register holding zero | **`invalid_cat1_zero_rail`** -- instrument, not answer |
 | G9 | Per-fragment UV / varying | — | hangs the SP in every configuration tried | **not achieved** |
 | G10 | Client IOSurface sampling | b634 | sampled, read `0x00000000` (correct: no wallpaper) | **partial** |
 | G11 | Wallpaper rendered on GPU | — | — | **not implemented** |

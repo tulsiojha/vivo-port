@@ -587,6 +587,40 @@ def check(path):
                   (p["marker"], seen[p["marker"]], p["name"]))
             bad += 1
         seen[p["marker"]] = p["name"]
+
+    # EVERY PROGRAM'S MARKER MUST ALSO BE REGISTERED FOR THE HISTOGRAM GATE.
+    #
+    # b679 lost two of its three discriminator measurements to exactly this:
+    # fo12 was added to kOp2FsProgs with marker 0xb0 and kOp2DiagMarkers was not
+    # updated, so the gate (draw ordinal < 10, client quad, or a registered
+    # marker) never let fo12's box through after the first ten draws. From the
+    # log that is indistinguishable from a measurement that was taken and lost,
+    # which is why it is checked here rather than noticed later.
+    #
+    # The two tables are one fact in two places, and a fact in two places is
+    # wrong in one of them eventually.
+    at = src.find("static const uint32_t kOp2DiagMarkers[]")
+    if at < 0:
+        print("!! no `static const uint32_t kOp2DiagMarkers[]` -- the histogram "
+              "gate cannot be held to the program table")
+        bad += 1
+    else:
+        body = src[at:src.find("};", at)]
+        reg = set()
+        for tok in body.replace(",", " ").split():
+            if tok.startswith("0x") and tok.endswith("U"):
+                reg.add(int(tok[:-1], 16))
+        miss = [(p["name"], p["marker"]) for p in PROGS
+                if p["marker"] not in reg]
+        for name, mark in miss:
+            print("!! %-12s marker 0x%02x is NOT in kOp2DiagMarkers -- its box "
+                  "stops being histogrammed after the first ten draws, and the "
+                  "capture reads as a missing measurement rather than an "
+                  "unregistered marker" % (name, mark))
+            bad += 1
+        if not miss:
+            print("ok %-12s %d of %d program markers are registered for the "
+                  "histogram gate" % ("markers", len(PROGS), len(PROGS)))
     return 1 if bad else 0
 
 

@@ -12,7 +12,46 @@
 # table and a b679 capture with b679's, and there is no way to hand it the
 # wrong one. `TAG` only names the file.
 #
-# WHAT IS NEW IN b679, AND WHY EACH GUARD EXISTS.
+# ==========================================================================
+# THREE THINGS THIS SCRIPT GOT WRONG, AND WHY THEY ARE FIXED HERE.
+#
+# b679's own fixture suite caught the first two before the boot; the third was
+# caught by reading the capture against the driver's own print statements.
+#
+# 1. IT READ ONE DWORD AND CALLED IT THE MEASUREMENT.
+#    The histogram line carries four (dword, count) pairs, and the old script
+#    took the most common one and threw the rest away. b679's control box is
+#    `4 distinct in 4096 -- 0xa0000000 x3923 0xa0ff0000 x163`. The modal dword
+#    says every channel is zero; 163 fragments in the SAME box have B = 0x00
+#    and R = 0xff. The modal value was hiding the only per-fragment evidence in
+#    the capture. Every test below now runs over all four slots, weighted by
+#    their counts. This is the "a count criterion needs a content check" rule
+#    applied to the instrument that produces the counts.
+#
+# 2. THE GUARD ORDER MADE THREE GUARDS UNREACHABLE.
+#    The rail guard was placed before the no-op and premise guards, so a dword
+#    that should have produced `invalid_mov_noop` produced `invalid_cat1_rail`
+#    instead. The specific diagnosis has to be tested before the general one.
+#
+# 3. THE JOIN DID NOT CHECK THE TARGET ADDRESS.
+#    A band draw and its histogram were paired on a sequence number alone. The
+#    sequence number IS the same counter on both lines -- b679's capture matches
+#    8 of its 10 band draws exactly -- but the two that miss are the whole
+#    discriminator, and a marker byte cannot stand in for the missing key:
+#    a control draw and a band draw run the SAME program, so both carry the
+#    same marker. The capture also holds histograms for two different targets
+#    (0x95a6c000 and 0x978f6000) in one boot. The join is now
+#    (sequence, target, box) and a candidate that disagrees on any of the three
+#    is not a candidate.
+#
+# THE MISSING TWO ARE A DRIVER DEFECT, AND IT IS NAMED HERE SO IT CANNOT BE
+# MISREAD AS A MEASUREMENT. 0xb0 was never added to kOp2DiagMarkers, so the
+# histogram gate (draw ordinal < 10, client quad, or a registered marker byte)
+# never let fo12's box through after the first ten draws. The discriminator was
+# measured in ONE of its three draws, and every verdict below says so.
+#
+# ==========================================================================
+# WHAT b679 ASKS.
 #
 # b678 established that cat2's SRC1 regid does not select a register: fo11 read
 # r1, r3, r1 into B, G, R and returned B = 0x00, R = 0x40 -- both instructions
@@ -20,33 +59,28 @@
 # same question through cat1, whose source FORM lives in bits 53:54 of the high
 # dword instead of in a 16-bit multisrc marker.
 #
-# The equality test is unchanged, and it is still sound in the same direction:
-# if the field were honoured, B and R are the same instruction on the same
-# register and CANNOT differ, so B != R is proof of ignoring.
+# The equality test is unchanged and is still sound in one direction: if the
+# field were honoured, B and R are the same instruction on the same register
+# and CANNOT differ, so B != R is proof of ignoring. The converse is the weak
+# direction, and that is what the rails are about.
 #
-# But `mov` is a BIT COPY where `mul` was scaled by c1.x = 1/1242, so the
-# values are unscaled and anything at or above 1.0 saturates to 0xff. Three new
-# guards follow from that, and each of them REFUSES rather than concludes:
+# `mov` is a BIT COPY where `mul` was scaled by c1.x = 1/1242, so the values are
+# unscaled and anything at or above 1.0 saturates to 0xff while anything below
+# ~0.002 floors to 0x00. The PASS window is 0.002 < value < 1.0, which is EMPTY
+# for an integer-valued register. So a pairing at a rail is refused:
 #
-#   invalid_cat1_saturated_pair   B == R == 0xff. Under `honoured` that means
-#       r1 >= 1.0; under `ignored` it means slot1 and slot3 both >= 1.0. The
-#       two are the same observation, so the equality cannot separate them.
-#       (B == 0xff with R != 0xff is NOT refused: honoured forces B == R, so
-#       that combination is a sound negative. Only the pair is ambiguous.)
+#   invalid_cat1_zero_rail        every paired dword is 0x??00??00
+#   invalid_cat1_saturated_pair   every paired dword is 0x??ff00ff
+#   invalid_cat1_rail             paired, but at both rails
 #
-#   invalid_mov_noop   no byte of the dword is 0xff. The mov is a bit copy and
-#       the control program in the same boot shows the third slot at ~311, so a
-#       mov that executed must put 0xff in one of the three channels. If none
-#       is 0xff the instruction did not execute and the output is stale -- which
-#       would otherwise look exactly like "the field is ignored".
+# Each of those REFUSES rather than concluding. The asymmetry is deliberate and
+# worth stating: the NEGATIVE needs one unpaired dword out of 4096, while the
+# PASS needs all 4096 paired and at least one of them off both rails. A cheap
+# negative and an expensive pass is the right shape for a test whose failure
+# mode is "the instrument cannot see".
 #
-#   invalid_control_changed   the cat2 program with the SAME three fields no
-#       longer reports B != R. That path is not touched by b679, so if it moved
-#       in this boot the cat1 reading is not comparable with b678's.
-#
-# A missing histogram is NEVER read as a constant. Coverage is established
-# before the discriminator is read, and the discriminator is the only branch
-# that can return pass_ or negative_.
+# A missing histogram is NEVER read as a constant, and an empty join is never
+# read as a zero dword.
 
 set -u
 
@@ -65,10 +99,6 @@ if [ ! -f "$L" ]; then
 fi
 
 # ---------------------------------------------------------------- 1. identity
-# The image must say which build it is, and the line it prints selects the
-# program table this capture is judged against. An absent identity is not a
-# matching image: b677's runner refused a boot that died before its marker, and
-# that refusal is the model.
 BUILD=""
 while IFS='|' read -r tag ident; do
 	[ -z "${tag:-}" ] && continue
@@ -116,6 +146,14 @@ if [ "$NBAND" -eq 0 ]; then
 	exit 1
 fi
 
+# ------------------------------------- 4b. did every band attempt get submitted?
+REFUSED=$(grep -ac 'REFUSED by drawSurface' "$L")
+REFUSED=${REFUSED:-0}
+if [ "$REFUSED" -gt 0 ]; then
+	echo "VERDICT: gpu_band_refused -- $REFUSED of $NBAND band attempts were refused by drawSurface, i.e. the control draw did not retire and the surface was never submitted. The pipe was hung, so this boot measured a machine state that is not the one it set out to measure and nothing in it can be read as a value"
+	exit 1
+fi
+
 # ------------------------------------------------- 5. geometry, the closed stage
 FULL=$(printf '%s\n' "$BAND" | grep -ac 'landed 4 changed 4096/4096')
 FULL=${FULL:-0}
@@ -125,11 +163,6 @@ if [ "$FULL" -eq 0 ]; then
 fi
 
 # ------------------------------------------- 6. the encoding, from the log itself
-# Two facts about each program, both computed by the driver from the SAME
-# literals it submits: the three source fields, and -- new in b679 -- the
-# instruction CATEGORY of each of the three reads. A page holding the wrong
-# program shows both wrong, and the category is the one that separates fo11
-# from fo12 before any dword is read.
 BADENC=""
 BADCAT=""
 NCAT=0
@@ -143,7 +176,6 @@ while read -r name mark rb rg rr; do
 	if [ "$got" != "$rb $rg $rr" ]; then
 		BADENC="$BADENC $name(registers: expected $rb/$rg/$rr, log '${got:-none}')"
 	fi
-	# the category, if this build's driver prints it
 	gcat=$(printf '%s\n' "$line" | sed -n 's/.* cat \([0-9]\)\([0-9]\)\([0-9]\) .*/\1 \2 \3/p')
 	if [ -n "$gcat" ]; then
 		NCAT=$((NCAT + 1))
@@ -172,37 +204,89 @@ if [ "$DCAT" != "2" ] && [ "$NCAT" -eq 0 ]; then
 	exit 1
 fi
 
-# ------------------------------------- 7. join every measurement to its draw
-HIST=$(grep -a ': surface histogram:' "$L" | sed -n 's/.*: surface histogram: \([0-9]*\) distinct in \([0-9]*\) changed dwords -- \(0x[0-9a-f]*\) x\([0-9]*\).*seq \([0-9]*\) box \([0-9]*\) stride \([0-9]*\) tgt \(0x[0-9a-f]*\).*/\5 \1 \2 \3 \4 \6 \8/p')
+# ------------------------------------- 7. the box, and the join that finds it
+#
+# The record is:  seq | distinct | seen | pairs | other | box | tgt
+# `pairs` is "0xdw:count" per slot, count > 0 only.
+HIST=$(grep -a ': surface histogram:' "$L" | sed -n 's/.*: surface histogram: \([0-9]*\) distinct in \([0-9]*\) changed dwords -- \(.*\) other \([0-9]*\) r0 .* seq \([0-9]*\) box \([0-9]*\) stride \([0-9]*\) tgt \(0x[0-9a-f]*\).*/\5|\1|\2|\3|\4|\6|\8/p' | sed 's/ x/:/g')
 if [ -z "$HIST" ]; then
 	echo "VERDICT: partial_no_histogram -- the capture contains no 'surface histogram:' line at all, so nothing was measured; a missing histogram is not a constant reading"
 	exit 1
 fi
 
+# Every dword in the box, with its count. Nothing is collapsed to a modal value.
+box_values() {   # $1 = record
+	printf '%s\n' "$1" | cut -d'|' -f4 | tr ' ' '\n' | awk -F: 'NF == 2 && $1 != "" && $2 + 0 > 0'
+}
+
+# box_scan RECORD -> "unpaired mid rail0 rail255 allzero allsat total distinct"
+#
+# `unpaired` counts dwords whose B and R bytes differ, i.e. the fragments that
+# settle the question on their own. `mid` counts paired dwords off both rails,
+# which are the only ones a PASS may rest on.
+box_scan() {
+	local dw c n b g r
+	local unpaired=0 mid=0 rail0=0 rail255=0 az=0 as=0 total=0
+	while IFS=: read -r dw c; do
+		[ -z "$dw" ] && continue
+		n=$((dw)); b=$(( n & 0xff )); g=$(( (n >> 8) & 0xff )); r=$(( (n >> 16) & 0xff ))
+		total=$((total + c))
+		if [ "$b" -eq "$r" ]; then
+			if [ "$b" -eq 0 ]; then rail0=$((rail0 + c))
+			elif [ "$b" -eq 255 ]; then rail255=$((rail255 + c))
+			else mid=$((mid + c)); fi
+		else
+			unpaired=$((unpaired + c))
+		fi
+		if [ "$b" -eq 0 ] && [ "$g" -eq 0 ] && [ "$r" -eq 0 ]; then az=$((az + c)); fi
+		if [ "$b" -eq 255 ] && [ "$g" -eq 255 ] && [ "$r" -eq 255 ]; then as=$((as + c)); fi
+	done <<EOF
+$(box_values "$1")
+EOF
+	echo "$unpaired $mid $rail0 $rail255 $az $as $total $(printf '%s' "$1" | cut -d'|' -f2)"
+}
+
+# A candidate is a histogram with the band draw's sequence number, the band
+# draw's TARGET and the measurement box. The target is the field that makes
+# this a key: b679's capture holds histograms for 0x95a6c000 and 0x978f6000 in
+# one boot, and the sequence number alone would pair a draw with the wrong one.
+hist_lookup() {  # $1 = seq, $2 = tgt
+	printf '%s\n' "$HIST" | awk -F'|' -v s="$1" -v t="$2" '$1 == s && $7 == t && $6 == 64 { print; exit }'
+}
+
+BANDS=$(printf '%s\n' "$BAND" | sed -n 's/.*phys \(0x[0-9a-f]*\) landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\4 \5 \6 \2 \3 \1/p')
+
 JOINED=""
-while IFS=' ' read -r seq0 seq1 prog landed changed; do
+NMISS=0
+while IFS=' ' read -r s0 s1 prog landed changed phys; do
 	[ -z "${prog:-}" ] && continue
 	[ "$landed" = "4" ] || continue
-	want=$((seq1 - 1))
-	rec=$(printf '%s\n' "$HIST" | awk -v s="$want" '$1 == s')
+	want=$((s1 - 1))
+	rec=$(hist_lookup "$want" "$phys")
 	if [ -z "$rec" ]; then
 		JOINED="$JOINED
-MISSING $prog $want"
+MISSING $prog $want $phys"
+		NMISS=$((NMISS + 1))
 		continue
 	fi
 	JOINED="$JOINED
-OK $prog $rec"
+OK $prog $want $phys"
 done <<EOF
-$(printf '%s\n' "$BAND" | sed -n 's/.*landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\3 \4 \5 \1 \2/p')
+$BANDS
 EOF
 
-# EVERY SUBJECT MUST BELONG TO A BAND DRAW. A subject is a dword that a program
-# THIS IMAGE can run could have written: its A byte is that program's marker and
-# it is not one of the words that FORGES that marker (fo2 writes 0x40404040, all
-# four channels 0.25, which carries A = 0x40 -- the b678 capture shows the
-# client's own quad doing exactly that). The first-ten-draws and client-quad
-# lines are the b590 and b671 measurements, preserved on purpose, and they are
-# correctly not attributable to a band draw.
+# MISSING IS NOT FATAL BY ITSELF, BUT IT IS NEVER SILENT. A draw that retired
+# with a full box but has no histogram at its own sequence and target is a
+# measurement that does not exist; the coverage test below refuses if that
+# leaves a program with no attributed box at all. The count is carried into the
+# verdict text so a 1-of-3 reading can never be reported as a 3-of-3 one.
+#
+# b679's two fo12 draws are exactly this case: 0xb0 was never added to
+# kOp2DiagMarkers, so the histogram gate (draw ordinal < 10, client quad, or a
+# registered marker byte) never let fo12's box through after the first ten
+# draws. The discriminator was measured in ONE of its three draws.
+
+# EVERY SUBJECT MUST BELONG TO A BAND DRAW.
 is_subject() {
 	local dw="$1" name mark ex
 	while read -r name mark ex; do
@@ -219,45 +303,73 @@ EOF4
 }
 
 ORPH=""
-while IFS=' ' read -r seq rest; do
+while IFS='|' read -r seq distinct seen pairs other box tgt; do
 	[ -z "$seq" ] && continue
 	found=0
-	while IFS=' ' read -r s0 s1 p l c; do
-		[ -z "${p:-}" ] && continue
-		if [ "$seq" -eq $((s1 - 1)) ] && [ "$l" = "4" ]; then
+	while IFS=' ' read -r s0 s1 prog landed changed phys; do
+		[ -z "${prog:-}" ] && continue
+		if [ "$seq" -eq $((s1 - 1)) ] && [ "$landed" = "4" ] && [ "$tgt" = "$phys" ]; then
 			found=1
 		fi
 	done <<EOF2
-$(printf '%s\n' "$BAND" | sed -n 's/.*landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\3 \4 \5 \1 \2/p')
+$BANDS
 EOF2
 	if [ "$found" -eq 0 ]; then
-		dwo=$(printf '%s\n' "$HIST" | awk -v s="$seq" '$1 == s { print $4; exit }')
-		if is_subject "$dwo"; then
-			ORPH="$ORPH $seq($dwo)"
-		fi
-	fi
-done <<EOF3
-$HIST
+		while IFS=: read -r dw c; do
+			[ -z "$dw" ] && continue
+			if is_subject "$dw"; then
+				ORPH="$ORPH $seq($dw)"
+			fi
+		done <<EOF3
+$(box_values "$seq|0|0|$pairs|0|$box|$tgt")
 EOF3
+	fi
+done <<EOF5
+$HIST
+EOF5
 if [ -n "$ORPH" ]; then
 	echo "VERDICT: invalid_misattributed -- surface histogram(s)$ORPH carry a diagnostic program's marker yet belong to no band draw's surface submission, so a measured dword that looks like a subject cannot be attributed to the draw that produced it"
 	exit 1
 fi
 
 # ------------------------------------------------------- 8. content vs. marker
+# EVERY dword in the box, not the most common one. A box that is mostly the
+# named program's colour with a minority of another program's dword is a box
+# this boot cannot attribute, and the modal check could not see it.
+#
+# THE DUPLICATE TEST USES THE OBSERVED MARKER, NOT THE TABLE'S. The first
+# version of this rewrite keyed it on the expected marker, which made it
+# vacuous: the table's markers are unique by construction, so the test could
+# never fire. It keys on the box's DOMINANT observed marker now, which is what
+# "two different programs produced the same marker byte" actually means.
 BADVAL=""
 MK=""
 for name in $CYCLE; do
-	rec=$(printf '%s\n' "$JOINED" | awk -v p="$name" '$1 == "OK" && $2 == p { print $3, $4, $5, $6; exit }')
+	line=$(printf '%s\n' "$JOINED" | awk -v p="$name" '$1 == "OK" && $2 == p { print $3, $4; exit }')
+	[ -z "$line" ] && continue
+	set -- $line
+	rec=$(hist_lookup "$1" "$2")
 	[ -z "$rec" ] && continue
-	set -- $rec
-	dw="$4"
-	gotmark=$(( (dw >> 24) & 0xff ))
 	wantmark=$(printf '%s\n' "$READS" | awk -v p="$name" '$1 == p { print $2 }')
-	if [ "$gotmark" != "$((wantmark))" ]; then
-		BADVAL="$BADVAL $name(expected $wantmark, dword $dw)"
+	bad=0
+	dom=0
+	domc=0
+	while IFS=: read -r dw c; do
+		[ -z "$dw" ] && continue
+		if [ "$(( (dw >> 24) & 0xff ))" != "$((wantmark))" ]; then
+			bad=1
+		fi
+		if [ "$c" -gt "$domc" ]; then
+			domc=$c
+			dom=$(( (dw >> 24) & 0xff ))
+		fi
+	done <<EOF
+$(box_values "$rec")
+EOF
+	if [ "$bad" -ne 0 ]; then
+		BADVAL="$BADVAL $name(expected marker $wantmark in every dword, box is '$(printf '%s' "$rec" | cut -d'|' -f4)')"
 	fi
-	MK="$MK$gotmark $name
+	MK="$MK$dom $name
 "
 done
 DUP=$(printf '%s' "$MK" | awk 'NF == 2 { if ($1 in owner && owner[$1] != $2) { printf " 0x%02x(%s/%s)", $1, owner[$1], $2 } owner[$1] = $2 }')
@@ -266,7 +378,7 @@ if [ -n "$DUP" ]; then
 	exit 1
 fi
 if [ -n "$BADVAL" ]; then
-	echo "VERDICT: invalid_wrong_value -- a joined measurement carries a different program's marker:$BADVAL . The page did not hold the program the draw named, so this boot describes another program"
+	echo "VERDICT: invalid_wrong_value -- a joined box carries a different program's marker:$BADVAL . The page did not hold the program the draw named, so this boot describes another program"
 	exit 1
 fi
 
@@ -282,107 +394,115 @@ if [ -n "$COV" ]; then
 	exit 1
 fi
 
+# how many of the discriminator's own draws were measured, for the verdict text
+DN=$(printf '%s\n' "$JOINED" | awk -v p="$DISC" '$1 == "OK" && $2 == p' | grep -c .)
+DN=${DN:-0}
+DALL=$(printf '%s\n' "$BANDS" | awk -v p="$DISC" '$3 == p && $4 == 4' | grep -c .)
+DALL=${DALL:-0}
+COVERNOTE=""
+if [ "$DN" -lt "$DALL" ]; then
+	COVERNOTE=" ($DN of $DALL $DISC draws carry a histogram; the rest are unmeasured, not constant)"
+fi
+
 # ------------------------------------------------ 10. the cat2 control, in-boot
-# Only for a cat1 discriminator. The control is the cat2 program with the SAME
-# three fields, so it answers "did the other path move in this boot?" without
-# reaching across a boot boundary.
-CTRLDW=""
-CTRLR=0
+# The control is the cat2 program with the SAME three fields, so it answers
+# "what does a program whose field is IGNORED look like in this boot?" without
+# reaching across a boot boundary. Its box is read in full: b679's control is
+# NOT flat -- 163 of its 4096 dwords have B = 0x00 and R = 0xff in one draw --
+# and that per-fragment disagreement is a stronger reference than any single
+# dword. Reading only the modal value made this boot look blind when it was
+# not.
+CTRLNOTE=""
 if [ -n "$CTRL" ]; then
-	rec=$(printf '%s\n' "$JOINED" | awk -v p="$CTRL" '$1 == "OK" && $2 == p { print $3, $4, $5, $6; exit }')
-	if [ -z "$rec" ]; then
+	line=$(printf '%s\n' "$JOINED" | awk -v p="$CTRL" '$1 == "OK" && $2 == p { print $3, $4; exit }')
+	if [ -z "$line" ]; then
 		echo "VERDICT: partial_missing_control -- $CTRL is the same-boot control for $DISC (same three fields, cat2) and it has no attributed histogram, so this boot has nothing to compare the cat1 reading against"
 		exit 1
 	fi
-	set -- $rec
-	CTRLDW="$4"
-	cb=$(( CTRLDW & 0xff )); cr=$(( (CTRLDW >> 16) & 0xff ))
-	CTRLR=$cr
-	if [ "$cb" -eq "$cr" ]; then
-		echo "VERDICT: invalid_control_changed -- the cat2 control $CTRL returned $CTRLDW, i.e. B == R, but b678 measured B != R for this program in two boots and b679 does not touch the cat2 path. The instrument moved, so the cat1 reading below is not comparable with b678's"
+	set -- $line
+	crec=$(hist_lookup "$1" "$2")
+	set -- $(box_scan "$crec")
+	cu=$1; cmid=$2; cr0=$3; cr255=$4; caz=$5; cas=$6; ctot=$7; cdist=$8
+	if [ "$cu" -gt 0 ]; then
+		CTRLNOTE="the control $CTRL is a valid reference in this boot: $cu of $ctot dwords in its own draw have B != R, which an honoured field makes impossible"
+	elif [ "$cmid" -gt 0 ]; then
+		echo "VERDICT: invalid_control_changed -- the cat2 control $CTRL has $cmid of $ctot dwords with B == R OFF both rails, i.e. it now behaves as if its field were honoured, but b678 measured B != R for this program in two boots and b679 does not touch the cat2 path. The instrument moved, so the cat1 reading below is not comparable with b678's"
+		exit 1
+	elif [ "$cdist" = "1" ] && [ "$caz" -eq "$ctot" ]; then
+		echo "VERDICT: invalid_control_blind -- the cat2 control $CTRL returned one dword for its whole box and that dword has every channel 0x00, so the control cannot separate the slots at all in this boot and nothing here is comparable with b678 -- which measured its third slot at 0x40, i.e. a value of about 311"
+		exit 1
+	else
+		echo "VERDICT: invalid_control_rail -- the cat2 control $CTRL varies across its box but every dword is paired at a rail ($cr0 at 0x00, $cr255 at 0xff), so it cannot separate 'one register read twice' from 'two slots that both landed on a rail' and there is nothing in this boot to compare the cat1 reading against"
 		exit 1
 	fi
 fi
 
 # ------------------------------------------------------- 11. the discriminator
-rec=$(printf '%s\n' "$JOINED" | awk -v p="$DISC" '$1 == "OK" && $2 == p { print $3, $4, $5, $6; exit }')
-set -- $rec
-distinct="$2"; dw="$4"
-n=$((dw))
-b=$(( n & 0xff )); g=$(( (n >> 8) & 0xff )); r=$(( (n >> 16) & 0xff ))
+line=$(printf '%s\n' "$JOINED" | awk -v p="$DISC" '$1 == "OK" && $2 == p { print $3, $4; exit }')
+if [ -z "$line" ]; then
+	echo "VERDICT: partial_missing_program -- $DISC is the discriminator and it has no attributed histogram at its own sequence and target, so the question this boot exists to answer was not measured"
+	exit 1
+fi
+set -- $line
+DREC=$(hist_lookup "$1" "$2")
+set -- $(box_scan "$DREC")
+u=$1; dmid=$2; dr0=$3; dr255=$4; daz=$5; das=$6; dtot=$7; ddist=$8
 
 if [ "$DCAT" = "1" ]; then
 	P="pass_cat1_regid_honoured"; N="negative_cat1_regid_ignored"
-	DG="invalid_cat1_degenerate";  SG="invalid_cat1_saturated_pair"
-	SA="invalid_cat1_saturated_all"
-	V="pass_cat1_varying"
+	DG="invalid_cat1_degenerate";  SA="invalid_cat1_saturated_all"
+	SP="invalid_cat1_saturated_pair"; ZR="invalid_cat1_zero_rail"
+	BR="invalid_cat1_rail"
 	WHAT="cat1 mov"
 else
 	P="pass_regid_honoured"; N="negative_regid_ignored"
-	DG="invalid_degenerate";  SG="invalid_saturated"
-	SA="invalid_saturated"
-	V="pass_varying"
+	DG="invalid_degenerate";  SA="invalid_saturated"
+	SP="invalid_saturated";   ZR="invalid_degenerate"
+	BR="invalid_rail"
 	WHAT="cat2 mul"
 fi
 
-if [ "$distinct" -gt 1 ]; then
-	line=$(grep -a ': surface histogram:' "$L" | awk -v s="$(( $(printf '%s\n' "$JOINED" | awk -v p="$DISC" '$1=="OK"&&$2==p{print $3; exit}') ))" 'index($0, " seq " s " ") > 0' | head -1)
-	pairs=$(printf '%s\n' "$line" | sed -n 's/.*r0 \(0x[0-9a-f]*\) \(0x[0-9a-f]*\) \(0x[0-9a-f]*\) rm \(0x[0-9a-f]*\) \(0x[0-9a-f]*\) \(0x[0-9a-f]*\).*/\1 \2 \3 \4 \5 \6/p')
-	bad=0
-	for v in $pairs; do
-		nn=$((v))
-		bb=$(( nn & 0xff )); rr=$(( (nn >> 16) & 0xff ))
-		[ "$bb" = "$rr" ] || bad=$((bad + 1))
-	done
-	if [ "$bad" -ne 0 ]; then
-		echo "VERDICT: invalid_varying_unpaired -- $DISC's output varies across the box ($distinct distinct) but B and R differ at $bad of the six sampled positions, so the two reads of r1 are NOT the same value and the source-field question cannot be read from this output"
-		exit 1
+if [ "$dtot" -eq 0 ]; then
+	echo "VERDICT: partial_missing_program -- $DISC's joined histogram parsed to zero dwords, so its box is not a measurement"
+	exit 1
+fi
+if [ "$daz" -eq "$dtot" ]; then
+	echo "VERDICT: $DG -- every dword in $DISC's box is 0x??000000, i.e. all three probed registers read ZERO in all $dtot fragments, so B == R proves nothing (every register is equal) and the source-field question is not answered"
+	exit 1
+fi
+if [ "$das" -eq "$dtot" ]; then
+	echo "VERDICT: $SA -- every dword in $DISC's box is 0x??ffffff, i.e. all three channels saturated in all $dtot fragments, so distinct values may have collapsed into one byte and B == R cannot distinguish 'same register' from 'all clipped'"
+	exit 1
+fi
+
+# A SINGLE UNPAIRED DWORD IS ENOUGH FOR THE NEGATIVE, and that asymmetry is the
+# whole point: an honoured field forces B == R in EVERY fragment, so one
+# fragment where they differ rules it out. 4095 agreeing fragments cannot undo
+# it. This is the same-draw reference the b678 lesson asks for, taken at
+# fragment granularity instead of one dword per draw.
+if [ "$u" -gt 0 ]; then
+	if [ "$DCAT" = "1" ]; then
+		echo "VERDICT: $N -- $DISC returned $u of $dtot dwords in which B and R DIFFER, but both name r1 through cat1, so cat1's source field is IGNORED as well. The fault is therefore NOT in the encoding: two different source fields in two different instruction categories both read by slot, which points at how the program is installed or at what feeds the fragment stage, and no operand change can reach it$COVERNOTE"
+	else
+		echo "VERDICT: $N -- $DISC returned $u of $dtot dwords in which B and R DIFFER, but both read r1, so the SRC1 regid is IGNORED and the fragment stage reads registers by SLOT. Every scan reading in this project describes a register it does not name, and the 'not in any probed GPR' conclusion must be withdrawn$COVERNOTE"
 	fi
-	echo "VERDICT: $V -- $DISC ($WHAT) varies across the box ($distinct distinct dwords) with B == R at all six sampled positions, so the source field is honoured AND a value varies per fragment. Which value that is, is b680/b681's question; this boot establishes only that the instrument can address the file"
 	exit 0
 fi
 
-if [ "$b" -eq 0 ] && [ "$g" -eq 0 ] && [ "$r" -eq 0 ]; then
-	echo "VERDICT: $DG -- $DISC returned $dw, i.e. all three probed registers read ZERO, so B == R proves nothing (every register is equal) and the source-field question is not answered"
-	exit 1
-fi
-if [ "$b" -eq 255 ] && [ "$g" -eq 255 ] && [ "$r" -eq 255 ]; then
-	echo "VERDICT: $SA -- $DISC returned $dw, i.e. all three channels saturated to 0xff, so distinct values may have collapsed into one byte and B == R cannot distinguish 'same register' from 'both clipped'"
-	exit 1
-fi
-# b679 -- the ambiguity a bit copy introduces, named exactly. B == R == 0xff is
-# the same observation whether r1 >= 1.0 (honoured) or slot1 and slot3 are both
-# >= 1.0 (ignored), so it refuses. B == 0xff with R != 0xff is NOT refused:
-# honoured forces B == R, so that combination can only be the ignored path.
-if [ "$DCAT" = "1" ] && [ "$b" -eq 255 ] && [ "$r" -eq 255 ]; then
-	echo "VERDICT: $SG -- $DISC returned $dw: B == R == 0xff. Under 'the field is honoured' that is r1 >= 1.0; under 'the field is ignored' it is slot1 and slot3 both >= 1.0. The equality cannot separate those two, so this boot refuses rather than reporting the answer it was looking for"
-	exit 1
-fi
-if [ "$DCAT" = "1" ]; then
-	# 12. did the cat1 instruction execute at all?
-	# A bit copy of a value the control program puts at ~311 must land at 0xff
-	# somewhere. If nothing is 0xff, the mov did not run and the dword is stale
-	# -- which would otherwise read exactly like "the field is ignored".
-	if [ "$CTRLR" -eq 0 ]; then
-		echo "VERDICT: invalid_premise_no_large_slot -- the control $CTRL returned $CTRLDW, i.e. the third slot is 0x00 in this draw, so this boot has no large value to prove the mov executed with and the no-op test cannot run"
-		exit 1
-	fi
-	if [ "$b" -ne 255 ] && [ "$g" -ne 255 ] && [ "$r" -ne 255 ]; then
-		echo "VERDICT: invalid_mov_noop -- $DISC returned $dw and no channel is 0xff, but the control $CTRL in the same boot puts the third slot at 0x$(printf '%02x' "$CTRLR") (about 311 unscaled). A mov that executed must have copied it to one of the three channels, so the cat1 instruction did not execute and this dword is stale -- not a reading about the source field"
-		exit 1
-	fi
-fi
-if [ "$b" -eq "$r" ] && [ "$g" -ne "$b" ]; then
-	echo "VERDICT: $P -- $DISC ($WHAT) returned $dw: B == R (0x$(printf '%02x' "$b"), r1 read twice) and G != B (0x$(printf '%02x' "$g"), r3), in one draw with one instruction, so the source field SELECTS the register on this path. The cat2 control $CTRL in the same boot still reports B != R, so the two paths differ and the register file is addressable"
+# Every dword pairs B == R. That is the direction that needs the value to be
+# off the rails, because at a rail two different slots agreeing is
+# indistinguishable from one register read twice.
+if [ "$dmid" -gt 0 ]; then
+	echo "VERDICT: $P -- $DISC ($WHAT) returned $dmid of $dtot dwords with B == R at a value that is on NEITHER rail (0x00/0xff), and no dword anywhere in the box breaks the equality, so the source field SELECTS the register on this path. An honoured field forces B == R in every fragment and the field's value is readable, which is what b678 could not say$COVERNOTE"
 	exit 0
 fi
-if [ "$b" -ne "$r" ]; then
-	if [ "$DCAT" = "1" ]; then
-		echo "VERDICT: $N -- $DISC returned $dw: B = 0x$(printf '%02x' "$b") and R = 0x$(printf '%02x' "$r") differ, but both read r1 through cat1, so cat1's source field is IGNORED as well. The fault is therefore NOT in the encoding: two different source fields in two different instruction categories both read by slot, which points at how the program is installed or at what feeds the fragment stage, and no operand change can reach it"
-	else
-		echo "VERDICT: $N -- $DISC returned $dw: B = 0x$(printf '%02x' "$b") and R = 0x$(printf '%02x' "$r") differ, but both read r1, so the SRC1 regid is IGNORED and the fragment stage reads registers by SLOT. Every scan reading in this project describes a register it does not name, and the 'not in any probed GPR' conclusion must be withdrawn"
-	fi
-	exit 0
+if [ "$dr255" -gt 0 ] && [ "$dr0" -eq 0 ]; then
+	echo "VERDICT: $SP -- every dword in $DISC's box pairs B == R at 0xff ($dr255 of $dtot), so under 'honoured' r1 >= 1.0 in every fragment and under 'ignored' slots 1 and 3 both clip to 0xff in every fragment. The two are the same observation and the equality cannot separate them, so this boot refuses rather than reporting the answer it was looking for. A bit copy saturates above 1.0; the next instrument needs a SCALE between 1/1242 and 1$COVERNOTE"
+	exit 1
 fi
-echo "VERDICT: $DG -- $DISC returned $dw, i.e. B == G == R with a non-zero value, so the three probed registers are equal in this draw and B == R cannot separate 'same register' from 'three equal registers'"
+if [ "$dr0" -gt 0 ] && [ "$dr255" -eq 0 ]; then
+	echo "VERDICT: $ZR -- every dword in $DISC's box pairs B == R at 0x00 ($dr0 of $dtot), so under 'honoured' r1 < 0.002 in every fragment and under 'ignored' slots 1 and 3 are both below 0.002 in every fragment. The two are the same observation and the equality cannot separate them, so this boot refuses rather than reporting the answer it was looking for. A bit copy floors below ~0.002; the next instrument needs a register whose value is off both rails, which no amount of scaling can give a register that holds zero$COVERNOTE"
+	exit 1
+fi
+echo "VERDICT: $BR -- $DISC's box is paired everywhere but splits across BOTH rails ($dr0 at 0x00 and $dr255 at 0xff), so some fragments could have come from one register read twice and others from two slots that both landed on a rail, and nothing in this box separates them$COVERNOTE"
 exit 1

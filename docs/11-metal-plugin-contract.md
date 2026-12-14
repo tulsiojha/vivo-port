@@ -17461,3 +17461,104 @@ One runner defect was found and fixed on the way, and it is the same class as b6
 present, because `grep -q` exits at the first match, `strings` dies of SIGPIPE, and the pipeline takes
 the failure. It refused a correct image with "does not carry the identity string". `grep -c` reads to
 the end and is safe. A check must report on its subject, not on its own plumbing.
+
+## §7.233 — b679 RESULT: the cat1 instrument is scale-blind, and the capture was read wrong three times
+
+**Verdict on the boot:** `invalid_cat1_zero_rail`. Not a result about the register file — a refusal
+that says the instrument could not see.
+
+### What was measured
+
+Two boots, both reproducing the same discriminator output, so the reading is not a fluke of one boot:
+
+| program | cat | what it reads | box (4096 dwords) |
+|---|---|---|---|
+| fo12 | 1 (`mov.f32f32`) | r1, r3, r1 | `0xb000ff00` ×149, `0xb0000000` ×3947 |
+| fo11 | 2 (`mul.f32f32`, control) | r1, r3, r1 | `0xa0000000` ×3923, `0xa0ff0000` ×163 |
+| fo6 | 2 (`mul.f32f32`) | r1, r2, r3 | `0x40000000` ×3923, `0x40ff0000` ×163 |
+
+Run 1 (`out/b679-cycle-run1.log`) gave `0xb000ff00` ×158 / `0xb0000000` ×3938 and wedged 16 of 18 band
+attempts; run 2 (`out/b679-cycle.log`) landed all ten. The wedge was a flaky boot, not the image.
+
+**fo12's box pairs B == R at 0x00 in every one of the 4096 dwords.** Under "the field is honoured" that
+means r1 < 0.002 in every fragment; under "ignored" it means slot 1 and slot 3 are both below 0.002 in
+every fragment. Those are the same observation, so the equality cannot separate them and the boot
+refuses. **b679 did not measure register selection.** A bit copy floors anything below ~0.002 and
+saturates anything at or above 1.0, so its PASS window is `0.002 < value < 1.0` — empty for an
+integer-valued register, which is what r1 is.
+
+### What the boot did establish, and it is worth more than the question it was asked
+
+1. **cat1's bits 53:54 select the source FORM, and that is measured, not derived.** fo12's fourth
+   instruction is `mov.f32f32 r0.w, 0xb0/255` — the same `mov` opcode as the other three, with the form
+   field at `10` (immediate) instead of `00` (GPR). Its box carries `A = 0xb0` in 4096 of 4096 dwords.
+   The constant can only arrive through the immediate form. b621 (`mov r0.w, 1.00` → `A = 0xff`) and
+   b673/b674 (`mov r0.w, 0.25` → `A = 0x40`) had already measured that form; b679 shows it working in
+   the same program that reads B/G/R through the GPR form. The form field is consulted.
+
+2. **The control's field is ignored, now at fragment granularity.** In one draw, 163 of fo11's 4096
+   dwords have `B = 0x00` and `R = 0xff`. Both instructions name r1. An honoured field makes them equal
+   in every fragment; they are not. b678's evidence was one dword per draw (`B = 0x00, R = 0x40`);
+   this is the same conclusion with a simultaneous reference inside one fragment, 163 times.
+
+3. **The box is not flat, and that is new.** Every b678 box was `1 distinct`. Every b679 box is
+   `4 distinct`. fo6 and fo11 put their third slot at `0x40` (≈311 under 1/1242) in 3923 fragments and
+   at `0xff` (≥1242) in 163; fo12 puts r3 at `0xff` in 149. Two values, not a ramp — a step. This is
+   the first per-fragment structure this project has seen, and §7.226's "the coordinate arrives as the
+   target's centre, not per fragment" is now a statement about a *modal* value only.
+
+   The confound must be stated: b679 also changed the cycle from `fo6/fo7/fo8/fo11` to
+   `fo12/fo11/fo6/fo11`, so every program's cycle position — and therefore its arm — moved. The
+   bimodality cannot be attributed to the cat1 program, because the control moved with it. That is a
+   one-variable violation in the b679 image, recorded here rather than argued away.
+
+### The capture was read wrong three times, and all three are now fixtures
+
+1. **The modal dword is not the measurement.** The old verdict took the most common dword per draw and
+   discarded the other three histogram slots. fo11's modal value is `0xa0000000`, so the control read as
+   "all channels zero" and the verdict said `invalid_control_blind` — while 163 fragments in that same
+   box had `B ≠ R`. The verdict now reads all four slots, weighted by count.
+
+2. **Guard order made three guards unreachable.** The rail guard sat before the no-op and premise
+   guards, so a dword that should have produced `invalid_mov_noop` produced `invalid_cat1_rail`. The
+   specific diagnosis is now tested before the general one — and `invalid_mov_noop` and
+   `invalid_premise_no_large_slot` are **withdrawn**: their diagnosis ("the instruction did not
+   execute") cannot be supported, because `changed 4096/4096` plus the marker attribution already
+   establishes that the program wrote the box, and an absence of `0xff` is exactly what a register
+   holding a value below 1.0 produces. *Never infer a cause from an absence.*
+
+3. **The join did not check the target.** A band draw and its histogram were paired on a sequence
+   number alone. The sequence number is the same counter on both lines — 8 of b679's 10 band draws
+   match exactly — but one boot holds histograms for two targets (`0x95a6c000`, `0x978f6000`), and a
+   control draw and a band draw run the same program so they carry the same marker byte. The join is
+   now `(sequence, target, box)`.
+
+### The driver defect that cost two of the three discriminator measurements
+
+`0xb0` was never added to `kOp2DiagMarkers`. The histogram gate is `draw ordinal < 10 || client quad ||
+a registered marker byte`, so after the first ten draws **fo12's box stopped being histogrammed** and
+the discriminator was measured in **one of its three draws**. From the log that is indistinguishable
+from a measurement that was taken and lost — which is why `tools/ir3.py check` now holds
+`kOp2DiagMarkers` to `kOp2FsProgs` and fails if any program's marker is unregistered. Verified by
+deleting `0xB0U` again: the check fires.
+
+A second printer defect was found in the same pass and is the same class as everything else here:
+`hv[hn] = meas[b]` stored the value from the **raw readback** while the count came from the **compacted
+box**. `meas` is strided at the surface pitch, so for `b >= box` it is a pixel *outside* the measurement
+window. The b679 capture shows the fingerprint — three of the four slots printed the same dword with a
+count of 1 each. The counts were right and the identities were not. Fixed to `gOP2DrawBox[b]`.
+
+### Harness
+
+31 fixtures, **27 distinct verdicts**, four deliberate duplicates (`forge` and `oneunpaired` prove a
+fault does *not* fire; `wrongtarget` and `wrongbox` are second routes to the same diagnosis). The
+baseline world is the b679 capture box for box, so the suite's first answer is the answer the machine
+gave. Load-bearing proved by deletion: removing the orphan check's target comparison turns
+`wrongtarget` from `invalid_misattributed` into `partial_missing_program`.
+
+### Next
+
+The question "does the source field select the register" is **not** answerable with a bit copy of a
+register that holds an integer, and no scale can help a register that holds zero. The instrument that
+can answer it needs a register whose value is off both rails, which means measuring `r3` (≈311) rather
+than `r1` (≈0), with a scale in `(1/1242, 1)`.

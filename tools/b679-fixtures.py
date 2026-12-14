@@ -5,27 +5,34 @@
     tools/b679-fixtures.py --keep     leave out/b679fx-* on disk
 
 WHY THIS EXISTS. The harness that reads a capture is code, and in this series it
-has been wrong five times: b676 run 1 attributed a histogram to the wrong
+has been wrong six times: b676 run 1 attributed a histogram to the wrong
 program, b673 and b674 each read another program's dword, b677's expected values
-came from a comment that was itself wrong, and b678's own fixture set caught its
-own control line and its own `printf | grep` filename bug. None were hardware
-faults.
+came from a comment that was itself wrong, b678's own fixture set caught its own
+control line, and b679's caught a rail guard that made three other guards
+unreachable.
 
-b679 adds three guards that exist because `mov` is a BIT COPY where `mul` was
-scaled by 1/1242, so values at or above 1.0 saturate:
-`invalid_cat1_saturated_pair`, `invalid_mov_noop`, `invalid_control_changed`.
-Each of them can be wrong in a way that matters:
-  * a no-op guard that fires on a good boot wastes a boot;
-  * a no-op guard that is MISSING turns "the instruction did not run" into
-    "the field is ignored" -- the exact false negative this boot is for.
-So each guard gets a fixture that makes it fire, and a baseline that proves it
-does not fire on a good boot.
+WHAT THE b679 BOOT TAUGHT IT, AFTER THE BOOT. Three defects that no fixture had
+covered, and each of them is now a fixture of its own:
+
+  * THE MODAL DWORD IS NOT THE MEASUREMENT. The old verdict read one dword per
+    draw. b679's control box is `4 distinct -- 0xa0000000 x3923 0xa0ff0000
+    x163`: the modal value says every channel is zero, and 163 fragments in the
+    same box have B = 0x00 and R = 0xff. Reading the modal value called a
+    perfectly good reference "blind". `railonly` is that capture, verbatim.
+
+  * THE JOIN DID NOT CHECK THE TARGET. A band draw and its histogram were paired
+    on a sequence number alone; b679's capture holds histograms for 0x95a6c000
+    AND 0x978f6000 in one boot, plus histograms for control draws. `wrongtarget`
+    makes a histogram with the right sequence number and the wrong address.
+
+  * A MISSING HISTOGRAM WAS READ AS A ZERO DWORD. An empty join produced
+    `set --` with no arguments and `$(( ))` read it as 0, i.e. as the dword
+    0x00000000 -- the one value that must never be invented. `nojoint` is a
+    discriminator with no candidate at all.
 
 THE LOG IS BUILT FROM THE ENCODER, NOT FROM MEMORY. The `src` words and the
 `cat` triple in every synthetic band line come from tools/ir3.py's own program
-table, so a fixture cannot assert a word the driver would never emit. That is
-the b678 lesson ("a string you remember is not a string the code emits") made
-structural: there is nothing to remember.
+table, so a fixture cannot assert a word the driver would never emit.
 
 Each fixture is written as out/b679fx-<name>-cycle.log and read by
 tools/b679-verdict.sh <name>, i.e. through the same entry point a real capture
@@ -53,23 +60,26 @@ CAT = {n: p.get("cat", 2) for n, p in PROG.items()}
 IDENT = {"b678": ir3.build("b678")["ident"], "b679": ir3.build("b679")["ident"]}
 CYCLE = {"b678": ir3.build("b678")["cycle"], "b679": ir3.build("b679")["cycle"]}
 
+PHYS = "0x95a6c000"
+OTHER_PHYS = "0x978f6000"
+
 
 def dword(prog, b=0x00, g=0x00, r=0x80):
     return ((MARK[prog] << 24) | ((r & 0xFF) << 16) |
             ((g & 0xFF) << 8) | (b & 0xFF))
 
 
-# A coherent world in which the cat1 field IS honoured and the cat2 control is
-# intact: fo12 reads r1 into B and R (both 0x00) and r3 into G (0xff, because a
-# bit copy of a value the mul path puts at ~311 saturates); fo11 reads r1 into B
-# and R too, but through mul, so B = 0x00 and R = 0xff -- which is b678's
-# measurement. fo6 keeps its b674-b678 reading.
+# THE BASELINE IS THE b679 CAPTURE, NOT A HOPED-FOR WORLD. Every box below is
+# the box that boot actually measured. fo12's is `0xb000ff00 x149 0xb0000000
+# x3947`; fo11's and fo6's are `...0000 x3923 ...ff0000 x163`. A baseline that
+# is the real capture means the suite's first answer is the answer the machine
+# gave, and every other fixture is a named departure from it.
 BASE = {
-    "fo12": dword("fo12", b=0x00, g=0xFF, r=0x00),
-    "fo11": dword("fo11", b=0x00, g=0x00, r=0xFF),
-    "fo6":  dword("fo6",  b=0x00, g=0x00, r=0x40),
-    "fo7":  dword("fo7",  b=0x00, g=0x00, r=0x40),
-    "fo8":  dword("fo8",  b=0x00, g=0x00, r=0x40),
+    "fo12": [(0xB000FF00, 149), (0xB0000000, 3947)],
+    "fo11": [(0xA0000000, 3923), (0xA0FF0000, 163)],
+    "fo6":  [(0x40000000, 3923), (0x40FF0000, 163)],
+    "fo7":  [(dword("fo7", b=0x00, g=0x00, r=0x40), 4096)],
+    "fo8":  [(dword("fo8", b=0x00, g=0x00, r=0x40), 4096)],
 }
 
 
@@ -82,15 +92,21 @@ class Log:
         self.seq = 100          # drawInto()'s counter; 2 per band draw
         self.captured = True
         self.ident = IDENT[build]
-        self.style = build      # which band-line shape the driver printed
+        self.style = build
         self.cycle = CYCLE[build]
 
-    def band(self, prog, dw, distinct=1, changed=4096, landed=4, hist=True,
-             enc=None, hist_seq=None, band_line=True, samples=None,
-             cat=None, style=None):
+    def band(self, prog, top, landed=4, hist=True, enc=None, hist_seq=None,
+             band_line=True, cat=None, style=None, refused=False, phys=None,
+             hist_phys=None, distinct=None, hist_box=64):
+        if refused:
+            self.lines.append(
+                "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 REFUSED by "
+                "drawSurface -- the reason is the line above this one")
+            return self
         s0 = self.seq
         s1 = s0 + 2
         self.seq = s1
+        phys = phys or PHYS
         rb, rg, rr = enc if enc else READS[prog]
         if band_line:
             w = ir3.program(PROG[prog])
@@ -117,23 +133,33 @@ class Log:
                     "0x%08x -> B r%d.x G r%d.x R r%d.x -- no texel predicted; "
                     "fields decoded from the words"
                     % (prog, c[0], c[1], c[2], w[0], w[2], w[4], rb, rg, rr))
+        first = top[0][0] if top else 0
         self.lines.append(
-            "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys 0x95a4b000 "
+            "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys %s "
             "landed %u changed %u/4096 first 0x%08x rows 0..63 cols 0..63 "
             "outside 1 us 41286 lock 1 waited 0 band 1242x512 seq %u..%u "
-            "prog ca_uber_fragment_lp0_cp0_%s" % (landed, changed, dw, s0, s1,
-                                                  prog))
+            "prog ca_uber_fragment_lp0_cp0_%s"
+            % (phys, landed, sum(c for _, c in top) if landed == 4 else 0,
+               first, s0, s1, prog))
         if hist:
             hs = s0 + 1 if hist_seq is None else hist_seq
-            six = samples if samples else [dw] * 6
+            slots = list(top[:4])
+            other = sum(c for _, c in top[4:])
+            while len(slots) < 4:
+                slots.append((0x00000000, 0))
+            if distinct is None:
+                distinct = len([t for t in top if t[1] > 0])
+            seen = sum(c for _, c in top)
+            fmt = ("OP2 GPU8916 F4b: surface histogram: %u distinct in %u "
+                   "changed dwords -- " + " ".join(["0x%08x x%u"] * 4) +
+                   " other %u r0 0x%08x 0x%08x 0x%08x rm 0x%08x 0x%08x "
+                   "0x%08x seq %u box %u stride 1280 tgt %s mark 1")
             self.lines.append(
-                "OP2 GPU8916 F4b: surface histogram: %u distinct in %u changed "
-                "dwords -- 0x%08x x%u 0x00000000 x0 0x00000000 x0 0x00000000 "
-                "x0 other 0 r0 0x%08x 0x%08x 0x%08x rm 0x%08x 0x%08x 0x%08x "
-                "seq %u box 64 stride 1280 tgt 0x95a4b000 mark 1"
-                % (distinct, changed if changed else 4096, dw,
-                   4096 if changed else 0, six[0], six[1], six[2], six[3],
-                   six[4], six[5], hs))
+                fmt % ((distinct, seen) +
+                       tuple(v for slot in slots for v in slot) +
+                       (other, slots[0][0], slots[0][0], slots[0][0],
+                        slots[0][0], slots[0][0], slots[0][0], hs,
+                        hist_box, hist_phys or phys)))
         return self
 
     def control(self, landed=4):
@@ -164,7 +190,7 @@ class Log:
 
 
 def full(**over):
-    """Every program in the cycle measured, in the coherent baseline world."""
+    """Every program in the cycle measured, in the real b679 world."""
     log = Log()
     for p in log.cycle:
         log.control()
@@ -173,7 +199,15 @@ def full(**over):
 
 
 FIXTURES = {}
-ALLOW_DUP = {"forge"}
+# name -> why sharing a token is the point. Two kinds:
+#   "does not fire"  the fixture proves a fault is NOT triggered
+#   "same fault"     a second, independent route to the same diagnosis
+ALLOW_DUP = {
+    "forge": "does not fire",
+    "oneunpaired": "does not fire",
+    "wrongtarget": "same fault",
+    "wrongbox": "same fault",
+}
 
 
 def fixture(name, expect):
@@ -184,92 +218,140 @@ def fixture(name, expect):
 
 
 # ---- the two conclusions about the cat1 path ------------------------------
+#
+# `honoured` is SYNTHETIC IN ONE RESPECT AND MUST STAY LABELLED AS SUCH: a
+# pairing off both rails is what a PASS needs, and a bit copy of an
+# integer-valued register cannot produce one. The branch has to be shown
+# reachable, so the fixture supplies a value the machine cannot; `railonly`,
+# below, is the same world with the answer the machine actually gave.
 
 @fixture("honoured", "pass_cat1_regid_honoured")
 def _():
-    return full()
+    return full(fo12=[(0xB040FF40, 4096)])      # B == R == 0x40, G == 0xff
 
 
 @fixture("ignored", "negative_cat1_regid_ignored")
 def _():
-    # fo12: B = 0x00 but R = 0xff, though both name r1 -> the field is ignored
-    # and slot order gave B = slot1, G = slot2, R = slot3.
-    return full(fo12=dword("fo12", b=0x00, g=0x00, r=0xFF))
+    # B = 0x00, R = 0xff, both naming r1 -> the field is ignored.
+    return full(fo12=[(0xB00000FF, 4096)])
 
 
-@fixture("varying", "pass_cat1_varying")
+@fixture("oneunpaired", "negative_cat1_regid_ignored")
 def _():
-    log = Log()
-    for p in log.cycle:
-        log.control()
-        if p == "fo12":
-            vals = [0xB0000000, 0xB0008000, 0xB000FF00]
-            log.band(p, vals[0], distinct=3,
-                     samples=[vals[0], vals[1], vals[2], vals[2], vals[1],
-                              vals[0]])
-        else:
-            log.band(p, BASE[p])
-    return log
+    # 4095 fragments agree and ONE disagrees. An honoured field forces B == R
+    # in every fragment, so one is enough -- and 4095 agreeing cannot undo it.
+    return full(fo12=[(0xB0000000, 4095), (0xB00000FF, 1)])
 
 
-@fixture("varyingbad", "invalid_varying_unpaired")
+# ---- the rails: the b679 answer ------------------------------------------
+
+@fixture("railonly", "invalid_cat1_zero_rail")
 def _():
-    log = Log()
-    for p in log.cycle:
-        log.control()
-        if p == "fo12":
-            vals = [0xB0000000, 0xB0008000, 0xB00080FF]   # last one B != R
-            log.band(p, vals[0], distinct=3,
-                     samples=[vals[0], vals[1], vals[2], vals[0], vals[1],
-                              vals[2]])
-        else:
-            log.band(p, BASE[p])
-    return log
+    # THE REAL b679 CAPTURE, box for box. The discriminator's whole box pairs
+    # B == R at 0x00, so the equality cannot separate 'one register read twice'
+    # from 'two slots that both read ~0'.
+    return full()
 
 
-# ---- the three new guards, each made to fire ------------------------------
-
-@fixture("saturatedpair", "invalid_cat1_saturated_pair")
+@fixture("satpair", "invalid_cat1_saturated_pair")
 def _():
-    # B == R == 0xff: r1 >= 1.0 (honoured) and slot1/slot3 both >= 1.0
-    # (ignored) are the same observation, so this refuses.
-    return full(fo12=dword("fo12", b=0xFF, g=0x00, r=0xFF))
+    return full(fo12=[(0xB0FF00FF, 4096)])      # every dword pairs at 0xff
 
 
-@fixture("movnoop", "invalid_mov_noop")
+@fixture("bothrails", "invalid_cat1_rail")
 def _():
-    # No channel is 0xff, so the bit copy cannot have run: the dword is stale.
-    # WITHOUT this guard the fixture would reach pass_cat1_regid_honoured,
-    # because B == R here -- which is exactly the false negative it exists to
-    # prevent.
-    return full(fo12=dword("fo12", b=0x00, g=0x40, r=0x00))
+    return full(fo12=[(0xB000FF00, 2048), (0xB0FF00FF, 2048)])
 
+
+@fixture("allsaturated", "invalid_cat1_saturated_all")
+def _():
+    return full(fo12=[(0xB0FFFFFF, 4096)])
+
+
+@fixture("degenerate", "invalid_cat1_degenerate")
+def _():
+    return full(fo12=[(0xB0000000, 4096)])
+
+
+# ---- the cat2 control, read as a box -------------------------------------
 
 @fixture("controlchanged", "invalid_control_changed")
 def _():
-    # The cat2 control with the same three fields reports B == R, which b678
-    # measured as B != R in two boots. The instrument moved.
-    return full(fo11=dword("fo11", b=0x80, g=0x00, r=0x80))
+    # The control now pairs OFF both rails, i.e. it behaves as if its field
+    # were honoured -- but b678 measured B != R for it in two boots.
+    return full(fo11=[(0xA0800080, 4096)])
 
 
-@fixture("premise", "invalid_premise_no_large_slot")
+@fixture("controlblind", "invalid_control_blind")
 def _():
-    # The control's third slot is 0x00 in this draw, so there is no large value
-    # to prove the mov executed with and the no-op test cannot run.
-    return full(fo11=dword("fo11", b=0x40, g=0x00, r=0x00))
+    # ONE dword for the whole box and every channel zero: the control cannot
+    # separate the slots at all. This is the case the old modal read confused
+    # with `railonly`, and the reason the box has to be read in full.
+    return full(fo11=[(0xA0000000, 4096)])
 
 
-# ---- refusals: the test itself was wrong -----------------------------------
+@fixture("controlrail", "invalid_control_rail")
+def _():
+    # The control varies, but every dword is paired at a rail, so it separates
+    # nothing.
+    return full(fo11=[(0xA000FF00, 2048), (0xA0FF00FF, 2048)])
+
+
+# ---- the join, which was not a join --------------------------------------
+
+@fixture("wrongtarget", "invalid_misattributed")
+def _():
+    # fo12's histogram exists at the right sequence number but reports a
+    # different target address -- b679's capture really does hold histograms
+    # for two targets in one boot. A candidate that disagrees on the target is
+    # not a candidate, so the draw has no measurement and the box that does
+    # exist is a subject belonging to no band submission. Same diagnosis as
+    # `misattributed` by a second route: that fixture invents an unrelated
+    # sequence number, this one uses a real draw and a wrong address.
+    log = Log()
+    for p in log.cycle:
+        log.control()
+        log.band(p, BASE[p], hist_phys=OTHER_PHYS if p == "fo12" else None)
+    return log
+
+
+@fixture("wrongbox", "partial_missing_program")
+def _():
+    # fo12's histogram exists at the right sequence number and the right target
+    # but reports a 128-dword window instead of the 64 the band drew into. The
+    # join demands all three, so this is not a candidate and the discriminator
+    # is left with nothing -- a measurement of a different window is not a
+    # measurement of this one.
+    log = Log()
+    for p in log.cycle:
+        log.control()
+        log.band(p, BASE[p], hist_box=128 if p == "fo12" else 64)
+    return log
+
+
+@fixture("nojoint", "partial_missing_program")
+def _():
+    # The discriminator has no histogram at all: not a zero dword, not a
+    # constant -- a measurement that does not exist.
+    log = Log()
+    for p in log.cycle:
+        log.control()
+        log.band(p, BASE[p], hist=(p != "fo12"))
+    return log
+
+
+# ---- refusals: the test itself was wrong ---------------------------------
 
 @fixture("dupmarker", "invalid_duplicate_marker")
 def _():
-    # fo6's draw carried a 0xb0 dword: same marker, two names.
-    return full(fo6=dword("fo12"))
+    return full(fo6=[(dword("fo12"), 4096)])
 
 
 @fixture("wrongvalue", "invalid_wrong_value")
 def _():
-    return full(fo12=0xFF800000)
+    # fo12's box carries a dword whose A byte is 0xff, i.e. another program's.
+    # EVERY dword is checked now, so a minority value cannot hide.
+    return full(fo12=[(0xB000FF00, 4000), (0xFF800000, 96)])
 
 
 @fixture("encoding", "invalid_register_encoding")
@@ -277,7 +359,6 @@ def _():
     log = Log()
     for p in log.cycle:
         log.control()
-        # fo12's words decode to r9/r3/r1, not the r1/r3/r1 the table says.
         log.band(p, BASE[p], enc=(9, 3, 1) if p == "fo12" else None)
     return log
 
@@ -287,20 +368,8 @@ def _():
     log = Log()
     for p in log.cycle:
         log.control()
-        # fo12 ran cat2 words while the draw named fo12: the page held another
-        # program, and the category is what says so before any dword is read.
         log.band(p, BASE[p], cat=(2, 2, 2) if p == "fo12" else None)
     return log
-
-
-@fixture("degenerate", "invalid_cat1_degenerate")
-def _():
-    return full(fo12=dword("fo12", b=0, g=0, r=0))
-
-
-@fixture("allsaturated", "invalid_cat1_saturated_all")
-def _():
-    return full(fo12=dword("fo12", b=0xFF, g=0xFF, r=0xFF))
 
 
 @fixture("misattributed", "invalid_misattributed")
@@ -310,7 +379,7 @@ def _():
         "OP2 GPU8916 F4b: surface histogram: 1 distinct in 4096 changed dwords "
         "-- 0xb0000000 x4096 0x00000000 x0 0x00000000 x0 0x00000000 x0 other 0 "
         "r0 0xb0000000 0xb0000000 0xb0000000 rm 0xb0000000 0xb0000000 "
-        "0xb0000000 seq 999 box 64 stride 1280 tgt 0x95a4b000 mark 1")
+        "0xb0000000 seq 999 box 64 stride 1280 tgt 0x95a6c000 mark 1")
     return log
 
 
@@ -320,7 +389,7 @@ def _():
     # subject, because fo6's exclusion list names it -- so a client quad writing
     # it must NOT read as a misattributed measurement. Same outcome as
     # `honoured` on purpose: what it proves is that the fault does NOT fire.
-    log = full()
+    log = full(fo12=[(0xB040FF40, 4096)])
     log.lines.append(
         "OP2 GPU8916 F4b: surface histogram: 1 distinct in 4096 changed dwords "
         "-- 0x40404040 x4096 0x00000000 x0 0x00000000 x0 0x00000000 x0 other 0 "
@@ -337,16 +406,17 @@ def _():
     return log
 
 
-# ---- refusals: the measurement is incomplete ------------------------------
-
-@fixture("missingprog", "partial_missing_program")
+@fixture("refused", "gpu_band_refused")
 def _():
+    # b679's FIRST capture, as a fixture: the pipe hung before the band ran.
     log = Log()
     for p in log.cycle:
         log.control()
-        log.band(p, BASE[p], hist=(p != "fo12"))
+        log.band(p, BASE[p], refused=(p == "fo6"))
     return log
 
+
+# ---- refusals: the measurement is incomplete ------------------------------
 
 @fixture("nohist", "partial_no_histogram")
 def _():
@@ -405,7 +475,7 @@ def _():
     log = Log()
     for p in log.cycle:
         log.control()
-        log.band(p, BASE[p], changed=0)
+        log.band(p, [(0xB0000000, 0)])
     return log
 
 
@@ -469,13 +539,14 @@ def main(argv):
         if not ok:
             print("   " + raw.replace("\n", "\n   "))
             fail += 1
-        if tok in seen and name not in ALLOW_DUP:
+        prev = seen.get(tok)
+        if prev and name not in ALLOW_DUP and prev not in ALLOW_DUP:
             print("   !! SAME VERDICT AS %r -- one of the two outcomes is "
-                  "unreachable, so one fixture proves nothing" % seen[tok])
+                  "unreachable, so one fixture proves nothing" % prev)
             fail += 1
-        elif tok in seen:
-            print("   (shares %r on purpose: this fixture proves the fault does "
-                  "NOT fire)" % tok)
+        elif prev:
+            why = ALLOW_DUP.get(name) or ALLOW_DUP.get(prev)
+            print("   (shares %r with %r on purpose -- %s)" % (tok, prev, why))
         seen[tok] = name
         if not keep:
             path = os.path.join(OUT, "b679fx-%s-cycle.log" % name)
