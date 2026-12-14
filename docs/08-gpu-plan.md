@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b678 (2026-12-13)
+## Current status — consolidated, through b679 (2026-12-14)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the

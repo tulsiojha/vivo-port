@@ -48,26 +48,61 @@ Measured, NOT derived -- and this matters:
   candidate and the reference through the IDENTICAL word, so the test survives
   any monotone opcode.  See kIr3Disc's comment.
 
-MOV_CTRL = 0x20444000 is `mov.f32f32 rD.c, <32-bit immediate>`; it is measured
-end to end -- `mov r0.w, 1.00` (0x3f800000) produced A = 0xff in b621 and
-`mov r0.w, 0.25` (0x3e800000) produced A = 0x40 in b673/b674.
+MOV_IMM_CTRL = 0x20444000 is `mov.f32f32 rD.c, <32-bit immediate>`; it is
+measured end to end -- `mov r0.w, 1.00` (0x3f800000) produced A = 0xff in b621
+and `mov r0.w, 0.25` (0x3e800000) produced A = 0x40 in b673/b674.
+
+b679 -- THE CAT1 SOURCE FORM IS BITS 53:54, AND THAT IS A DIFFERENT MECHANISM
+FROM CAT2's.  cat2 carries its source as a 16-bit #multisrc whose bits 11:13
+say GPR/const/immediate.  cat1 carries a whole 32-bit SRC field and selects its
+FORM out of the high dword:
+
+    ir3-cat1.xml  mov-gpr    pattern low=53 high=54  00
+    ir3-cat1.xml  mov-const  pattern low=53 high=54  01
+    ir3-cat1.xml  mov-immed  pattern low=53 high=54  10
+
+Three separate bitsets, one field, three values -- so the GPR form is the
+measured immediate word with exactly those two bits cleared:
+
+    MOV_GPR_CTRL = MOV_IMM_CTRL & ~(0b11 << 21)   == 0x20044000
+
+(bits 53:54 of the 64-bit word are bits 21:22 of the high dword.)  That is the
+whole of the b679 change: the control word is ONE BIT PATTERN away from a word
+whose execution this port has measured twice, and the source is an 8-bit
+#reg-gpr -- the same #reg-gpr cat2 uses, which is what makes fo11 and fo12
+comparable at all.
+
+MOV_GPR_CTRL is NOT measured.  It is derived from the XML and from the
+measured immediate word, and `verify-cat1` re-derives the field with an
+independent bit extraction rather than by calling the encoder again.
 
 Usage:
     tools/ir3.py regid 4            -> 16
     tools/ir3.py decode 0x10100010 0x40C00000
     tools/ir3.py mul 0 0 4 0        -> 0x10100010 0x40C00000
     tools/ir3.py mov 0 3 0.25       -> 0x3e800000 0x20444003
-    tools/ir3.py progs              -> the b678 program table, as literals
+    tools/ir3.py movgpr 0 0 1 0     -> 0x00000004 0x20044000
+    tools/ir3.py progs              -> the program table, as literals
     tools/ir3.py check              -> exit 1 unless the .cpp holds these words
+    tools/ir3.py verify-cat1        -> independent check of the cat1 fields
+    tools/ir3.py build  [tag]       -> the identity string the image prints
+    tools/ir3.py cycle  [tag]       -> the programs the band cycles, in order
+    tools/ir3.py disc   [tag]       -> the program that carries the verdict
+    tools/ir3.py cat    <prog>      -> 1 or 2, the instruction category
 """
 
+import re
 import struct
 import sys
 
 # ---- fields (derived) ------------------------------------------------------
 
 MUL_CTRL = 0x40C00000          # measured template, see the header
-MOV_CTRL = 0x20444000          # measured template
+MOV_IMM_CTRL = 0x20444000      # measured template (cat1, source form 53:54=10)
+# cat1 source FORM lives in bits 53:54 == hi bits 21:22; 00 is a GPR. Derived,
+# not measured -- see the header.  The immediate word is the same instruction,
+# so clearing those two bits changes the source form and nothing else.
+MOV_GPR_CTRL = MOV_IMM_CTRL & ~(0x3 << 21)
 END = (0x00000000, 0x03000000)  # measured; the terminator every program uses
 
 CONST_MARKER = 0x1000          # #multisrc-const: bits 11:13 = "x10"
@@ -102,7 +137,18 @@ def mul(dst_reg, dst_comp, s1_reg, s1_comp, cidx, ccomp):
 def mov_imm(dst_reg, dst_comp, value):
     """`mov.f32f32 rD.c, <immediate>` -- the immediate is the whole low dword."""
     lo = struct.unpack("<I", struct.pack("<f", value))[0]
-    hi = MOV_CTRL | regid(dst_reg, dst_comp)
+    hi = MOV_IMM_CTRL | regid(dst_reg, dst_comp)
+    return lo, hi
+
+
+def mov_gpr(dst_reg, dst_comp, s_reg, s_comp):
+    """`mov.f32f32 rD.c, rS.c` -- cat1 with a GPR source.
+
+    bits 8:31 of the low dword are zero (ir3-cat1.xml `mov-gpr` asserts
+    `pattern low=8 high=31`), so the low dword IS the 8-bit #reg-gpr id.
+    """
+    lo = regid(s_reg, s_comp)
+    hi = MOV_GPR_CTRL | regid(dst_reg, dst_comp)
     return lo, hi
 
 
@@ -148,6 +194,11 @@ def regs_of(lo):
 # `reads` is (B, G, R) as (register, component) pairs, and it is not decoration:
 # the band's own log line prints the registers DECODED FROM THE LITERALS, so a
 # comment cannot disagree with the submission again.
+#
+# `cat` is the instruction category that performs the read: 2 for
+# `mul.f32 rD.c, rS.c, cN.x` (measured, b674-b678) and 1 for
+# `mov.f32f32 rD.c, rS.c` (derived, b679).  It is a property of the program, so
+# it lives here and not in a verdict.
 
 PROGS = [
     # fo6's alpha immediate is 0.25 EXACTLY, not 0x40/255 (0.250980).  0.25*255
@@ -156,7 +207,7 @@ PROGS = [
     # caught this -- the table said 0x3e808081 and the driver holds 0x3e800000.
     # fo6 is left byte-for-byte as b674 wrote it, because its captures are the
     # record; the table carries the literal instead of the formula.
-    dict(name="fo6",  index=6,  marker=0x40, reads=[(1, 0), (2, 0), (3, 0)],
+    dict(name="fo6",  index=6,  marker=0x40, cat=2, reads=[(1, 0), (2, 0), (3, 0)],
          alpha_imm=0.25,
          # fo2 (kIr3MovQuarter) writes 0.25 into ALL FOUR channels, i.e.
          # 0x40404040 -- which forges fo6's alpha byte.  The A byte alone
@@ -167,29 +218,67 @@ PROGS = [
          # it is a property of the marker, so it lives here and not in a
          # verdict that would have to remember it.
          exclude=[0x40404040],
-         why="the reference scan: r1,r2,r3 straight to B,G,R at c4.x"),
-    dict(name="fo7",  index=7,  marker=0x60, reads=[(4, 0), (5, 0), (6, 0)],
+         why="the reference scan: r1,r2,r3 straight to B,G,R at c1.x"),
+    dict(name="fo7",  index=7,  marker=0x60, cat=2, reads=[(4, 0), (5, 0), (6, 0)],
          why="scan r4,r5,r6"),
-    dict(name="fo8",  index=8,  marker=0x70, reads=[(7, 0), (8, 0), (9, 0)],
+    dict(name="fo8",  index=8,  marker=0x70, cat=2, reads=[(7, 0), (8, 0), (9, 0)],
          why="scan r7,r8,r9"),
-    dict(name="fo11", index=11, marker=0xA0, reads=[(1, 0), (3, 0), (1, 0)],
-         why="THE DISCRIMINATOR: candidate r1 into B and R, reference r3 into G"),
+    dict(name="fo11", index=11, marker=0xA0, cat=2, reads=[(1, 0), (3, 0), (1, 0)],
+         why="b678 THE DISCRIMINATOR, cat2 mul: candidate r1 into B and R, "
+             "reference r3 into G"),
+    # b679 -- THE SAME THREE FIELDS, THE OTHER INSTRUCTION CATEGORY.  Nothing
+    # else differs: same marker byte is NOT reused (0xb0, so a mixed-up page is
+    # visible), same DST components, same f32/f32 types, same terminator.  The
+    # only bytes that move are bits 53:54 of the three read instructions and
+    # the 8-bit source field itself -- and the source field carries the SAME
+    # #reg-gpr value cat2's SRC1 carried, which is what makes the two
+    # programs' outputs comparable.
+    dict(name="fo12", index=12, marker=0xB0, cat=1, reads=[(1, 0), (3, 0), (1, 0)],
+         why="b679 THE CAT1 PROBE: fo11's fields through mov.f32f32 instead of "
+             "mul.f32"),
 ]
 
 CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
 
-# The order the band cycles them in, and which one carries the verdict.
-CYCLE = ["fo6", "fo7", "fo8", "fo11"]
-DISC = "fo11"
+# The order the band cycles them in, per build, and which one carries the
+# verdict.  A build's cycle is a property of the IMAGE, so the verdict asks for
+# it by tag rather than assuming the current one: b678's verdict must still
+# judge a b678 capture after the table grew.
+BUILDS = {
+    "b678": dict(ident="b678 DIAG ATTRIB + SAMEDRAW REF",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11"),
+    "b679": dict(ident="b679 CAT1 SRC",
+                 cycle=["fo12", "fo11", "fo6", "fo12"], disc="fo12"),
+}
+DEFAULT_BUILD = "b679"
+
+
+def build(tag=None):
+    return BUILDS[tag or DEFAULT_BUILD]
+
+
+def prog_named(name):
+    for p in PROGS:
+        if p["name"] == name:
+            return p
+    raise KeyError(name)
+
+
+def read_instr(cat, dst_comp, s_reg, s_comp):
+    """One channel read, in the category the program asks for."""
+    if cat == 1:
+        return mov_gpr(0, dst_comp, s_reg, s_comp)
+    return mul(0, dst_comp, s_reg, s_comp, CONST_IDX, 0)
 
 
 def program(p):
-    """The ten dwords of one program, from its `reads` triple."""
+    """The ten dwords of one program, from its `reads` triple and category."""
     b, g, r = p["reads"]
+    cat = p.get("cat", 2)
     out = []
-    out += list(mul(0, 0, b[0], b[1], CONST_IDX, 0))
-    out += list(mul(0, 1, g[0], g[1], CONST_IDX, 0))
-    out += list(mul(0, 2, r[0], r[1], CONST_IDX, 0))
+    out += list(read_instr(cat, 0, b[0], b[1]))
+    out += list(read_instr(cat, 1, g[0], g[1]))
+    out += list(read_instr(cat, 2, r[0], r[1]))
     out += list(mov_imm(0, 3, p.get("alpha_imm", p["marker"] / 255.0)))
     out += list(END)
     return out
@@ -218,14 +307,51 @@ def main(argv):
         lo, hi = mov_imm(int(argv[2], 0), int(argv[3], 0), float(argv[4]))
         print("0x%08x 0x%08x" % (lo, hi))
         return 0
+    if cmd == "movgpr":
+        a = [int(x, 0) for x in argv[2:]]
+        while len(a) < 4:
+            a.append(0)
+        lo, hi = mov_gpr(*a[:4])
+        print("0x%08x 0x%08x" % (lo, hi))
+        return 0
     if cmd == "progs":
         for p in PROGS:
-            print("/* %s: marker 0x%02x, B<-r%d G<-r%d R<-r%d */" % (
-                p["name"], p["marker"], p["reads"][0][0], p["reads"][1][0],
-                p["reads"][2][0]))
+            print("/* %s: marker 0x%02x, cat %d, B<-r%d G<-r%d R<-r%d */" % (
+                p["name"], p["marker"], p.get("cat", 2),
+                p["reads"][0][0], p["reads"][1][0], p["reads"][2][0]))
             w = program(p)
             for i in range(0, 10, 2):
                 print("\t0x%08xU, 0x%08xU," % (w[i], w[i + 1]))
+        return 0
+    if cmd == "cat":
+        for p in PROGS:
+            if p["name"] == argv[2]:
+                print(p.get("cat", 2))
+                return 0
+        print("unknown program %r" % argv[2])
+        return 2
+    if cmd == "build":
+        print(build(argv[2] if len(argv) > 2 else None)["ident"])
+        return 0
+    if cmd == "builds":
+        # tag|identity -- the verdict identifies a capture by the line the
+        # image prints about itself, so the tag is never an assumption.
+        for tag in BUILDS:
+            print("%s|%s" % (tag, BUILDS[tag]["ident"]))
+        return 0
+    if cmd == "control":
+        # the cat2 program with the discriminator's own `reads`, if the
+        # discriminator is cat1 -- the same-boot control for b679
+        b = build(argv[2] if len(argv) > 2 else None)
+        d = prog_named(b["disc"])
+        if d.get("cat", 2) != 1:
+            return 0
+        for name in b["cycle"]:
+            q = prog_named(name)
+            if q["name"] != d["name"] and q.get("cat", 2) == 2 and \
+                    q["reads"] == d["reads"]:
+                print(q["name"])
+                return 0
         return 0
     if cmd == "markers":
         for p in PROGS:
@@ -239,22 +365,180 @@ def main(argv):
                                           b[0], g[0], r[0]))
         return 0
     if cmd == "subjects":
-        # name marker excl[,excl]  -- what the verdict may treat as a subject
+        # name marker excl[,excl]  -- what the verdict may treat as a subject.
+        # Only programs the JUDGED IMAGE can run: a marker the image cannot
+        # write is not a subject of that capture, and treating it as one would
+        # turn an unrelated pixel into a misattribution.
+        cyc = build(argv[2] if len(argv) > 2 else None)["cycle"]
         for p in PROGS:
+            if p["name"] not in cyc:
+                continue
             ex = ",".join("0x%08x" % x for x in p.get("exclude", []))
             print("%s 0x%02x %s" % (p["name"], p["marker"], ex or "-"))
         return 0
     if cmd == "cycle":
-        print(" ".join(CYCLE))
+        print(" ".join(build(argv[2] if len(argv) > 2 else None)["cycle"]))
         return 0
     if cmd == "disc":
-        print(DISC)
+        print(build(argv[2] if len(argv) > 2 else None)["disc"])
         return 0
+    if cmd == "verify-cat1":
+        return verify_cat1()
     if cmd == "check":
         return check(argv[2] if len(argv) > 2 else
                      "xnu/iokit/Kernel/arm/OP2GPU8916.cpp")
     print("unknown command %r" % cmd)
     return 2
+
+
+def xml_patterns(bitset, path="ref/mesa-22.3.6/ir3-cat1.xml"):
+    """Every <pattern> inside one bitset, as (low, high, bitstring).
+
+    Read from the reference file, not from this module: the point of the check
+    below is that the WORD obeys the XML, not that two copies of my own
+    reasoning agree with each other.
+    """
+    try:
+        src = open(path).read()
+    except OSError:
+        return None
+    at = src.find('<bitset name="%s"' % bitset)
+    if at < 0:
+        return None
+    body = src[at:src.find("</bitset>", at)]
+    out = []
+    for m in re.finditer(r'<pattern(?:\s+pos="(\d+)")?\s+low="(\d+)"\s+'
+                         r'high="(\d+)"\s*>([01x]+)</pattern>', body):
+        out.append((int(m.group(2)), int(m.group(3)), m.group(4)))
+    for m in re.finditer(r'<pattern\s+pos="(\d+)"\s*>([01x])</pattern>', body):
+        out.append((int(m.group(1)), int(m.group(1)), m.group(2)))
+    return out
+
+
+def xml_conforms(word, patterns):
+    """The word's bits at every position the XML pins, and the pinned value."""
+    faults = []
+    for low, high, want in patterns:
+        got = (word >> low) & ((1 << (high - low + 1)) - 1)
+        for i, ch in enumerate(reversed(want)):
+            if ch == "x":
+                continue
+            if ((got >> i) & 1) != int(ch):
+                faults.append("bit %d is %d, XML pins %s" % (low + i,
+                                                             (got >> i) & 1, ch))
+    return faults
+
+
+def verify_cat1():
+    """Independently re-derive the cat1 source field, bit by bit.
+
+    This does NOT call mov_gpr or regid to check their own output.  It extracts
+    the fields out of the produced words the way ir3-cat1.xml describes them
+    and compares against the table, so an error in the packing shows up here
+    instead of on the device.
+
+    What it establishes, per cat1 program:
+      1. the three read instructions are cat1 (bits 61:63 == 001);
+      2. their source FORM is GPR (bits 53:54 == 00) -- the b679 variable;
+      3. OPC is mov (bits 57:58 == 00);
+      4. bits 8:31 of the low dword are zero, so the source field is the
+         8-bit #reg-gpr and nothing else;
+      5. that field decomposes to exactly (register, component) from the
+         table -- GPR = bits 2:7, SWIZ = bits 0:1;
+      6. DST decomposes to r0.<channel> for the channel the table names;
+      7. SRC_TYPE == DST_TYPE == f32, so the move is a bit copy;
+      8. the word differs from the MEASURED immediate form of the same
+         instruction in bits 53:54 and in nothing else;
+      9. cat1's source field and cat2's SRC1 field carry the same integer for
+         the same register, which is what makes fo11 and fo12 comparable.
+    """
+    bad = 0
+    pat_mov = xml_patterns("#instruction-cat1-mov")
+    pat_gpr = xml_patterns("mov-gpr")
+    if pat_mov is None or pat_gpr is None:
+        print("!! cannot read ir3-cat1.xml, so the words cannot be checked "
+              "against the reference at all")
+        return 2
+    for p in PROGS:
+        if p.get("cat", 2) != 1:
+            continue
+        w = program(p)
+        for i, (reg, comp) in enumerate(p["reads"]):
+            lo, hi = w[2 * i], w[2 * i + 1]
+            where = "%s instr %d (B,G,R)" % (p["name"], i)
+            cat = (hi >> 29) & 0x7
+            opc = (hi >> 25) & 0x3
+            form = (hi >> 21) & 0x3
+            dst_type = (hi >> 14) & 0x7
+            src_type = (hi >> 18) & 0x7
+            dst = hi & 0xFF
+            src = lo & 0xFF
+            gpr = (src >> 2) & 0x3F
+            swiz = src & 0x3
+            if cat != 1:
+                print("!! %-18s cat %d, not 1" % (where, cat)); bad += 1
+            if form != 0:
+                print("!! %-18s source form %02b, not 00 (GPR)" %
+                      (where, form)); bad += 1
+            if opc != 0:
+                print("!! %-18s OPC %02b, not 00 (mov)" % (where, opc)); bad += 1
+            if (lo >> 8) != 0:
+                print("!! %-18s low dword has bits above 7 set (0x%08x), so the "
+                      "source is not an 8-bit #reg-gpr" % (where, lo)); bad += 1
+            if (gpr, swiz) != (reg, comp):
+                print("!! %-18s source decomposes to r%d.%d, table says r%d.%d"
+                      % (where, gpr, swiz, reg, comp)); bad += 1
+            if dst != ((0 << 2) | i):
+                print("!! %-18s DST 0x%02x, not r0.%s" %
+                      (where, dst, "xyzw"[i])); bad += 1
+            if dst_type != 1 or src_type != 1:
+                print("!! %-18s types dst %d src %d, not f32/f32" %
+                      (where, dst_type, src_type)); bad += 1
+            # 8. the ONLY difference from the measured immediate form is inside
+            #    bits 53:54.  The immediate form has that field == 10b, so
+            #    clearing it changes bit 22 only -- the claim to check is
+            #    "nothing OUTSIDE the field moved", not "both bits flipped".
+            _, imm_hi = mov_imm(0, i, 0.0)
+            diff = hi ^ imm_hi
+            if diff & ~(0x3 << 21):
+                print("!! %-18s differs from the measured immediate form "
+                      "outside bits 53:54: 0x%08x" % (where, diff)); bad += 1
+            if ((imm_hi >> 21) & 0x3) != 2:
+                print("!! %-18s the immediate form's field is %02b, not 10" %
+                      (where, (imm_hi >> 21) & 0x3)); bad += 1
+            # 9. the same #reg-gpr through cat2
+            c2_lo, _ = mul(0, i, reg, comp, CONST_IDX, 0)
+            if (c2_lo & 0xFF) != src:
+                print("!! %-18s cat2 SRC1 0x%02x != cat1 SRC 0x%02x for r%d"
+                      % (where, c2_lo & 0xFF, src, reg)); bad += 1
+            # 10. and the word must obey the reference XML's own pinned bits.
+            #     The XML describes a 64-BIT instruction, so the patterns are
+            #     in 64-bit coordinates and the word handed to it must be the
+            #     whole instruction -- `mov-gpr` pins bits 8:31 (the low dword,
+            #     i.e. the source field's neighbours) and bits 53:54 (the high
+            #     dword, the source form).
+            w64 = (hi << 32) | lo
+            for f in xml_conforms(w64, pat_gpr):
+                print("!! %-18s violates mov-gpr: %s" % (where, f))
+                bad += 1
+            for f in xml_conforms(w64, pat_mov):
+                print("!! %-18s violates #instruction-cat1-mov: %s"
+                      % (where, f)); bad += 1
+        # the marker still has to be the marker after quantisation
+        alpha = w[6]
+        got = int(round(struct.unpack("<f", struct.pack("<I", alpha))[0] * 255.0))
+        if got != p["marker"]:
+            print("!! %-18s alpha immediate 0x%08x quantises to 0x%02x, not the "
+                  "marker 0x%02x" % (p["name"], alpha, got, p["marker"]))
+            bad += 1
+        if not bad:
+            print("ok %-12s cat1 GPR source verified: bits 53:54=00, OPC=00, "
+                  "src = #reg-gpr(reg,comp), dst r0.xyz, f32/f32, one field "
+                  "away from the measured immediate word" % p["name"])
+    if bad:
+        print("verify-cat1: %d fault(s)" % bad)
+        return 1
+    return 0
 
 
 def check(path):
@@ -269,7 +553,8 @@ def check(path):
         want = program(p)
         # the array name the driver uses for this program
         name = {"fo6": "kIr3RegScanA", "fo7": "kIr3Scan456",
-                "fo8": "kIr3Scan789", "fo11": "kIr3Disc"}[p["name"]]
+                "fo8": "kIr3Scan789", "fo11": "kIr3Disc",
+                "fo12": "kIr3Cat1"}[p["name"]]
         at = src.find("static const uint32_t %s[" % name)
         if at < 0:
             print("!! %-12s MISSING -- no `static const uint32_t %s[`" %
@@ -292,7 +577,8 @@ def check(path):
                         "0x%08x" % w if w is not None else "-"))
             bad += 1
             continue
-        print("ok %-12s %-14s 10 dwords match the rules" % (p["name"], name))
+        print("ok %-12s %-14s 10 dwords match the rules (cat %d)" % (
+            p["name"], name, p.get("cat", 2)))
     # markers must be unique: attribution is by marker byte
     seen = {}
     for p in PROGS:

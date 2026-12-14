@@ -17344,3 +17344,120 @@ One harness note: `=== captured` is printed by `cycle.sh` to its own stdout, not
 the verdict's TAG must match the cycle's output naming (`out/<tag>-cycle.out`). Run 2 first returned
 `gpu_no_capture` for that reason alone — the refusal was correct about the evidence it was given, which
 is the behaviour that was asked for.
+
+## §7.232 — b679: the same question through cat1, and three guards a bit copy needs
+
+b678 closed the cat2 question negatively and left exactly one suspect: the encoding. cat2 carries its
+source as a 16-bit `#multisrc` whose bits 11:13 select GPR/const/immediate; cat1 carries a whole 32-bit
+`SRC` field and selects its **form** out of the high dword. Different field, different instruction,
+same question — and the same equality, so the two boots are directly comparable.
+
+```
+fo12:   B <- r1    G <- r3    R <- r1    A <- 0xb0     (cat1 mov.f32f32)
+fo11:   B <- r1    G <- r3    R <- r1    A <- 0xa0     (cat2 mul.f32, the control)
+```
+
+### The control word is one field away from a measured one
+
+`ir3-cat1.xml` gives the source form as three separate bitsets over one field:
+
+```xml
+<bitset name="mov-gpr"   ...><pattern low="53" high="54">00</pattern>
+<bitset name="mov-const" ...><pattern low="53" high="54">01</pattern>
+<bitset name="mov-immed" ...><pattern low="53" high="54">10</pattern>
+```
+
+and the immediate form is measured twice in this port (`mov r0.w, 1.00` → A = 0xff in b621;
+`mov r0.w, 0.25` → A = 0x40 in b673/b674). So
+
+```
+MOV_GPR_CTRL = MOV_IMM_CTRL & ~(0b11 << 21)  ==  0x20044000
+```
+
+(bits 53:54 of the 64-bit word are bits 21:22 of the high dword). One field, one value, and the low
+dword is the same 8-bit `#reg-gpr` cat2 used: `0x04` is r1.x and `0x0c` is r3.x in **both** categories.
+That is what makes fo11 and fo12 comparable at all, and it is checked rather than asserted.
+
+### Three independent derivations, and one of them caught an error in the other two
+
+`tools/ir3.py verify-cat1` re-derives the source field three ways:
+
+| check | what it proves |
+|---|---|
+| decompose the field (`GPR` = bits 2:7, `SWIZ` = bits 0:1) | the word names r1.x / r3.x / r1.x and writes r0.xyz |
+| the difference from the measured immediate word is **confined to** bits 53:54 | the category and the source are the only things that moved |
+| conformance to the patterns `ir3-cat1.xml` itself pins | the word obeys the reference, not my reading of it |
+
+The first run failed, and it failed correctly: I had asserted the difference *equals* both bits
+(`0x00600000`), but the immediate form's field is `10`, so clearing it flips bit 22 only
+(`0x00400000`). The claim that needs checking is "nothing outside the field moved", not "both bits
+flipped". The third check then failed too, because I handed it the **high dword** while the XML's
+patterns are in 64-bit ISA coordinates — `mov-gpr` pins bits 8:31 of the *low* dword. Both faults were
+in the verifier, not in the words, and both would have been invisible on the device: a verifier that
+passes everything is worse than none.
+
+The check demonstrably fails: `0x20444000` (the immediate form) is reported at bit 54, and a low dword
+carrying a const marker is reported at bit 12.
+
+### A bit copy saturates, so the equality needs three guards
+
+`mul` was scaled by c1.x = 1/1242, so its bytes lived in 0x00..0xfe. `mov` is a bit copy, so anything
+at or above 1.0 lands on 0xff — and a byte at a rail cannot distinguish "the same register read twice"
+from "two different registers both clipped". The verdict therefore refuses in three new ways, and each
+one was **removed and re-run** to prove it is load-bearing:
+
+| guard | fires when | with the guard | without it |
+|---|---|---|---|
+| `invalid_mov_noop` | no channel is 0xff | `invalid_mov_noop` | `pass_cat1_regid_honoured` ← false positive |
+| `invalid_cat1_saturated_pair` | B == R == 0xff | `invalid_cat1_saturated_pair` | `pass_cat1_regid_honoured` ← false positive |
+| `invalid_control_changed` | the cat2 control reports B == R | `invalid_control_changed` | `pass_cat1_regid_honoured` ← false positive |
+
+All three fail in the same direction: without them the boot reports the answer it was hoping for. That
+is the shape this series keeps paying for, so the mutation table is the record that they are not
+decoration.
+
+`B == 0xff` with `R != 0xff` is deliberately **not** refused: `honoured` forces `B == R`, so that
+combination can only be the ignored path and is a sound negative. Only the pair is ambiguous.
+
+The no-op guard rests on one premise, checked in the same boot: the control's third slot is non-zero
+(therefore ≥ ~4.9 unscaled, therefore 0xff after a copy). If it is zero the verdict returns
+`invalid_premise_no_large_slot` rather than testing a bit copy against nothing.
+
+### The harness judges both builds, and the table is why
+
+`tools/b679-verdict.sh` identifies the build **from the capture's own identity line** — `ir3.py builds`
+holds `tag|identity`, and the matching tag selects that build's cycle, discriminator and subject set.
+So a b678 capture is judged with b678's table and a b679 capture with b679's, and there is no argument
+to get wrong. Run on the real b678 capture, the new script returns the same token as the old one
+(`negative_regid_ignored`), and one fixture (`b678image`) keeps that equivalence as a permanent test
+rather than a one-off.
+
+### The harness, before the hardware
+
+27 synthetic captures, **26 distinct verdicts**, one deliberate duplicate (`forge`, which exists to
+prove that fo2's `0x40404040` — which forges fo6's alpha — is *not* read as a misattributed subject).
+The band lines are built from `tools/ir3.py`'s own table, so a fixture cannot assert a word the driver
+would never emit; the b678 lesson ("a string you remember is not a string the code emits") is now
+structural rather than a resolution.
+
+`invalid_category_encoding` is its own token, separate from `invalid_register_encoding`: the register
+fields can be right while the category is wrong, and a cat2 word cannot answer a cat1 question. The
+driver's band line now prints the category of each of the three reads, decoded from the same literals
+it submits — so the log says which instruction ran, not only which registers it named.
+
+### State: built, packaged, not yet booted
+
+Kernel build `EXIT=0`, 0 errors. `out/b679-b1.img` `129c2335…`, `b2` `4b64a59e…`, cmdline from
+`out/cmdline-good.txt` with caps 300/280/60/50, `op2gt=1` present and the `b679 CAT1 SRC` identity
+string in the image.
+
+**No result is claimed.** The first attempt to flash refused: `fastboot devices` was empty while
+`/dev/cu.usbmodem*` was present, i.e. the phone was running XNU or the shim console, and the standing
+rule is that this is never fixed by rebooting — the operator unplugs. The runner detects this and exits
+4 with that instruction rather than flashing into a device that is not listening.
+
+One runner defect was found and fixed on the way, and it is the same class as b678's `printf | grep`:
+`strings -a img | grep -qF marker` under `set -o pipefail` returns **failure** when the marker IS
+present, because `grep -q` exits at the first match, `strings` dies of SIGPIPE, and the pipeline takes
+the failure. It refused a correct image with "does not carry the identity string". `grep -c` reads to
+the end and is safe. A check must report on its subject, not on its own plumbing.

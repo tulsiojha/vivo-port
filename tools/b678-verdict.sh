@@ -50,9 +50,12 @@ if ! READS=$(python3 "$IR3" reads 2>/dev/null); then
 	echo "VERDICT: invalid_no_encoding -- tools/ir3.py could not be run, so the expected register encodings do not exist and nothing here can be checked"
 	exit 2
 fi
-CYCLE=$(python3 "$IR3" cycle)
-DISC=$(python3 "$IR3" disc)
-SUBJ=$(python3 "$IR3" subjects)
+# b679 -- the table now holds one entry per build, so this script names the
+# build it judges instead of taking the current one. Without this a b678
+# capture would be checked for coverage of b679's cycle.
+CYCLE=$(python3 "$IR3" cycle b678)
+DISC=$(python3 "$IR3" disc b678)
+SUBJ=$(python3 "$IR3" subjects b678)
 
 if [ ! -f "$L" ]; then
 	echo "VERDICT: invalid_no_log -- $L does not exist"
