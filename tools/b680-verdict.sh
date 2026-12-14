@@ -157,15 +157,22 @@ fi
 
 # ------------------------------------- 7. the box, the join and the bbox
 #
-# record: seq | distinct | seen | pairs | other | box | tgt | bbox
+# THE RECORD IS TWO MESSAGES, BECAUSE THE CONSOLE TRUNCATES AT 255.
 #
-# NINE FIELDS IS THE LIMIT AND `stride` IS NOT ONE OF THEM. sed backreferences
-# are single-digit, so a tenth capture group silently reads as `\1` followed by
-# the literal `0` -- the first version of this line asked for `\10` and every
-# capture came back as the sequence number plus a zero, which made every image
-# look like it had no bbox. `stride` and `mark` are matched without parentheses
-# so that the field this boot exists to read fits in the ninth slot.
-HIST=$(grep -a ': surface histogram:' "$L" | sed -n 's/.*: surface histogram: \([0-9]*\) distinct in \([0-9]*\) changed dwords -- \(.*\) other \([0-9]*\) r0 .* seq \([0-9]*\) box \([0-9]*\) stride [0-9]* tgt \(0x[0-9a-f]*\) mark [0-9]* bbox \(.*\)$/\5|\1|\2|\3|\4|\6|\7|\8/p' | sed 's/ x/:/g')
+# osfmk/console/serial_protos.h sets SERIAL_CONS_BUF_SIZE to 256 and drops every
+# character past it with no marker and no newline. The b680 capture proves it:
+# the histogram line arrived 426 characters long, ended mid-word, and the bbox
+# -- the whole measurement -- was gone. A line that has been silently losing its
+# tail since b626 turned a truncation into a missing measurement the moment 106
+# characters were added to it.
+#
+#   hist: seq | distinct | seen | pairs | other | box | tgt | mark
+#   bbox: seq | "0xdw/count/rA-B/cC-D" x4
+#
+# joined on the sequence number, which both messages carry.
+HIST=$(grep -a ': surface histogram:' "$L" | sed -n 's/.*: [a-z]* histogram: \([0-9]*\) distinct in \([0-9]*\) changed -- \(.*\) other \([0-9]*\) seq \([0-9]*\) box \([0-9]*\) tgt \(0x[0-9a-f]*\) mark \([0-9]*\)$/\5|\1|\2|\3|\4|\6|\7|\8/p' | sed 's/ x/:/g')
+BBOX=$(grep -a 'bbox seq ' "$L" | sed -n 's/.*: [a-z]* bbox seq \([0-9]*\) -- \(.*\)$/\1|\2/p')
+
 NHISTRAW=$(grep -ac ': surface histogram:' "$L")
 NHISTRAW=${NHISTRAW:-0}
 if [ "$NHISTRAW" -eq 0 ]; then
@@ -173,27 +180,31 @@ if [ "$NHISTRAW" -eq 0 ]; then
 	exit 1
 fi
 
-# AN IMAGE THAT PRINTS NO `bbox` FIELD IS NOT THIS IMAGE. The field is the whole
-# point of b680: without it the capture is a b678 box count with a different
-# identity line, and reading a shape out of it would be inventing one.
+# AN IMAGE THAT PRINTS NO `bbox` MESSAGE IS NOT THIS IMAGE. The field is the
+# whole point of b680: without it the capture is a b678 box count with a
+# different identity line, and reading a shape out of it would be inventing one.
 #
-# The test is on the SHAPE of the field, not on the word `bbox`, because the
-# word is consumed by the parse above and what survives is
-# `0x../count/rA-B/cC-D`. A line that has the word and not the shape is not a
-# measurement either.
-if [ -z "$HIST" ] ||
-   ! printf '%s\n' "$HIST" | grep -q '/r[0-9]*-[0-9]*/c[0-9]*-[0-9]*'; then
-	echo "VERDICT: invalid_no_bbox -- $NHISTRAW histogram line(s) exist but none carries a parsable 'bbox' field, so this image predates b680's measurement and cannot say where any value is. A count is not a shape, and the question this boot exists to answer was not measured"
+# The test is on the SHAPE the parse leaves behind, not on the word `bbox`,
+# because the word is consumed by the parse. A message that has the word and not
+# the shape is not a measurement either.
+if [ -z "$HIST" ]; then
+	echo "VERDICT: invalid_no_bbox -- $NHISTRAW histogram line(s) exist but none has the shape this build prints (distinct/changed/other/seq/box/tgt/mark), so either the image predates b680's split or the line was truncated before its last field"
+	exit 1
+fi
+if [ -z "$BBOX" ] ||
+   ! printf '%s\n' "$BBOX" | grep -q '/r[0-9]*-[0-9]*/c[0-9]*-[0-9]*'; then
+	echo "VERDICT: invalid_no_bbox -- $NHISTRAW histogram line(s) exist and parse, but no 'bbox seq' message carries a parsable bounding box, so this image predates b680's measurement and cannot say where any value is. A count is not a shape, and the question this boot exists to answer was not measured"
 	exit 1
 fi
 
-box_values() {   # $1 = record -> "dword:count"
+box_values() {   # $1 = hist record -> "dword:count"
 	printf '%s\n' "$1" | cut -d'|' -f4 | tr ' ' '\n' | awk -F: 'NF == 2 && $1 != "" && $2 + 0 > 0'
 }
 
-# bbox_of RECORD -> one line per populated slot: "0xdw count r0 r1 c0 c1"
+# bbox_of SEQ -> one line per populated slot: "0xdw count r0 r1 c0 c1"
 bbox_of() {
-	printf '%s\n' "$1" | cut -d'|' -f8 | tr ' ' '\n' |
+	printf '%s\n' "$BBOX" | awk -F'|' -v s="$1" '$1 == s { print $2; exit }' |
+	    tr ' ' '\n' |
 	    sed -n 's|^0x\([0-9a-f]*\)/\([0-9]*\)/r\([0-9]*\)-\([0-9]*\)/c\([0-9]*\)-\([0-9]*\)$|0x\1 \2 \3 \4 \5 \6|p' |
 	    awk '$2 + 0 > 0'
 }
@@ -238,7 +249,7 @@ EOF4
 }
 
 ORPH=""
-while IFS='|' read -r seq distinct seen pairs other box tgt bbox; do
+while IFS='|' read -r seq distinct seen pairs other box tgt mark; do
 	[ -z "$seq" ] && continue
 	found=0
 	while IFS=' ' read -r s0 s1 prog landed changed phys; do
@@ -256,7 +267,7 @@ EOF2
 				ORPH="$ORPH $seq($dw)"
 			fi
 		done <<EOF3
-$(box_values "$seq|0|0|$pairs|0|$box|$tgt|$bbox")
+$(box_values "$seq|0|0|$pairs|0|$box|$tgt|$mark")
 EOF3
 	fi
 done <<EOF5
@@ -340,14 +351,14 @@ while IFS=' ' read -r tag prog seq phys; do
 	[ -z "$rec" ] && continue
 	bx=$(printf '%s' "$rec" | cut -d'|' -f6)
 	last=$(( bx - 1 ))
-	n=$(bbox_of "$rec" | grep -c .)
+	n=$(bbox_of "$seq" | grep -c .)
 	if [ "$n" -le 1 ]; then
 		SHAPES="$SHAPES
 $prog flat"
 		continue
 	fi
 	# the second slot: the next-highest-count value after the modal one
-	line=$(bbox_of "$rec" | sort -k2 -nr | awk 'NR == 2')
+	line=$(bbox_of "$seq" | sort -k2 -nr | awk 'NR == 2')
 	set -- $line
 	dw=$1; cnt=$2; r0=$3; r1=$4; c0=$5; c1=$6
 	if [ "$r0" -eq 0 ] && [ "$r1" -eq "$last" ] && [ "$c0" -eq 0 ] && [ "$c1" -eq "$last" ]; then

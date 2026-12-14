@@ -17655,3 +17655,46 @@ a capture indistinguishable from a b678 box count.
 `/dev/cu.usbmodem*` is present, i.e. the phone is running XNU or the shim console. The standing rule is
 that this is never fixed by rebooting — the operator unplugs, because a power cycle destroys the
 ramoops ring.
+
+## §7.235 — the console truncates long lines silently; the b680 record is split in two
+
+The first b680 image was booted with the single-line histogram. The capture looked bbox-less. It was
+not: the line was cut by the console itself. `out/b680-rescue.log` line 4589 is 426 characters and ends
+mid-word:
+
+```
+... seq 259 box 64 stride 1280 tgt 0xb0785000 mOP2 GPU8916 F4b: draw id 2 phys 0xb0785000
+```
+
+The cause is in-tree, not in the harness: `SERIAL_CONS_BUF_SIZE` is **256** in
+`osfmk/console/serial_protos.h`, and `console_printbuf_putc()` appends only while
+`info->pos < SERIAL_CONS_BUF_SIZE - 1`. The tail is dropped with no marker, no newline and no error.
+This has been eating the end of the histogram line since b626; b679's truncated `mark 1` was the same
+defect and was read as a missing field.
+
+The fix is to keep each message under ~200 characters. The six `r0/rm` samples were dropped (the bbox
+supersedes them) and the record is now two `IOLog` messages:
+
+```
+OP2 GPU8916 F4b: %s histogram: %u distinct in %u changed -- 0x%08x x%u ... other %u seq %u box %u tgt 0x%08x mark %u
+OP2 GPU8916 F4b: %s bbox seq %u -- 0x%08x/%u/r%u-%u/c%u-%u ... x4
+```
+
+Both are keyed by the same sequence counter and joined on `(seq, target, box)`. The verdict and
+fixtures were rewritten for the two-message form: **`tools/b680-fixtures.py` still 22 fixtures /
+19 distinct verdicts**, including the deliberate duplicates, and every fixture produces its own
+verdict. The image identity was re-verified and repackaged:
+
+```
+out/b680-b1.img  8034c4f5...   bbox format string present, histogram format string present
+out/b680-b2.img  7919653b...
+```
+
+The earlier pair `6828e6f6...` / `6f12db75...` is the truncated single-line build and **must not be
+booted** — it would produce a capture indistinguishable from a box with no second value.
+
+The rescue capture (`python3 tools/m2-capture.py 25 out/b680-rescue.log`, 609,210 B / 4,856 lines)
+is **not a result**: it has 2 of the 10 expected band draws and no `=== captured`. It does show the
+cycle was restored — `fo6` then `fo7`, `0x40800000` then `0x60800000`, both `1 distinct` — which is
+consistent with the written `pass_box_flat` prediction but does not establish it. A verdict requires a
+complete capture and the bbox message arriving whole.

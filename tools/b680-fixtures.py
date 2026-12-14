@@ -138,21 +138,20 @@ class Log:
                 slots.append((0x00000000, 0, 0, 0, 0, 0))
             distinct = len([t for t in top if t[1] > 0])
             seen = sum(t[1] for t in top)
+            # TWO MESSAGES, as the driver prints them. The console truncates a
+            # message at SERIAL_CONS_BUF_SIZE (256), so a single line carrying
+            # both the histogram and the bbox loses the bbox -- which is what
+            # the first b680 boot did.
             fmt = ("OP2 GPU8916 F4b: surface histogram: %u distinct in %u "
-                   "changed dwords -- " + " ".join(["0x%08x x%u"] * 4) +
-                   " other %u r0 0x%08x 0x%08x 0x%08x rm 0x%08x 0x%08x "
-                   "0x%08x seq %u box %u stride 1280 tgt %s mark 1")
-            args = ((distinct, seen) +
-                    tuple(v for s in slots for v in s[:2]) +
-                    (other, slots[0][0], slots[0][0], slots[0][0],
-                     slots[0][0], slots[0][0], slots[0][0], hs, hist_box,
-                     hist_phys or phys))
-            line = fmt % args
+                   "changed -- " + " ".join(["0x%08x x%u"] * 4) +
+                   " other %u seq %u box %u tgt %s mark 1")
+            self.lines.append(fmt % ((distinct, seen) +
+                                     tuple(v for sl in slots for v in sl[:2]) +
+                                     (other, hs, hist_box, hist_phys or phys)))
             if self.bbox:
-                line += (" bbox " + " ".join(
-                    ["0x%08x/%u/r%u-%u/c%u-%u"] * 4) %
-                    tuple(v for s in slots for v in s))
-            self.lines.append(line)
+                bfmt = ("OP2 GPU8916 F4b: surface bbox seq %u -- " +
+                        " ".join(["0x%08x/%u/r%u-%u/c%u-%u"] * 4))
+                self.lines.append(bfmt % ((hs,) + tuple(v for sl in slots for v in sl)))
         return self
 
     def control(self, landed=4):
@@ -375,13 +374,16 @@ def _():
 @fixture("misattributed", "invalid_misattributed")
 def _():
     log = full()
+    # A subject-marked box at a sequence number no band draw used. It carries a
+    # real fo6 dword, so it can only be a measurement of a draw that this boot
+    # cannot name -- which is the fault.
     log.lines.append(
-        "OP2 GPU8916 F4b: surface histogram: 1 distinct in 4096 changed dwords "
-        "-- 0x40000000 x4096 0x00000000 x0 0x00000000 x0 0x00000000 x0 other 0 "
-        "r0 0x40000000 0x40000000 0x40000000 rm 0x40000000 0x40000000 "
-        "0x40000000 seq 999 box 64 stride 1280 tgt 0x95a6c000 mark 1 bbox "
-        "0x40000000/4096/r0-63/c0-63 0x00000000/0/r0-0/c0-0 "
-        "0x00000000/0/r0-0/c0-0 0x00000000/0/r0-0/c0-0")
+        "OP2 GPU8916 F4b: surface histogram: 1 distinct in 4096 changed -- "
+        "0x40000000 x4096 0x00000000 x0 0x00000000 x0 0x00000000 x0 other 0 "
+        "seq 999 box 64 tgt 0x95a6c000 mark 1")
+    log.lines.append(
+        "OP2 GPU8916 F4b: surface bbox seq 999 -- 0x40000000/4096/r0-63/c0-63 "
+        "0x00000000/0/r0-0/c0-0 0x00000000/0/r0-0/c0-0 0x00000000/0/r0-0/c0-0")
     return log
 
 
