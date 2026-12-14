@@ -17562,3 +17562,96 @@ The question "does the source field select the register" is **not** answerable w
 register that holds an integer, and no scale can help a register that holds zero. The instrument that
 can answer it needs a register whose value is off both rails, which means measuring `r3` (≈311) rather
 than `r1` (≈0), with a scale in `(1/1242, 1)`.
+
+## §7.234 — the register question is closed by arithmetic; b680 asks where the second value is
+
+### Closing G8b without another boot
+
+§7.233 ended by proposing "a register whose value is off both rails". That proposal does not survive
+arithmetic, and it is worth writing down why so it is not re-proposed:
+
+| slot value (measured) | under `mul` 1/1242 | under `mov` (bit copy) |
+|---|---|---|
+| 621 (`0x80`, b678's first fo6 draw) | `0x80` | `0xff` — saturates |
+| 311 (`0x40`, every later draw) | `0x40` | `0xff` — saturates |
+| ≥ 1242 (b679, 163 fragments) | `0xff` | `0xff` — saturates |
+| ≈ 0 (`r1`) | `0x00` | `0x00` — floors |
+
+**No slot holds a fractional value**, so a bit copy puts every one of them on a rail, and the PASS
+window `0.002 < v < 1.0` is empty for every register in this fragment stage. Scaling cannot help: a
+scale is `cN.x`, which is cat2's `#multisrc`, and cat2's field is the one b678 showed to be ignored.
+cat1 has `mov`, `mufu`, `rcp`, `rsq` and friends but no scaled multiply, so there is no cat1
+instruction that could bring a value of 311 into a readable byte.
+
+So G8b resolves as:
+
+* **cat1's form field (bits 53:54) is honoured** — measured, three times, and again in b679 in the same
+  program that reads B/G/R through the GPR form;
+* **cat2's SRC1 regid is ignored** — b678 twice, and b679 per-fragment (163 of 4096 dwords in one draw
+  with `B ≠ R`, both naming r1);
+* **cat1's GPR sub-field is unmeasurable in this fragment stage** — not "not yet measured". Any further
+  boot asking it with these registers would produce a rail and would have to refuse.
+
+### b680: one variable and one measurement
+
+b679 moved two things at once. It added fo12 to the cycle **and** reordered the cycle to
+`fo12/fo11/fo6/fo11`, so every program's position in the sweep moved and with it the arm each draw
+sees. The capture's `4 distinct` boxes cannot be attributed to either change. b680 puts the cycle back
+to b678's, entry for entry — `fo6/fo7/fo8/fo11`, same programs, same words, same order as the two boots
+whose boxes were flat — and leaves fo12 in the table unselected, because a program that runs is a
+program whose arm moves.
+
+The one new measurement: **the histogram now prints, per slot, the bounding box of the fragments that
+carry that value**, in the same compacted row-major grid the box is indexed in. 16 numbers on a line
+that already carries 30, chosen over a 64×64 map (4096 numbers) because it answers the only question
+that matters — row band, column band, corner, or everywhere — and nothing finer.
+
+Two driver defects found while reading the b679 capture ride along and are **not** experimental
+variables: `0xB0U` added to `kOp2DiagMarkers`, and `hv[hn] = gOP2DrawBox[b]` instead of `meas[b]`.
+
+### The prediction, written before the flash
+
+| outcome | verdict | meaning |
+|---|---|---|
+| every box `1 distinct` | `pass_box_flat` | the bimodality was the cycle/arm, not the fragment. §7.226 stands unchanged and the fragment coordinate is not in this register |
+| a second value inside a proper sub-rectangle | `pass_box_region` | the value has a place, so it is a function of the fragment's position; a row band means y, a column band means x |
+| a second value spanning the whole box | `partial_box_uninformative` | refuse: a bounding box cannot tell "everywhere" from "scattered", and the next measurement must be a per-row histogram |
+| one program flat in one draw and not in another | `partial_box_inconsistent` | refuse: the box is not a property of the program, so no shape here can be attributed to a fragment |
+
+### Harness
+
+`tools/b680-fixtures.py`: **22 fixtures, 19 distinct verdicts**, three deliberate duplicates
+(`colband` and `mixedprogram` share `pass_box_region` because the finding is the same and it is the
+message that names the axis; `misattributed` is a second route to `invalid_misattributed`). The
+baseline is b678's capture, so `flat` asserts the *prediction* and is labelled as such — there is no
+b680 capture yet.
+
+Both new guards proved load-bearing by deletion: removing the spans-whole-box test turns `scatter` into
+`pass_box_region` (a scatter reported as "the value has a place"), and removing the per-program
+consistency test turns `mixeddraw` into `pass_box_region` (a program disagreeing with itself read as an
+answer).
+
+Two harness defects were caught by the fixtures before the boot, and both were in the new parse:
+
+* **`\10` is not a backreference.** sed has `\1`..`\9`, so the tenth capture group read as `\1`
+  followed by a literal `0` — every histogram came back as its sequence number plus a zero and every
+  image looked like it had no bbox. `stride` and `mark` are now matched without parentheses so the
+  field this boot exists to read fits in the ninth slot.
+* **the presence test was on the word, not the shape.** The parse consumes the literal `bbox`, so
+  `grep -q 'bbox 0x'` could never match the parsed record. It now tests the shape
+  `/r[0-9]*-[0-9]*/c[0-9]*-[0-9]*`, and it distinguishes "no histogram lines" (`partial_no_histogram`)
+  from "histogram lines with no parsable bbox" (`invalid_no_bbox`) — the two are different faults and
+  the first version reported the second as the first.
+
+### State: built, packaged, not yet booted
+
+Kernel `EXIT=0`, 0 errors. `out/b680-b1.img` `6828e6f6…`, `b2` `6f12db75…`, cmdline from
+`out/cmdline-good.txt` with its own `op2_deadline`/`op2_maxboot` pair stripped (222 B) and the b655
+caps re-appended (300/280/60/50). The runner verifies the identity string, `op2gt=1` **and the bbox
+format string** before flashing — an image without the measurement would boot, run the band and produce
+a capture indistinguishable from a b678 box count.
+
+**No result is claimed.** The runner refuses with exit 4: `fastboot devices` is empty while
+`/dev/cu.usbmodem*` is present, i.e. the phone is running XNU or the shim console. The standing rule is
+that this is never fixed by rebooting — the operator unplugs, because a power cycle destroys the
+ramoops ring.

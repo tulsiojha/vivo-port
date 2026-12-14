@@ -247,10 +247,20 @@ CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
 BUILDS = {
     "b678": dict(ident="b678 DIAG ATTRIB + SAMEDRAW REF",
                  cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11"),
+    # b679's cycle was recorded here as fo12/fo11/fo6/fo12 and the driver's own
+    # array is fo12/fo11/fo6/fo11 -- the capture settles it: the ten band draws
+    # are fo12, fo11, fo6, fo11 repeating, so the fourth entry is fo11. The
+    # table was wrong, not the driver, and the error was invisible because the
+    # verdict only needs each program to appear at least once.
     "b679": dict(ident="b679 CAT1 SRC",
-                 cycle=["fo12", "fo11", "fo6", "fo12"], disc="fo12"),
+                 cycle=["fo12", "fo11", "fo6", "fo11"], disc="fo12"),
+    # b680 restores b678's cycle entry for entry. fo12 stays in the program
+    # table, unselected: a program that runs is a program whose arm moves, and
+    # this boot's one variable is the box measurement, not the cycle.
+    "b680": dict(ident="b680 BOX SHAPE",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11"),
 }
-DEFAULT_BUILD = "b679"
+DEFAULT_BUILD = "b680"
 
 
 def build(tag=None):
