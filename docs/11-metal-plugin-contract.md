@@ -17757,3 +17757,78 @@ eight draws at `0x95a53000` read `0x40` in the same slot, both band heights incl
 **between draws** and is constant inside each one. It is consistent with §7.226 — what arrives is a
 per-draw/per-primitive value, not a per-fragment one — and it is recorded here as an observation,
 not an explanation. No program in this boot shows more than one dword inside its box.
+
+## §7.237 — the IJ interpolator: the one coordinate field the driver never writes
+
+Zero-boot audit of the driver's fragment-stage state against fd3, for the fragment coordinate path.
+It found a register pair that fd3 writes and this driver has never touched.
+
+### The two fields
+
+`a3xx.xml` puts the fragment coordinate's enables in two registers:
+
+* `GRAS_CL_CLIP_CNTL` (0x2040) bits **12..15** are `IJ_PERSP_CENTER`, `IJ_NON_PERSP_CENTER`,
+  `IJ_PERSP_CENTROID`, `IJ_NON_PERSP_CENTROID` (a3xx.xml:782-785). The same register's bits 23/24
+  are `ZCOORD`/`WCOORD`, whose own XML comment reads *"set when gl_FragCoord.z is enabled in frag
+  shader"* — i.e. the z/w half of the same mechanism.
+* `HLSQ_CONTROL_3_REG` (0x2203) holds the four matching destination registers
+  (a3xx.xml:1127-1132): `IJPERSPCENTERREGID` bits 0:7, `IJNONPERSPCENTERREGID` 8:15,
+  `IJPERSPCENTROIDREGID` 16:23, `IJNONPERSPCENTROIDREGID` 24:31.
+
+What the driver writes today:
+
+| register | value | what it means |
+|---|---|---|
+| `GRAS_CL_CLIP_CNTL` | `0x01bb0000` | bits 16,17,19,20,21,23,24 — `ZCOORD` and `WCOORD` set, **bits 12..15 all clear** |
+| `HLSQ_CONTROL_3_REG` | `0x3f3f3f3f` | all four IJ register ids = **63 = none** (`A306_HLSQ3`) |
+| `HLSQ_CONTROL_1_REG` | `0x02000100` | `FRAGCOORDXYREGID(0)`, `FRAGCOORDZWREGID(2)` — set since b635 |
+
+What fd3 writes:
+
+* `fd3_program.c:245` — `HLSQ_CONTROL_3_REG_REGID(fp->pos_regid)`: the FS's position register, not 63.
+* `fd3_gmem.c:595` — `GRAS_CL_CLIP_CNTL = A3XX_GRAS_CL_CLIP_CNTL_IJ_PERSP_CENTER`: bit 12 set.
+* `fd3_emit.c:576-577` — `ZCOORD | WCOORD` when `fp->frag_coord`.
+
+### The asymmetry is the finding
+
+b654 added `ZCOORD|WCOORD` to the driver's clip value from fd3_emit.c:576-577 — the z and w half.
+The x/y half is not in fd3_emit.c: fd3 gets it from the rasterizer state's `gras_cl_clip_cntl` and
+sets it explicitly in its gmem path (fd3_gmem.c:595). This driver has **never** set any of the four
+IJ bits and **never** written a real regid into `HLSQ_CONTROL_3`. `grep IJ OP2GPU8916.cpp` returns
+one line — the `A306_HLSQ3` define.
+
+That is consistent with everything measured so far: §7.226 found the coordinate arrives as a
+**per-primitive** value (the target centre, 621 = w/2 or 311 ≈ w/4), not a per-fragment ramp. If the
+per-fragment path is the IJ interpolator and it is neither enabled nor given a destination, a
+per-primitive value is what is left.
+
+### Hypothesis (labelled as one)
+
+The fragment coordinate's x and y are delivered through the IJ (interpolated position) path:
+enabled per mode by `GRAS_CL_CLIP_CNTL` bits 12..15 and written to the register named by
+`HLSQ_CONTROL_3`'s matching `IJ*REGID` field. The driver enables none and names none.
+
+### What b681 would change — one mechanism, two fields, as fd3 sets them
+
+1. `GRAS_CL_CLIP_CNTL` for the band: `0x01bb0000` → `0x01bb1000` (bit 12 = `IJ_PERSP_CENTER`).
+2. `HLSQ_CONTROL_3_REG`: `0x3f3f3f3f` → `0x3f3f3f04` = `IJPERSPCENTERREGID(regid(1,0))` with the
+   other three left at 63 — naming **r1.x**, the first input register the FS programs already read.
+   `regid(1,0)` = 4 (`regid = 4*reg + comp`, the encoding tools/ir3.py holds). fd3's literal
+   `regid(0,0)` is not copied: in fd3's compiled program r0 is an input, while in this driver r0 is
+   the FS **output** register and the inputs are r1..r3.
+
+### The prediction, written before the flash
+
+* if the IJ path is the coordinate mechanism: fo6's box is **no longer `1 distinct`** — `B = r1.x/1242`
+  varies with x across the box (a column ramp), while the other slots stay as they are;
+* if nothing changes (`1 distinct`, same dword): the IJ enable is not the lever, and the
+  a306-vs-a3xx divergence moves to the VS-side position export.
+
+### What is not known and would be learned by the boot
+
+* the exact semantics of the four `IJ_*` bits (only `IJ_PERSP_CENTER` is set by the reference, in
+  its gmem path, so it is the one this experiment uses);
+* whether the destination register must be the one the driver's FS reads (r1.x) or the one fd3
+  names (r0.x);
+* whether the VS-side position export (`SP_VS_PARAM_REG.POSREGID = 0`, already set) is enough for
+  the interpolator to have a position to interpolate.
