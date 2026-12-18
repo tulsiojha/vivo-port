@@ -80,12 +80,19 @@ if ! { grep -aq '=== captured ' "out/${TAG}-cycle.out" 2>/dev/null ||
 fi
 
 # ---------------------------------------------------------------- 1. identity
+#
+# THE NEWEST IDENTITY THE CAPTURE CARRIES IS ITS OWN.
+#
+# A build inherits its predecessor's identity lines: b681's image still
+# prints b680's `b680 BOX SHAPE` cycle line (the cycle code was kept) and adds
+# `b681 IJ PERSP` on every band draw. A first-match scan therefore identified
+# a b681 capture as b680 and refused it as the wrong image. The table is
+# ordered oldest to newest, so the LAST match is the image's own identity.
 BUILD=""
 while IFS='|' read -r tag ident; do
 	[ -z "${tag:-}" ] && continue
 	if grep -aqF "$ident" "$L"; then
 		BUILD="$tag"
-		break
 	fi
 done <<EOF
 $(python3 "$IR3" builds)

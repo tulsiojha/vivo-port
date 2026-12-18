@@ -91,6 +91,7 @@ class Log:
         self.cycle = CYCLE[build]
         self.bbox = True        # False drops the field, as a b680 image would
         self.witness = "full"   # "full" | "ident" | "wrong" | "none"
+        self.inherit = False    # True adds b680's inherited identity line
 
     def band(self, prog, top, landed=4, hist=True, enc=None, band_line=True,
              cat=None, refused=False, phys=None, hist_phys=None,
@@ -161,6 +162,11 @@ class Log:
     def text(self):
         out = []
         if self.build == "b681":
+            # A build prints its predecessor's identity line too (the b681
+            # image prints `b680 BOX SHAPE` once and `b681 IJ PERSP` 2x per
+            # draw). The identity scan must take the LAST match, not the first.
+            if self.inherit:
+                out.append(IDENT["b680"])
             if self.witness == "full":
                 out.append(
                     "OP2 GPU8916 F4b-2d: b681 IJ PERSP band 1242x512 "
@@ -198,6 +204,7 @@ ALLOW_DUP = {
     "mixedprogram": "same finding, one program only",
     "misattributed": "same fault",
     "nocapture": "same refusal: cut short instead of empty",
+    "inherited": "same finding, log also carries the predecessor's identity",
 }
 
 
@@ -312,6 +319,17 @@ def _():
     # measure.
     log = full()
     log.witness = "wrong"
+    return log
+
+
+@fixture("inherited", "pass_ij_flat_unchanged")
+def _():
+    # THE THIRD BOOT'S HARNESS DEFECT, REPRODUCED: the log opens with the
+    # predecessor's identity line (`b680 BOX SHAPE`), as every build prints the
+    # line it replaced. The scan must resolve to the NEWEST build (b681), not
+    # the first match, or the capture is refused as a wrong image.
+    log = full()
+    log.inherit = True
     return log
 
 
