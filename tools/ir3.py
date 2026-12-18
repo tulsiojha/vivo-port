@@ -275,8 +275,17 @@ BUILDS = {
                  cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
                  clip=(0x01bb0000 | (1 << 12)),
                  hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 4)),
+    # b682 -- SEPARATE the two fields b681 moved together (docs/11 7.238-239).
+    # One variable: keep IJ_PERSP_CENTER, revert the HLSQ_CONTROL_3 regid to
+    # 0x3f3f3f3f (no IJ destination = A306_HLSQ3). Same cycle, same geometry.
+    #   third slot back at 0x40 -> the regid field is the actor
+    #   third slot still 0x00  -> the enable bit alone zeroes it
+    "b682": dict(ident="b682 IJ CLIP ONLY",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=(0x01bb0000 | (1 << 12)),
+                 hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 63)),
 }
-DEFAULT_BUILD = "b681"
+DEFAULT_BUILD = "b682"
 
 
 def build(tag=None):
@@ -638,9 +647,13 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
     clip1 = define("A306_D4_CLIP_COORD_B681")
     h3 = define("A306_HLSQ3")
     h3b = define("A306_HLSQ3_B681")
+    clip2 = define("A306_D4_CLIP_COORD_B682")
+    h3c = define("A306_HLSQ3_B682")
     for nm, v in (("A306_D4_CLIP_COORD", clip0),
                   ("A306_D4_CLIP_COORD_B681", clip1),
-                  ("A306_HLSQ3", h3), ("A306_HLSQ3_B681", h3b)):
+                  ("A306_HLSQ3", h3), ("A306_HLSQ3_B681", h3b),
+                  ("A306_D4_CLIP_COORD_B682", clip2),
+                  ("A306_HLSQ3_B682", h3c)):
         if v is None:
             print("!! cannot read %s from %s" % (nm, src))
             bad += 1
@@ -682,6 +695,27 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b681'] clip/hlsq3 equal the driver's literals")
+
+    # b682 -- one variable against b681: the clip bit kept, the regid
+    # reverted to A306_HLSQ3 (0x3f3f3f3f, every IJ destination = none).
+    if clip2 != clip1:
+        print("!! b682 clip 0x%08x is not b681's 0x%08x: the enable moved"
+              % (clip2, clip1))
+        bad += 1
+    elif h3c != h3:
+        print("!! b682 hlsq3 0x%08x is not A306_HLSQ3 0x%08x: the regid "
+              "was not reverted" % (h3c, h3))
+        bad += 1
+    else:
+        print("ok b682 clip 0x%08x = b681's (IJ_PERSP_CENTER kept), hlsq3 "
+              "0x%08x = A306_HLSQ3 (regid reverted) -- one variable"
+              % (clip2, h3c))
+    b2 = BUILDS.get("b682", {})
+    if b2.get("clip") != clip2 or b2.get("hlsq3") != h3c:
+        print("!! BUILDS['b682'] does not carry the driver's values")
+        bad += 1
+    else:
+        print("ok BUILDS['b682'] clip/hlsq3 equal the driver's literals")
     return 1 if bad else 0
 
 
