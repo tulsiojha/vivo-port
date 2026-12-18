@@ -17749,3 +17749,11 @@ register.
 Scope note: b680 restored one variable and measured one shape; it does not say *which* of b679's
 two changes produced the second value (fo12 in the cycle, or the reorder). It says the second value
 belongs to the draw/cycle, not the fragment.
+
+**One per-draw value still moves, and it is not a fragment coordinate.** The two draws at
+`0xaf866000` (seq 259, 261) read `0x40800000` / `0x60800000` — third slot `R = 0x80` — while all
+eight draws at `0x95a53000` read `0x40` in the same slot, both band heights included. With the
+`1/1242` scale that is the `≈621` ↔ `≈311` flip b677 saw between cycles: a live value that changes
+**between draws** and is constant inside each one. It is consistent with §7.226 — what arrives is a
+per-draw/per-primitive value, not a per-fragment one — and it is recorded here as an observation,
+not an explanation. No program in this boot shows more than one dword inside its box.
