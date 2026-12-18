@@ -166,7 +166,8 @@ V=$?
 
 echo
 echo "=== the lines the verdict rests on"
-grep -a ': surface histogram:' "$L" | grep -a ' bbox ' | head -4 | cut -c1-320
+grep -a ': surface histogram:' "$L" | head -4 | cut -c1-320
+grep -a 'bbox seq ' "$L" | head -4 | cut -c1-320
 echo
 echo "=== the band draws"
 grep -a 'b587 M3 surface 2 box 64' "$L" | sed 's/.*seq /seq /' | cut -c1-120
