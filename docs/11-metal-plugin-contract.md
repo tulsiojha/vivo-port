@@ -17884,3 +17884,47 @@ Witness on all 20 lines: `clip 0x01bb1000 hlsq3 0x3f3f3f04` — the two fields t
   `fences 4/4`. Noted; not attributed.
 
 **Token: `pass_ij_flat_moved`** — instrument sound, result negative for this lever.
+
+## §7.239 — audit: what the VS exports as position, and what the rasterizer is told
+
+Zero-boot audit of the position path for the b681 follow-up (the "VS-side position export" lever).
+Read from the driver literals, not from memory.
+
+| item | value | meaning |
+|---|---|---|
+| `kIr3FetchVertex` | `r0.x<-r1.x, r0.y<-r1.y, r0.z<-c0.z, r0.w<-c0.w` | the VS output **is** r0 = (x, y, 0, 1) |
+| `SP_VS_PARAM_REG` | `0x0020FC00` | `POSREGID`=0 (r0.x), `PSIZEREGID`=0xFC=63 (none), `POS2DMODE`=0, `TOTALVSOUTVAR`=2 |
+| `SP_VS_OUT[0]` | `0x604` | A_REGID 4 = r1, A_COMPMASK 3 — r1.xy exported as varying 0 |
+| `SP_VS_VPC_DST[0]` | 8 | varying 0 lands at VPC location 8 |
+| `GRAS_CL_CLIP_CNTL` | `0x01bb0000` | bits 16 CLIP_DISABLE, 17 ZFAR_CLIP_DISABLE, 19 VP_CLIP_CODE_IGNORE, **20 VP_XFORM_DISABLE, 21 PERSP_DIVISION_DISABLE**, 23 ZCOORD, 24 WCOORD |
+
+So the position **is** declared (`POSREGID`=0) and r0 holds a plausible clip position; the pipeline
+runs with the viewport transform and the perspective divide **disabled** — the shader output is the
+window coordinate directly (the same fact b361/b427 relied on for the 1:1 viewport).
+
+What fd3 does with the same two registers (`ref/fd3/fd3_program.c`):
+
+* `:207` `pos_regid = ir3_find_output_regid(vp, VARYING_SLOT_POS)` — the **vertex** stage's
+  position output → `SP_VS_PARAM_REG.POSREGID(pos_regid)` (`:274`).
+* `:245` `HLSQ_CONTROL_3_REG_REGID(fp->pos_regid)` — `fp->pos_regid` is a field of the
+  **fragment** variant, not the `pos_regid` local computed at `:207` from `vp` (the vertex
+  variant); its value is set outside fd3_program.c and is not visible in `ref/fd3/`. So the field
+  b681 wrote names the **fragment stage's** position register — the register in which the fragment
+  stage receives the interpolated position — and the vertex output is named by the separate
+  `SP_VS_PARAM_REG.POSREGID` field.
+
+That distinction is the open question for the follow-up: b681 wrote `regid(1,0)` = r1.x, the first
+FS input register, and the third slot's value moved 0x40 → 0x00 in every program. Whether the pair
+moved it through the **enable** bit (rasterizer side) or through the **regid** (fragment input
+side) is not separable from that boot — both fields changed together.
+
+### Proposed b682 — attribute the b681 move before building on it (one variable)
+
+Keep `GRAS_CL_CLIP_CNTL = 0x01bb1000` (IJ_PERSP_CENTER), restore `HLSQ_CONTROL_3 = 0x3f3f3f3f`
+(no IJ destination). Everything else byte-identical to b681.
+
+* third slot back at 0x40 (b680's value) → the **regid** field is the actor: naming a register is
+  what changes the slot; the enable alone does nothing visible.
+* third slot still 0x00 → the **enable** bit alone zeroes it; the regid is not the actor.
+
+Either outcome is flat (no ramp is predicted); the boot buys attribution, not a coordinate.
