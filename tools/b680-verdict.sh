@@ -82,7 +82,8 @@ SUBJ=$(python3 "$IR3" subjects "$BUILD")
 # ----------------------------------------------------------------- 2. closure
 if ! { grep -aq '=== captured ' "out/${TAG}-cycle.out" 2>/dev/null ||
        grep -aq '=== captured ' "$L" ||
-       grep -aq '=== captured ' "out/${TAG}-run.log" 2>/dev/null; }; then
+       grep -aq '=== captured ' "out/${TAG}-run.log" 2>/dev/null ||
+       grep -aq '=== captured ' "out/${TAG}-run.out" 2>/dev/null; }; then
 	echo "VERDICT: gpu_no_capture -- no '=== captured' in the cycle log, the cycle out or the run log, so the capture was cut short and its last lines are not its last draws"
 	exit 1
 fi

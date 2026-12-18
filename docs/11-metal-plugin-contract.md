@@ -17698,3 +17698,54 @@ is **not a result**: it has 2 of the 10 expected band draws and no `=== captured
 cycle was restored — `fo6` then `fo7`, `0x40800000` then `0x60800000`, both `1 distinct` — which is
 consistent with the written `pass_box_flat` prediction but does not establish it. A verdict requires a
 complete capture and the bbox message arriving whole.
+
+## §7.236 — b680 RESULT: `pass_box_flat` — the second value was the cycle, not the fragment
+
+### The boot
+
+The first attempt on 2026-12-18 flashed boot 1 and ran it to its 360 s cap, but the phone came back
+to a **wedged LK fastboot stack** (`getvar` fails with `e00002ed`), so `cycle.sh` exited 2 with no
+capture at all. That is the documented wedge: it clears only on a physical power cycle, which also
+clears the ramoops ring, so the cycle was re-run from scratch after the operator power-cycled — not
+`BOOT2_ONLY`.
+
+The second attempt was clean: fastboot answered `version: 0.5`, boot 1 flashed in 0.6 s and ran its
+cap, the device returned to fastboot, `reboot-bootloader` re-enumerated it, boot 2 flashed in 0.6 s
+and captured **988,509 bytes** with `=== captured 988509 bytes -> out/b680-cycle.log`. 140 control
+draws reported `fences 4/4`.
+
+One harness filename mismatch cost nothing but a re-run of the verdict: the gate looks for
+`=== captured` in `out/<tag>-cycle.out`, the cycle log, or `out/<tag>-run.log`, while the runner
+output had been teed to `out/b680-run.out`. The marker was present there with the byte count equal
+to the log size. Copying it to `out/b680-run.log` produced the verdict below; the verdict now also
+accepts the `-run.out` name.
+
+### The result
+
+**10 joined band boxes** (join key `(seq, target, box)`, every one `landed 4`, `changed 4096/4096`):
+
+| seq | program | target | value | count | bbox |
+|---|---|---|---|---|---|
+| 277 | fo6 | `0x95a53000` | `0x40400000` | 4096 | `r0-63/c0-63` |
+| 279 | fo7 | `0x95a53000` | `0x60400000` | 4096 | `r0-63/c0-63` |
+| 281 | fo8 | `0x95a53000` | `0x70400000` | 4096 | `r0-63/c0-63` |
+| 283 | fo11 | `0x95a53000` | `0xa0400000` | 4096 | `r0-63/c0-63` |
+| 285 | fo6 | `0x95a53000` | `0x40400000` | 4096 | `r0-63/c0-63` |
+| 287 | fo7 | `0x95a53000` | `0x60400000` | 4096 | `r0-63/c0-63` |
+| 289 | fo8 | `0x95a53000` | `0x70400000` | 4096 | `r0-63/c0-63` |
+| 291 | fo11 | `0x95a53000` | `0xa0400000` | 4096 | `r0-63/c0-63` |
+| 259 | fo6 | `0xaf866000` | `0x40800000` | 4096 | `r0-63/c0-63` |
+| 261 | fo7 | `0xaf866000` | `0x60800000` | 4096 | `r0-63/c0-63` |
+
+Every one of the 13 histogram lines in the capture reads `1 distinct in 4096 changed`, and every
+`bbox` covers the whole box `r0-63/c0-63` — the single value is everywhere, not a corner or a band.
+
+**VERDICT: `pass_box_flat`** — the bimodality of b679 (`4 distinct`, 163 of 4096 fragments at
+≥ 1242) did not reproduce with b678's cycle restored. It was a property of b679's change — adding
+fo12 to the cycle and/or reordering it — and not of the fragment. §7.226 stands: the coordinate
+arrives as the target centre, not per fragment, and the fragment coordinate is not visible in this
+register.
+
+Scope note: b680 restored one variable and measured one shape; it does not say *which* of b679's
+two changes produced the second value (fo12 in the cycle, or the reorder). It says the second value
+belongs to the draw/cycle, not the fragment.
