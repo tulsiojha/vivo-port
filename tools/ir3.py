@@ -259,8 +259,24 @@ BUILDS = {
     # this boot's one variable is the box measurement, not the cycle.
     "b680": dict(ident="b680 BOX SHAPE",
                  cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11"),
+    # b681 -- the IJ interpolator, band-only: the x/y half of the coordinate
+    # mechanism (docs/11 7.237). Same cycle as b680 so every box is directly
+    # comparable; the one variable is the pair of fields below, both derived
+    # from the XML rather than from the previous build:
+    #
+    #   clip   0x01bb0000 | (1 << 12)          IJ_PERSP_CENTER  (a3xx.xml 782)
+    #   hlsq3  (63<<24)|(63<<16)|(63<<8)|4     IJPERSPCENTERREGID = regid(1,0)
+    #                                          (a3xx.xml 1127-1132; regid =
+    #                                          4*reg + comp = 4 for r1.x)
+    #
+    # The two values are properties of the IMAGE, so they live here and the
+    # verdict reads them rather than remembering them.
+    "b681": dict(ident="b681 IJ PERSP",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=(0x01bb0000 | (1 << 12)),
+                 hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 4)),
 }
-DEFAULT_BUILD = "b680"
+DEFAULT_BUILD = "b681"
 
 
 def build(tag=None):
@@ -389,6 +405,17 @@ def main(argv):
     if cmd == "cycle":
         print(" ".join(build(argv[2] if len(argv) > 2 else None)["cycle"]))
         return 0
+    if cmd == "ij":
+        # b681: the two field values the build's witness line must carry.
+        # Prints nothing and exits 1 for a build that has no IJ change, so a
+        # verdict cannot read an absent expectation as a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "clip" in b and "hlsq3" in b:
+            print("0x%08x 0x%08x" % (b["clip"], b["hlsq3"]))
+            return 0
+        return 1
+    if cmd == "verify-ij":
+        return verify_ij()
     if cmd == "disc":
         print(build(argv[2] if len(argv) > 2 else None)["disc"])
         return 0
@@ -549,6 +576,113 @@ def verify_cat1():
         print("verify-cat1: %d fault(s)" % bad)
         return 1
     return 0
+
+
+def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
+              xml="ref/mesa-22.3.6/a3xx.xml"):
+    """b681 -- re-derive the two IJ constants from a3xx.xml, bit by bit.
+
+    This does NOT trust the table in BUILDS or the C literals: it reads the
+    two bitsets out of the reference XML and checks the driver's numbers
+    against them.  It establishes:
+      1. IJ_PERSP_CENTER is bit 12 of GRAS_CL_CLIP_CNTL (0x2040) and the
+         b681 clip value differs from the b654 value in that bit and no other;
+      2. IJPERSPCENTERREGID is bits 0:7 of HLSQ_CONTROL_3_REG (0x2203), the
+         b681 value carries regid(1,0) = 4 there and leaves the other three
+         fields exactly as A306_HLSQ3 has them (63 = none);
+      3. the build table's `clip`/`hlsq3` equal the values the driver holds.
+    """
+    bad = 0
+    try:
+        x = open(xml).read()
+    except OSError as exc:
+        print("!! cannot read %s: %s" % (xml, exc))
+        return 2
+    try:
+        s = open(src).read()
+    except OSError as exc:
+        print("!! cannot read %s: %s" % (src, exc))
+        return 2
+
+    def field(regname, fieldname):
+        at = x.find('name="%s"' % regname)
+        if at < 0:
+            return None
+        end = x.find("</reg32>", at)
+        body = x[at:end]
+        m = re.search(r'<bitfield name="%s"(?: pos="(\d+)"| low="(\d+)" '
+                      r'high="(\d+)")' % fieldname, body)
+        if not m:
+            return None
+        if m.group(1) is not None:
+            return (int(m.group(1)), int(m.group(1)))
+        return (int(m.group(2)), int(m.group(3)))
+
+    ijbit = field("GRAS_CL_CLIP_CNTL", "IJ_PERSP_CENTER")
+    ijreg = field("HLSQ_CONTROL_3_REG", "IJPERSPCENTERREGID")
+    if ijbit is None or ijreg is None:
+        print("!! a3xx.xml does not carry IJ_PERSP_CENTER / "
+              "IJPERSPCENTERREGID where this check looks")
+        return 2
+
+    def define(name):
+        m = re.search(r"^#define\s+%s\s+(.+?)\s*$" % re.escape(name), s, re.M)
+        if not m:
+            return None
+        try:
+            return int(eval(m.group(1).replace("U", ""), {"__builtins__": {}}))
+        except Exception:
+            return None
+
+    clip0 = define("A306_D4_CLIP_COORD")
+    clip1 = define("A306_D4_CLIP_COORD_B681")
+    h3 = define("A306_HLSQ3")
+    h3b = define("A306_HLSQ3_B681")
+    for nm, v in (("A306_D4_CLIP_COORD", clip0),
+                  ("A306_D4_CLIP_COORD_B681", clip1),
+                  ("A306_HLSQ3", h3), ("A306_HLSQ3_B681", h3b)):
+        if v is None:
+            print("!! cannot read %s from %s" % (nm, src))
+            bad += 1
+    if bad:
+        return 1
+
+    lo, hi = ijbit
+    bit = 1 << lo
+    if clip1 != (clip0 | bit) or (clip1 & ~bit) != clip0:
+        print("!! clip 0x%08x -> 0x%08x is not `| (1 << %d)` (XML pos %d)"
+              % (clip0, clip1, lo, lo))
+        bad += 1
+    else:
+        print("ok clip  0x%08x -> 0x%08x: bit %d added (IJ_PERSP_CENTER, "
+              "a3xx.xml GRAS_CL_CLIP_CNTL), no other bit moved"
+              % (clip0, clip1, lo))
+
+    rlo, rhi = ijreg
+    mask = ((1 << (rhi - rlo + 1)) - 1) << rlo
+    want = regid(1, 0) << rlo
+    if (h3b & mask) != want:
+        print("!! hlsq3 0x%08x has IJPERSPCENTERREGID = %d, want regid(1,0) = "
+              "%d (bits %d:%d)" % (h3b, (h3b & mask) >> rlo, regid(1, 0),
+                                   rlo, rhi))
+        bad += 1
+    elif (h3b & ~mask) != (h3 & ~mask):
+        print("!! hlsq3 0x%08x changed bits outside bits %d:%d (was 0x%08x)"
+              % (h3b, rlo, rhi, h3))
+        bad += 1
+    else:
+        print("ok hlsq3 0x%08x -> 0x%08x: IJPERSPCENTERREGID = %d (regid(1,0) "
+              "= r1.x, a3xx.xml HLSQ_CONTROL_3_REG bits %d:%d); the other "
+              "three fields stay %d = none"
+              % (h3, h3b, regid(1, 0), rlo, rhi, (h3 >> 8) & 0xff))
+
+    b = BUILDS.get("b681", {})
+    if b.get("clip") != clip1 or b.get("hlsq3") != h3b:
+        print("!! BUILDS['b681'] does not carry the driver's values")
+        bad += 1
+    else:
+        print("ok BUILDS['b681'] clip/hlsq3 equal the driver's literals")
+    return 1 if bad else 0
 
 
 def check(path):
