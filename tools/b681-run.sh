@@ -110,10 +110,13 @@ if [ "$NBBOX" -eq 0 ]; then
 fi
 echo "identity present ($NMARK), witness format ($NWIT), op2gt=1 present ($NGT), bbox format ($NBBOX)"
 
-# A previous build's images must not be flashed by accident.
-for h in 126c86a3 375f1b26 129c2335 4b64a59e 8034c4f5 7919653b; do
+# A previous build's images must not be flashed by accident. 76f9b892 and
+# b1c85b33 are the FIRST b681 pair, whose witness printed once per boot and
+# fell outside the ring's retained window -- the ring dump then carried no
+# identity line. The current pair prints it on every band draw.
+for h in 126c86a3 375f1b26 129c2335 4b64a59e 8034c4f5 7919653b 76f9b892 b1c85b33; do
 	if shasum -a 256 "$B1" | cut -d' ' -f1 | grep -q "^$h"; then
-		echo "REFUSING: $B1 is a b678/b679/b680 image."
+		echo "REFUSING: $B1 is a b678/b679/b680 image or the first b681 pair."
 		exit 2
 	fi
 done

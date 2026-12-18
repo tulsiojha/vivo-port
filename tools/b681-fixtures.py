@@ -210,10 +210,23 @@ def fixture(name, expect):
 
 # ---- the two answers b681 can give ---------------------------------------
 
-@fixture("flat", "pass_ij_flat")
+@fixture("flat", "pass_ij_flat_unchanged")
 def _():
-    # THE PREDICTION if the IJ enable is NOT the lever: b680's boxes again.
+    # THE PREDICTION if the IJ enable is NOT the lever: b680's boxes again,
+    # same dwords (R = 0x40).
     return full()
+
+
+@fixture("moved", "pass_ij_flat_moved")
+def _():
+    # THE FIRST b681 BOOT'S READING, as a fixture: every box still `1 distinct`
+    # but the dword moved from b680's 0x40400000 to 0x40000000 (R 0x40 -> 0x00).
+    # The fields were honoured -- a value changed -- yet it is constant over
+    # the box, so the coordinate still does not arrive per fragment.
+    return full(fo6=[(dword("fo6", b=0x00, g=0x00, r=0x00), 4096) + FULL],
+                fo7=[(dword("fo7", b=0x00, g=0x00, r=0x00), 4096) + FULL],
+                fo8=[(dword("fo8", b=0x00, g=0x00, r=0x00), 4096) + FULL],
+                fo11=[(dword("fo11", b=0x00, g=0x00, r=0x00), 4096) + FULL])
 
 
 @fixture("colramp", "pass_ij_ramp")

@@ -434,5 +434,50 @@ if [ "$NUNPL" -gt 0 ]; then
 	echo "VERDICT: partial_ij_unplaced -- $NUNPL of $NBOX boxes carry a second value that spans the whole box:$DETAIL . A bounding box cannot place a scatter, so this is a refusal to answer and not an answer: the next measurement needs a per-row histogram"
 	exit 1
 fi
-echo "VERDICT: pass_ij_flat -- every one of the $NBOX joined boxes is a single distinct dword with the IJ enable and IJPERSPCENTERREGID=r1.x carried in the band's stream: the IJ enable is not the lever, and the coordinate does not arrive through the IJ path either"
+
+# ------------------------------------------------- 12. flat: unchanged or moved?
+#
+# A FLAT BOX HAS TWO READINGS AND THEY ARE NOT THE SAME FINDING.
+#
+#   the dword is b680's     -> pass_ij_flat_unchanged: the IJ enable is not
+#                              the lever and nothing moved.
+#   the dword MOVED         -> pass_ij_flat_moved: the two fields WERE
+#                              honoured -- the value the three slots read
+#                              changed -- but it is still constant over the
+#                              box, so the coordinate does not arrive per
+#                              fragment through this path.
+#
+# b680's measured baseline per program: A = the program's marker, G = 0,
+# B = 0, R in {0x40, 0x80} (the per-draw flip b677/b680 recorded).
+FLATVAL=""
+FLATMOVED=""
+while IFS=' ' read -r tag prog seq phys; do
+	[ "$tag" = "OK" ] || continue
+	rec=$(hist_lookup "$seq" "$phys")
+	[ -z "$rec" ] && continue
+	bx=$(printf '%s' "$rec" | cut -d'|' -f6)
+	n=$(bbox_of "$seq" | grep -c .)
+	[ "$n" -le 1 ] || continue
+	dw=$(box_values "$rec" | head -1 | cut -d: -f1)
+	[ -z "$dw" ] && continue
+	mark=$(printf '%s\n' "$READS" | awk -v p="$prog" '$1 == p { print $2 }')
+	v=$((dw))
+	a=$(( (v >> 24) & 0xff ))
+	r=$(( (v >> 16) & 0xff ))
+	g=$(( (v >> 8) & 0xff ))
+	b=$(( v & 0xff ))
+	FLATVAL="$FLATVAL $prog=$dw"
+	if [ "$a" -ne "$((mark))" ] || [ "$g" -ne 0 ] || [ "$b" -ne 0 ] ||
+	   { [ "$r" -ne 64 ] && [ "$r" -ne 128 ]; }; then
+		FLATMOVED="$FLATMOVED $prog=$dw(was marker $mark, R 0x40/0x80)"
+	fi
+done <<EOF
+$JOINED
+EOF
+
+if [ -n "$FLATMOVED" ]; then
+	echo "VERDICT: pass_ij_flat_moved -- every one of the $NBOX joined boxes is a single distinct dword, but the value MOVED from b680's baseline:$FLATMOVED . The two fields were honoured -- the value the three slots read changed -- yet it is still constant over the box, so the coordinate does not arrive per fragment through this path and the next lever is the VS-side position export"
+	exit 0
+fi
+echo "VERDICT: pass_ij_flat_unchanged -- every one of the $NBOX joined boxes is a single distinct dword equal to b680's baseline ($FLATVAL): the IJ enable is not the lever and the coordinate does not arrive through the IJ path either"
 exit 0
