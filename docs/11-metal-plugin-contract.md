@@ -17966,3 +17966,42 @@ slot also reads 0 and the named register does not change. The remaining question
 space (`fp->pos_regid` in fd3) — and whether the VS exports a position the interpolator can
 use (`SP_VS_PARAM_REG.POSREGID` = 0, r0 = (x, y, 0, 1), viewport transform and perspective
 divide both disabled).
+
+## §7.241 — b683 RESULT: `pass_ij_flat_moved` — the viewport transform is not the missing piece
+
+### The boot
+
+One cycle, complete capture `out/b683-cycle.log` (507,289 B), 16 witness lines all
+`b683 TRANSFORM+IJ band 1242x512 clip 0x018b1000 hlsq3 0x3f3f3f04`, 8 joined band draws
+(`fo6/fo7/fo8/fo11` ×2), every one `landed 4 changed 4096/4096`.
+
+The change against b682, one variable: `gOP2B676` back to 1 — b676's band trio (real viewport
+`±w/2`, NDC vertices, clip bits 20/21 clear) — with b681's IJ pair (`clip = 0x018b0000 | bit 12 =
+0x018b1000`, `hlsq3 = 0x3f3f3f04`). The witness proves the clip value the stream carried.
+
+### The result
+
+Every joined box is still `1 distinct in 4096`, bbox `r0-63/c0-63`, dword
+`0x40000000 / 0x60000000 / 0x70000000 / 0xa0000000` — **R = 0x00**, identical to b681 and b682.
+
+* The transform running does not make the interpolated position arrive: the third slot is
+  0.00 flat with the transform **on** (b683) exactly as with the bypass **on** (b681, b682).
+* The prediction of §7.240 (`pass_ij_ramp` if the transform feeds the interpolator) is not met;
+  the transform is not the missing piece.
+
+### Harness observation (to fix before the next build)
+
+The `b676 VIEWPORT ON` / `b676 NDCVERTS` lines are printed **once per boot** and are **not** in
+this capture: the ramoops ring keeps only the last ~260 KB and this capture is 507 KB, so the
+first-draw lines scrolled out — the same retention trap b681 hit with its witness. The witness
+line carried by every band draw is the only proof of the stream here. Any build that relies on a
+once-per-boot line must print it per band draw.
+
+### Where this leaves the coordinate question
+
+With `IJ_PERSP_CENTER` off the third slot reads the per-primitive target centre (0x40/0x80);
+with it on the slot reads 0.00, flat, under both the bypass (b681/b682) and the transform
+(b683). The enable changes the source of the slot's value, and the value that arrives is zero in
+every configuration tried so far. The remaining unmeasured lever is the destination register
+space (`fp->pos_regid` in fd3) and whether the fragment stage receives the interpolated position
+as a declared input at all.
