@@ -58,6 +58,27 @@ if [ ! -f "$L" ]; then
 	exit 2
 fi
 
+# --------------------------------------------------- 0. closure, BEFORE identity
+#
+# AN EMPTY CAPTURE IS NOT A WRONG IMAGE. b633 r1 reported `wrong_image` on a
+# 0-byte log -- every clause true, the conclusion false: the marker was absent
+# because nothing was READ. So the size and the `=== captured` marker are
+# checked BEFORE the build identity: a capture that was cut short or never
+# arrived is `gpu_no_capture`, never a statement about which image it was.
+SZ=$(wc -c < "$L" 2>/dev/null || echo 0)
+SZ=${SZ:-0}
+if [ "$SZ" -lt 64 ]; then
+	echo "VERDICT: gpu_no_capture -- $L is $SZ bytes: nothing was captured (no console replayed, or the capture never arrived), so there is no boot to read and no image to identify"
+	exit 1
+fi
+if ! { grep -aq '=== captured ' "out/${TAG}-cycle.out" 2>/dev/null ||
+       grep -aq '=== captured ' "$L" ||
+       grep -aq '=== captured ' "out/${TAG}-run.log" 2>/dev/null ||
+       grep -aq '=== captured ' "out/${TAG}-run.out" 2>/dev/null; }; then
+	echo "VERDICT: gpu_no_capture -- no '=== captured' in the cycle log, the cycle out or the run log, so the capture was cut short and its last lines are not its last draws"
+	exit 1
+fi
+
 # ---------------------------------------------------------------- 1. identity
 BUILD=""
 while IFS='|' read -r tag ident; do
@@ -87,15 +108,6 @@ if [ -z "$IJ" ]; then
 fi
 WCLIP=$(printf '%s\n' "$IJ" | awk '{print $1}')
 WH3=$(printf '%s\n' "$IJ" | awk '{print $2}')
-
-# ----------------------------------------------------------------- 2. closure
-if ! { grep -aq '=== captured ' "out/${TAG}-cycle.out" 2>/dev/null ||
-       grep -aq '=== captured ' "$L" ||
-       grep -aq '=== captured ' "out/${TAG}-run.log" 2>/dev/null ||
-       grep -aq '=== captured ' "out/${TAG}-run.out" 2>/dev/null; }; then
-	echo "VERDICT: gpu_no_capture -- no '=== captured' in the cycle log, the cycle out or the run log, so the capture was cut short and its last lines are not its last draws"
-	exit 1
-fi
 
 # ------------------------------------------------------------- 3. the fences
 RET=$(grep -a 'control:' "$L" | grep -ac 'fences 4/4')

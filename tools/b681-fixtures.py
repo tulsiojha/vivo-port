@@ -197,6 +197,7 @@ ALLOW_DUP = {
     "rowband": "same finding, other axis",
     "mixedprogram": "same finding, one program only",
     "misattributed": "same fault",
+    "nocapture": "same refusal: cut short instead of empty",
 }
 
 
@@ -437,6 +438,15 @@ def _():
     return log
 
 
+@fixture("empty", "gpu_no_capture")
+def _():
+    # THE FIRST b681 BOOT'S FAILURE, REPRODUCED: a 0-byte log. Nothing was
+    # read, so the marker is absent because nothing arrived -- the verdict
+    # must refuse on the size (gpu_no_capture), never call it a wrong image
+    # (the b633 rule).
+    return ""
+
+
 @fixture("nocapture", "gpu_no_capture")
 def _():
     log = full()
@@ -465,6 +475,9 @@ def run(name):
     if log is None:
         if os.path.exists(path):
             os.remove(path)
+    elif isinstance(log, str):
+        with open(path, "w") as fh:
+            fh.write(log)
     else:
         with open(path, "w") as fh:
             fh.write(log.text())
