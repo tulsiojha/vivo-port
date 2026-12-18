@@ -47,7 +47,7 @@ B1="out/b683-b1.img"
 B2="out/b683-b2.img"
 FB="$HOME/Downloads/vivo_fastboot/fastboot"
 
-echo "=== b682 -- separation: which of b681's two fields moved the third slot?"
+echo "=== b683 -- transform + IJ: does the interpolated position ramp?"
 echo
 
 for f in "$B1" "$B2"; do
