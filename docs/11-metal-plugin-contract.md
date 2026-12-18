@@ -17928,3 +17928,41 @@ Keep `GRAS_CL_CLIP_CNTL = 0x01bb1000` (IJ_PERSP_CENTER), restore `HLSQ_CONTROL_3
 * third slot still 0x00 → the **enable** bit alone zeroes it; the regid is not the actor.
 
 Either outcome is flat (no ramp is predicted); the boot buys attribution, not a coordinate.
+
+## §7.240 — b682 RESULT: `pass_clip_only_moved` — the enable bit alone zeroes the third slot
+
+### The boot
+
+One cycle, complete capture `out/b682-cycle.log` (989,597 B), 20 witness lines all
+`b682 IJ CLIP ONLY band 1242x512 clip 0x01bb1000 hlsq3 0x3f3f3f3f`, 10 joined band draws
+(`fo6/fo7/fo8/fo11` ×2 + the two of the ring window), every one `landed 4 changed 4096/4096`.
+
+The change against b681, one variable: `IJ_PERSP_CENTER` kept (`clip 0x01bb1000`), the
+`HLSQ_CONTROL_3` regid reverted to `0x3f3f3f3f` (no IJ destination).
+
+### The result
+
+Every joined box is still `1 distinct in 4096`, bbox `r0-63/c0-63`, and the dword is **still**
+`0x40000000 / 0x60000000 / 0x70000000 / 0xa0000000` — R = 0x00, exactly b681's reading, not
+b680's 0x40.
+
+* **The `IJ_PERSP_CENTER` bit alone is the actor.** With no destination named at all, enabling
+  the bit still moves the third slot from b680's 0x40 to 0x00 in all four programs.
+* **The `HLSQ_CONTROL_3` regid field is not the actor** — naming r1.x in b681 added nothing
+  visible over the enable alone; the two boots are indistinguishable in the box.
+* The mechanism therefore reaches the value the third slot reads, but the value it delivers is
+  **0.00**, constant over the box — not a ramp. Enabling the interpolated-position path with no
+  destination replaces the slot's source with zero.
+
+Observation from b681 that now stands as the corroboration: fo6's B channel reads r1.x, and B
+was 0x00 in b680, b681 and b682 — naming r1.x as the IJ destination did not put a coordinate
+into the register the program reads either.
+
+### Next question (not yet designed)
+
+With the enable on and no destination, the slot reads 0; with the destination named (b681) the
+slot also reads 0 and the named register does not change. The remaining question is the one
+§7.239 named: where the interpolated position is written — the fragment-stage input register
+space (`fp->pos_regid` in fd3) — and whether the VS exports a position the interpolator can
+use (`SP_VS_PARAM_REG.POSREGID` = 0, r0 = (x, y, 0, 1), viewport transform and perspective
+divide both disabled).
