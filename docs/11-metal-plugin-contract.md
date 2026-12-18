@@ -17832,3 +17832,55 @@ enabled per mode by `GRAS_CL_CLIP_CNTL` bits 12..15 and written to the register 
   names (r0.x);
 * whether the VS-side position export (`SP_VS_PARAM_REG.POSREGID = 0`, already set) is enough for
   the interpolator to have a position to interpolate.
+
+## §7.238 — b681 RESULT: `pass_ij_flat_moved` — the IJ fields were honoured, the coordinate did not arrive
+
+### The boot
+
+Three cycles, two complete captures, one refusal. The b681 image is `a579abcd…` (boot 1) /
+`c2c0a34e…` (boot 2), built from xnu `56b5c33` (witness printed on **every** band draw).
+Capture `out/b681-cycle.log`, 992,413 B, closed with `=== captured`, 20 witness lines.
+
+The first two cycles each exposed a harness defect and were fixed before the result was read:
+
+1. **0-byte capture** — the verdict called it `invalid_wrong_image`; the size/closure check must
+   come first (b633 rule) → `gpu_no_capture`, pinned by the `empty` fixture.
+2. **505,053 B, 8 band draws, no witness** — a once-per-boot line printed at boot fell outside the
+   ramoops ring's retained ~260 KB. Fix: print on every band draw (xnu `56b5c33`), and the runner
+   now refuses the old image pair by hash.
+3. **992,413 B, verdict `invalid_wrong_image`** — the b681 image also prints its predecessor's
+   `b680 BOX SHAPE` line, and the identity scan took the first match. Fix: take the **last** match
+   from `tools/ir3.py builds`; pinned by the `inherited` fixture. 28 fixtures, 23 verdicts, PASS.
+
+### What the capture says
+
+Every joined box is still **`1 distinct in 4096`**, bbox `r0-63/c0-63`, `landed 4 changed 4096/4096`:
+the value is constant over the box. But the dwords **moved** from b680's baseline:
+
+| program | b680 (R = 0x40) | b681 (R = 0x00) |
+|---|---|---|
+| fo6 | `0x40400000` | `0x40000000` |
+| fo7 | `0x60400000` | `0x60000000` |
+| fo8 | `0x70400000` | `0x70000000` |
+| fo11 | `0xa0400000` | `0xa0000000` |
+
+Witness on all 20 lines: `clip 0x01bb1000 hlsq3 0x3f3f3f04` — the two fields the stream carried
+(`tools/ir3.py verify-ij` re-derives both from a3xx.xml).
+
+### Reading
+
+* The two fields were **honoured**: a value the slots read changed (R 0x40 → 0x00) in all four
+  programs, so the writes reached the hardware and the destination regid named a register that is
+  not on the 0x40 rail.
+* Yet the value is still **per-draw constant** — the coordinate does not arrive per fragment
+  through the IJ path. The hypothesis of §7.237 is not confirmed; the next lever is the **VS-side
+  position export** (`SP_VS_PARAM_REG`), i.e. the interpolator may have nothing to interpolate
+  because the vertex stage does not export a position to it.
+* **Observation, not explanation:** fo7 (reads r4) and fo8 (reads r7) do not name r1, yet their R
+  byte is also 0x00; and the per-draw R flip (0x80 vs 0x40) seen in b677/b680 is gone — all 10
+  draws read R = 0x00. Recorded as observed; the mechanism is not claimed.
+* The boot-2 live part in **both** captures wedged at a `b532 fill` draw (`fences 3/4`→`0/4`, rbbm
+  `0xe0684003 busy`); the verdict reads the boot-1 ring dump, where all 10 band draws retired
+  `fences 4/4`. Noted; not attributed.
+
+**Token: `pass_ij_flat_moved`** — instrument sound, result negative for this lever.
