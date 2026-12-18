@@ -284,8 +284,16 @@ BUILDS = {
                  cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
                  clip=(0x01bb0000 | (1 << 12)),
                  hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 63)),
+    # b683 -- b681's IJ pair with b676's viewport transform turned back ON for
+    # the band (real viewport, NDC vertices, bits 20/21 clear): clip is
+    # A306_D4_CLIP_COORD_B676 (0x018b0000) | bit 12 = 0x018b1000, hlsq3 is
+    # b681's regid r1.x (0x3f3f3f04). Prediction: the third slot ramps.
+    "b683": dict(ident="b683 TRANSFORM+IJ",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=0x018b1000,
+                 hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 4)),
 }
-DEFAULT_BUILD = "b682"
+DEFAULT_BUILD = "b683"
 
 
 def build(tag=None):
@@ -716,6 +724,32 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b682'] clip/hlsq3 equal the driver's literals")
+
+    # b683 -- b676's transform clip (0x018b0000) | IJ_PERSP_CENTER, and b681's
+    # hlsq3 regid r1.x.
+    clip3 = define("A306_D4_CLIP_COORD_B683")
+    h3d = define("A306_HLSQ3_B683")
+    clip676 = define("A306_D4_CLIP_COORD_B676")
+    if clip3 is None or h3d is None or clip676 is None:
+        print("!! cannot read the b683 / b676 defines from %s" % src)
+        bad += 1
+    else:
+        if clip3 != (clip676 | bit):
+            print("!! b683 clip 0x%08x is not b676's 0x%08x | bit %d"
+                  % (clip3, clip676, lo))
+            bad += 1
+        elif h3d != h3b:
+            print("!! b683 hlsq3 0x%08x is not b681's 0x%08x" % (h3d, h3b))
+            bad += 1
+        else:
+            print("ok b683 clip 0x%08x = b676's transform clip | IJ_PERSP_"
+                  "CENTER, hlsq3 0x%08x = b681's regid r1.x" % (clip3, h3d))
+    b3 = BUILDS.get("b683", {})
+    if b3.get("clip") != clip3 or b3.get("hlsq3") != h3d:
+        print("!! BUILDS['b683'] does not carry the driver's values")
+        bad += 1
+    else:
+        print("ok BUILDS['b683'] clip/hlsq3 equal the driver's literals")
     return 1 if bad else 0
 
 
