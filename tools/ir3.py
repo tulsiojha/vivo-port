@@ -370,8 +370,20 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b689 -- THE STRIP RAMP (docs/11 7.250). b688 proved the UV selects the
+    # texel; b689 asks whether the driver can PLACE it. Four constant-UV band
+    # draws each paint one 16-column strip of the 64x64 box (screen scissor
+    # origin 16*strip, width 16), sampling 0x40404040 / 0x5a5a5a5a /
+    # 0xa5a5a5a5 / 0xc3c3c3c3 (b689's MARK3 at (600,512) -- same row as strip
+    # 0, different column, so u is isolated as the column selector). No
+    # instruction word changes: the band still runs fo1 (kIr3SamTex).
+    "b689": dict(ident="b689 STRIPRAMP",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b688"
+DEFAULT_BUILD = "b689"
 
 
 def build(tag=None):

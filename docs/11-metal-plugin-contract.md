@@ -18674,3 +18674,62 @@ ingredients of the wallpaper path are now in place.
 CPU-read texel centre. It does not deliver a **varying** UV (a ramp across the quad) — the varying path
 (`ldlv`, b623) still wedges the SP (b605/b608) — and it does not run a real Metal shader. Those are the
 remaining steps for wallpaper and animation.
+
+## §7.250 b689 — the strip ramp: can a scissored constant-UV draw place its texel? (built, prediction before any flash)
+
+**Why this is the next question.** §7.249 proved the band's `fo1` (`kIr3SamTex`, UV = `c0.xy`) selects the texel
+on the client's surface: three UVs returned three different texels, two of them markers only the driver wrote.
+The next step toward a wallpaper is **placement**: can the driver put a chosen texel in a chosen part of the
+screen? The screen scissor has an origin (`gOP2C3ScissorX`) that the band has never moved — b602 only ever
+clipped the band from column 0 (`clipW = 32`, X = 0). b689 moves it: each band draw paints one 16-column
+strip of the 64×64 measurement box and samples one known texel, so four draws put four different texels in
+four adjacent column ranges — a piecewise-constant ramp built with no varying.
+
+**The change (driver only; no instruction word changes).**
+- Strip selection in `op2_gpu8916_draw_band` under the lock: `strip = drawN % 4`; `gOP2B689On = 1`,
+  `gOP2B689Strip = strip`, `gOP2C3ScissorX = 16*strip`, `gOP2C3ScissorW = 16`; cleared on both exit paths.
+- `drawPrepare()` writes the strip's constant UV into `c0.xy` from the fixed table (texel centres,
+  `u = (tx+0.5)/1242`, `v = (ty+0.5)/2208`, the same float arithmetic the scan uses; the three b688 UVs match
+  bit for bit):
+
+| strip | columns | texel | uv (u, v) | pred | source |
+|---|---|---|---|---|---|
+| 0 | 0..15 | `(0,512)` | `0x39d310e7 0x3e6dae60` | `0x40404040` | the surface's own dword |
+| 1 | 16..31 | `(300,1477)` | `0x3e77c157 0x3f2b4dea` | `0x5a5a5a5a` | b688 marker 1 |
+| 2 | 32..47 | `(300,2042)` | `0x3e77c157 0x3f6ccfc5` | `0xa5a5a5a5` | b688 marker 2 |
+| 3 | 48..63 | `(600,512)` | `0x3ef78c93 0x3e6dae60` | `0xc3c3c3c3` | **MARK3**, written at `(600,512)` |
+
+  MARK3 shares strip 0's row (512) and differs only in the column (600), so strip 3 returning `0xc3c3c3c3`
+  isolates **u** as the column selector (b688's probe 1 varied u and v together). The marker write is
+  bounds-checked, cleaned with `op2_flush_dcache` and logged once (`b689 STRIPRAMP wrote mark3 texel %u,%u …`);
+  probe 1's scan still stops at `(0,512)` (`0x40404040`) because the scan visits columns in order and breaks on
+  the first non-zero dword.
+- Witness per band draw: `b689 STRIPRAMP band %ux%u prog %s op 0x%08x 0x%08x surf 0x%08x strip %u scx %u
+  scw %u texel %u,%u uv 0x%08x 0x%08x pred 0x%08x` (12 fields after the identity; identity folded in as
+  before). Identity string `b689 STRIPRAMP -- the band runs fo1 (kIr3SamTex, UV = c0.xy) … four constant-UV
+  draws each paint one 16-column strip of the box, scissored by scx = 16*strip, sampling 0x40404040 /
+  0x5a5a5a5a / 0xa5a5a5a5 / 0xc3c3c3c3 in turn`.
+
+**Prediction, written before the flash.** The band fills its rows with the sentinel before every draw, so each
+draw's own histogram is the reading: the screen scissor clips the draw to 16 columns, `changed` is 1024 of 4096
+(16 × 64), the box holds ONE distinct dword equal to the strip's texel, and its bounding box is
+`r0-63 / c=16*strip..16*strip+15`. Over the 8 draws of a cycle the strips are 0,1,2,3,0,1,2,3.
+
+| observation | verdict |
+|---|---|
+| every strip draw: changed 1024, one dword == its own strip's texel, bbox `r0-63 / c16k..c16k+15`; all four strips drawn | `strip_ramp` — four scissored constant-UV draws placed four texels in four adjacent column ranges |
+| a draw changed all 4096 fragments (bbox `c0-63`) | `strip_unclipped` — the scissor did not clip |
+| a draw's dword is not its strip's texel | `strip_wrong` |
+| strips 0..2 right, strip 3 returns `0x40404040` (strip 0's row, other column) | `strip_u_ignored` — u does not select the column |
+| clipped to 1024, value right, columns not the strip's | `strip_bbox_shifted` |
+| a strip never drawn / changed ≠ 1024 / two values in one box | refusals (`partial_strip_incomplete`, `partial_strip_box`, `partial_strip_mixed`) |
+| witness wrong program/words/surface/strip/scissor/texel/pred | refusals (`invalid_*`) |
+
+**Harness, validated before the boot.** `tools/b689-verdict.sh` (new; strips table, scissor/texel/pred gates,
+`strip_*` classification), `tools/b689-fixtures.py` (**30 fixtures, 23 distinct verdicts, 8 deliberate
+duplicates, `RESULT: PASS`**), `tools/b689-run.sh` (tees `out/b689-run.log`; checks identity, witness format,
+`op2gt=1`, bbox format and the mark3-write string; hash guard extended with the b688 pair `2850d82d`,
+`711e6551`). `tools/ir3.py` gained `BUILDS['b689']` (`ident "b689 STRIPRAMP"`, `cycle ["fo1"]`, `samtex`
+unchanged) and `DEFAULT_BUILD = "b689"`; `check` and `verify-samtex` pass. Images `out/b689-b1.img`
+`5ef494ad…`, `out/b689-b2.img` `6f838d70…` (10,835,968 B each); identity, witness format, `op2gt=1`, bbox
+format and mark3-write strings present in b1; boot-2 image carries the ramoops replay. Not yet flashed.
