@@ -18212,3 +18212,106 @@ markers). `tools/ir3.py verify-ij` re-derives both literals from a3xx.xml and ch
 ### Status
 
 Built, packaged, fixtures PASS; **not flashed**. The prediction stands unmeasured.
+
+## §7.245 — b685 RESULT: `pass_fragcoord_flat_moved` — the IJ pair on top of r1.x still delivers no per-fragment coordinate
+
+### The boot
+
+Clean, one attempt: boot 1 flashed in 0.6 s and ran its cap (300/280), the device returned to
+fastboot and re-enumerated; boot 2 flashed in 0.6 s and captured **985,497 bytes**:
+
+```
+=== captured 985497 bytes -> out/b685-cycle.log ===
+cycle exit=0
+```
+
+The runner tee'd its own stdout (`out/b685-run.log`), so the closure marker was on disk this
+time, and the verdict ran clean on the first attempt with no harness refusals.
+
+### Preconditions, from the capture
+
+* **20 witness lines**, all `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b1000 hlsq3
+  0x3f3f3f04` (10 at 1242×512, 10 at 1242×256) — the stream carried all three literals, and
+  the identity is in the per-draw witness (b684's lesson).
+* **20 `b676 VIEWPORT ON` lines** — the viewport transform was on.
+* **10 band draws** (`b587 M3 surface 2 box 64`), every one `landed 4 changed 4096/4096`;
+  **0** `REFUSED by drawSurface`; **1024** `fences 4/4`.
+* The encoding check passes: fo6 `B r1.x G r2.x R r3.x`, fo7 `r4/r5/r6`, fo8 `r7/r8/r9`, fo11
+  `r1/r3/r1` — the words in the page are the programs the draw named.
+
+### The result
+
+**10 joined band boxes** (join key `(seq, target, box)`), in two phases of the same boot:
+
+| seq | program | target | dword | count | bbox |
+|---|---|---|---|---|---|
+| 277 | fo6 | `0x95a61000` | `0x40004040` | 4096 | `r0-63/c0-63` |
+| 279 | fo7 | `0x95a61000` | `0x60004040` | 4096 | `r0-63/c0-63` |
+| 281 | fo8 | `0x95a61000` | `0x70004040` | 4096 | `r0-63/c0-63` |
+| 283 | fo11 | `0x95a61000` | `0xa0004040` | 4096 | `r0-63/c0-63` |
+| 285 | fo6 | `0x95a61000` | `0x40004040` | 4096 | `r0-63/c0-63` |
+| 287 | fo7 | `0x95a61000` | `0x60004040` | 4096 | `r0-63/c0-63` |
+| 289 | fo8 | `0x95a61000` | `0x70004040` | 4096 | `r0-63/c0-63` |
+| 291 | fo11 | `0x95a61000` | `0xa0004040` | 4096 | `r0-63/c0-63` |
+| 259 | fo6 | `0x95a5c000` | `0x40000000` | 4096 | `r0-63/c0-63` |
+| 261 | fo7 | `0x95a5c000` | `0x60000000` | 4096 | `r0-63/c0-63` |
+
+Every one reads `1 distinct in 4096 changed`, `other 0`. The two control draws are
+`0xffbf8040` (seq 1) and `0xff800000` (seq 3). seq 263 `0x40404040` on `0x95a5c000` is the
+CLIENT QUAD (`b652 CLIENT QUAD -> surface 2 … seq 262->264`), not a band box, and is not
+joined.
+
+### Reading
+
+Decomposed the way the verdict reads a dword (A = bits 24-31 = the program's marker; R = bits
+16-23; G = bits 8-15; B = bits 0-7):
+
+* the 8 pre-handoff boxes (seq 277..291): A = marker, **R = 0x00, G = 0x40, B = 0x40**;
+* the 2 post-handoff boxes (seq 259/261): A = marker, **R = G = B = 0x00**.
+
+The split is a boot phase, not a build difference: the 8 boxes before the display hand-off land
+on surface 2 at `0x95a61000`, the 2 after it land on backboardd's surface 2 at `0x95a5c000`,
+with the same programs, the same witness and the same literals. The control page agrees with
+the surface in both phases (seq 276 `0x40004040` on the driver's page `0x91ba1000`; seq 258
+`0x40000000` on `0x91ba2000`), so the difference is what the draw produced, not the target it
+landed on. b680's capture shows the same pre/post split with the same sign (`0x40400000` pre,
+`0x40800000` post — R 0x40 vs 0x80).
+
+The b684→b685 comparison is within the pre-handoff phase (b684's 8 boxes were all pre-handoff,
+`0x40404040`), so the attribution is clean: **the IJ pair moved the R slot 0x40 → 0x00 and
+left G and B at 0x40.** The post-handoff pair reads all-zero, as b681/b682's boxes did.
+
+**VERDICT: `pass_fragcoord_flat_moved`** — the second predicted branch. What moved: with the
+destination at r1.x (b684) the G and B slots read 0x40; turning b681's IJ pair on zeroes the R
+slot (0x40 → 0x00) and leaves G/B at 0x40 — the enable bit is again the only actor, as
+b682/b683 found for the r0.x destination. No box has a second value: a coordinate delivered to
+r1.x would have made the B slot (the register r1.x feeds) a column ramp over the 64-px window
+(x/1242, x 0..63 → 0..13, ~13 distinct values); every box is `1 distinct in 4096`.
+
+Prediction check: the **token** matched; the **dword** did not, in the G/B slots — the
+prediction took b682/b683's all-zero dword (`0x40000000 …`), which those builds read with the
+destination at r0.x; with the destination at r1.x (b684) the G and B slots already read 0x40,
+so the measured pre-handoff dword is `0x40004040 …`. The post-handoff pair is all-zero exactly
+as predicted.
+
+### Where this leaves the coordinate question
+
+The IJ pair on top of the FRAGCOORD r1.x destination still does not deliver a per-fragment
+coordinate: every one of the 10 boxes is a single dword over all 4096 fragments. Both levers
+named so far — the interpolator enable pair and the FRAGCOORD destination — move which
+constant the slots hold, never its constancy. The coordinate is not reaching these probes
+through either register path.
+
+History of the flat reading, per boot: b680 `R=0x40` (transform off, FRAGCOORD r0.x),
+b676 run 2 `R=0x80` (transform on, IJ off, r0.x), b681/b682/b683 `R=0x00` (transform on,
+IJ on / clip only, r0.x), b684 `B=G=R=0x40` (transform on, IJ off, FRAGCOORD r1.x),
+b685 `R=0x00, G=B=0x40` pre-handoff / all-zero post-handoff (transform on, IJ pair on,
+FRAGCOORD r1.x).
+
+**Open observation (not explained by this experiment):** the value split across the display
+hand-off — G = B = 0x40 before it, 0x00 after — appears in b685 (and, as R, in b680), not in
+b681/b682 (all-zero in both phases). The post-handoff band draws are the same band draws with
+the same witness, after backboardd's own Metal work has run, so some state that feeds the G/B
+slots is left different by the hand-off. It does not affect this verdict — every box in both
+phases is flat, and the b684→b685 comparison is within the pre-handoff phase — but the next
+build that reads G/B should pin it.
