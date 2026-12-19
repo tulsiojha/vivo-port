@@ -55,6 +55,18 @@ B1="out/b684-b1.img"
 B2="out/b684-b2.img"
 FB="$HOME/Downloads/vivo_fastboot/fastboot"
 
+# THE RUNNER PERSISTS ITS OWN STDOUT. The closure marker `=== captured N
+# bytes` is printed by cycle.sh to stdout, and the b684 run lost it: the
+# invocation piped the output through `tail` and wrote no run log, so the
+# verdict refused with gpu_no_capture although the cycle had completed
+# (`out/b684-run.log` had to be recovered from the session transcript, and
+# the verdict's identity gate had to learn the per-draw witness line --
+# docs/11 7.243). Re-exec through tee once so the marker is on disk.
+if [ -z "${OP2_B684_TEE:-}" ]; then
+	OP2_B684_TEE=1 exec "$0" "$@" 2>&1 | tee "out/b684-run.log"
+	exit ${PIPESTATUS[0]}
+fi
+
 echo "=== b684 -- FRAGCOORDXYREGID r0.x -> r1.x: does the coordinate reach an input?"
 echo
 

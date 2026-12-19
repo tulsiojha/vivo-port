@@ -97,6 +97,10 @@ class Log:
         self.bbox = True        # False drops the field, as a b680 image would
         self.witness = "full"   # "full" | "ident" | "wrong" | "none"
         self.inherit = False    # True adds the predecessor's identity line
+        # False drops the one-shot identity line (printed only when
+        # scanN == 1U, so it can fall out of the ramoops ring's retained tail
+        # -- b684's capture did)
+        self.ident_line = True
 
     def band(self, prog, top, landed=4, hist=True, enc=None, band_line=True,
              cat=None, refused=False, phys=None, hist_phys=None,
@@ -171,7 +175,8 @@ class Log:
             # identity scan must take the LAST match, not the first.
             if self.inherit:
                 out.append(IDENT["b683"])
-            out.append(self.ident)
+            if self.ident_line:
+                out.append(self.ident)
             if self.witness == "full":
                 out.append(
                     "OP2 GPU8916 F4b-2d: b684 FRAGCOORD band 1242x512 "
@@ -209,6 +214,8 @@ ALLOW_DUP = {
     "misattributed": "same fault",
     "nocapture": "same refusal: cut short instead of empty",
     "inherited": "same finding, log also carries the predecessor's identity",
+    "witnessident": "same finding, identity carried by the per-draw witness",
+    "noident": "same refusal: no identity line and no witness",
     "r40": "same finding, the other measured third-slot value",
 }
 
@@ -343,6 +350,28 @@ def _():
     # NEWEST build (b684), not the first match.
     log = full()
     log.inherit = True
+    return log
+
+
+@fixture("witnessident", "pass_fragcoord_flat_unchanged")
+def _():
+    # The one-shot identity line fell out of the ramoops ring's retained tail
+    # (it prints once per boot, when scanN == 1U); only the per-draw witness
+    # line remains. That line is unique to the b684 image and its values are
+    # checked against ir3.py's constants, so the capture still identifies
+    # itself -- the verdict must NOT call it a wrong image.
+    log = full()
+    log.ident_line = False
+    return log
+
+
+@fixture("noident", "invalid_wrong_image")
+def _():
+    # Neither the one-shot identity line nor the per-draw witness line: the
+    # capture names no build and must be refused, never read.
+    log = full()
+    log.ident_line = False
+    log.witness = "none"
     return log
 
 

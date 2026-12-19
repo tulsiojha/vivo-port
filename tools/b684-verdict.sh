@@ -45,6 +45,21 @@
 # the witness line must be present AND carry the values tools/ir3.py derives
 # from a3xx.xml (`ir3.py ij b684` and `ir3.py hlsq1 b684`). A boot that did
 # not carry the change is refused, never read as `pass_fragcoord_flat_unchanged`.
+#
+# THE IDENTITY, AND WHY THE PER-DRAW WITNESS COUNTS AS ONE. In b683 the
+# identity line and the per-draw witness were the SAME line (`b683
+# TRANSFORM+IJ band WxH ...`, 16 occurrences in its capture). b684 split
+# them: the witness prints on every band draw (`b684 FRAGCOORD band ...`),
+# the one-shot identity line (`b684 FRAGCOORD R1X`) is printed only when
+# scanN == 1U -- once per boot -- and fell out of the ramoops ring's retained
+# tail in b684's capture. The witness line is unique to the b684 image (no
+# other build prints it) and its three values are checked against ir3.py's
+# constants in step 6, so it identifies the image at least as strongly as the
+# one-shot line. Step 1 therefore accepts the per-draw witness as identity
+# when the one-shot line is absent, and still refuses a capture carrying
+# neither. This was written after b684's capture arrived, because the split
+# was a harness defect: the b684 witness should have begun with the identity
+# string, as b683's did.
 
 set -u
 
@@ -94,8 +109,12 @@ while IFS='|' read -r tag ident; do
 done <<EOF
 $(python3 "$IR3" builds)
 EOF
+if [ -z "$BUILD" ] && grep -aq 'b684 FRAGCOORD band ' "$L"; then
+	# the per-draw witness carries the image's identity (see the header)
+	BUILD="$WANT"
+fi
 if [ -z "$BUILD" ]; then
-	echo "VERDICT: invalid_wrong_image -- the capture carries no build identity line that tools/ir3.py knows, so no program table applies to it and its draws cannot be named"
+	echo "VERDICT: invalid_wrong_image -- the capture carries no build identity line that tools/ir3.py knows and no b684 per-draw witness line, so no program table applies to it and its draws cannot be named"
 	exit 1
 fi
 if [ "$BUILD" != "$WANT" ]; then

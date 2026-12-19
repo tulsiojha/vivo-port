@@ -18075,3 +18075,91 @@ were once per boot and fell outside the ramoops ring's retained tail in b683, §
 ### Status
 
 Built and packaged; **not flashed**. The prediction stands unmeasured.
+
+## §7.243 — b684 RESULT: `pass_fragcoord_flat_moved` — the destination is honoured and still constant
+
+### The boot
+
+The first flash attempt failed with `usb_write failed with status e00002ed` — the documented
+wedged LK fastboot stack (enumerated, `getvar` dead on the read path); it clears only on a
+physical power cycle. After the operator power-cycled, the second attempt was clean: boot 1
+flashed in 11.3 s and ran its cap, the device returned to fastboot, `reboot-bootloader`
+re-enumerated it, boot 2 flashed in 0.6 s and captured **577,990 bytes**:
+
+```
+=== captured 577990 bytes -> out/b684-cycle.log ===
+cycle exit=0
+```
+
+### Two harness defects, and what was done about them
+
+**The closure marker was never written to disk.** The runner was invoked with its stdout
+piped through `tail`, and `tools/b684-run.sh` did not tee its own output, so
+`out/b684-run.log` did not exist; the verdict refused `gpu_no_capture` although the cycle
+had completed (`=== captured 577990 bytes`, equal to the on-disk size). The runner's stdout
+was recovered verbatim from the session transcript's recorded tool result into
+`out/b684-run.log` with a provenance header (it is **not** a tee'd file), and
+`tools/b684-run.sh` now re-execs itself through `tee out/b684-run.log` once, so the marker
+can never be lost this way again. The verdict's closure gate was **not** relaxed: it still
+requires `=== captured` in the cycle log, the cycle out or the run log.
+
+**The one-shot identity line fell out of the ring.** b683's identity line and its per-draw
+witness were the same line (`b683 TRANSFORM+IJ band WxH …`, 16 occurrences in b683's
+capture). b684 split them: the witness prints on every band draw (`b684 FRAGCOORD band …`,
+16 lines), while `b684 FRAGCOORD R1X` is printed only when `scanN == 1U` — once per boot —
+and the ramoops ring keeps only its tail, so the capture carries it **0** times. The
+verdict's identity gate now accepts the per-draw witness line as the b684 identity when
+the one-shot line is absent: it is unique to this image and its three values are checked
+against `ir3.py`'s constants in the witness step. A capture with neither is still
+`invalid_wrong_image`. This was written after the capture was in hand because the split was
+a harness defect — the b684 witness should have begun with the identity string, as b683's
+did; the next build's witness must carry it.
+
+`tools/b684-fixtures.py`: **31 fixtures, 23 distinct verdicts, 8 deliberate duplicates →
+`RESULT: PASS`**, including the two new cases `witnessident` (identity by the per-draw
+witness) and `noident` (neither line → `invalid_wrong_image`).
+
+### Preconditions, from the capture
+
+* **16 witness lines**, all `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3
+  0x3f3f3f3f` (8 at 1242×512, 8 at 1242×256) — the stream carried all three literals.
+* **16 `b676 VIEWPORT ON` lines** — the viewport transform was on, as b683's.
+* **8 band draws**, every one `landed 4 changed 4096/4096`; **0** `REFUSED by drawSurface`;
+  **379** `fences 4/4`.
+* The encoding check passes: fo6 `B r1 G r2 R r3`, fo7 `r4/r5/r6`, fo8 `r7/r8/r9`, fo11
+  `r1/r3/r1` — the words in the page are the programs the draw named.
+
+### The result
+
+**8 joined band boxes** (join key `(seq, target, box)`, target `0x95a70000`, box 64, two
+full cycles):
+
+| seq | program | dword | count | bbox |
+|---|---|---|---|---|
+| 277 | fo6 | `0x40404040` | 4096 | `r0-63/c0-63` |
+| 279 | fo7 | `0x60404040` | 4096 | `r0-63/c0-63` |
+| 281 | fo8 | `0x70404040` | 4096 | `r0-63/c0-63` |
+| 283 | fo11 | `0xa0404040` | 4096 | `r0-63/c0-63` |
+| 285 | fo6 | `0x40404040` | 4096 | `r0-63/c0-63` |
+| 287 | fo7 | `0x60404040` | 4096 | `r0-63/c0-63` |
+| 289 | fo8 | `0x70404040` | 4096 | `r0-63/c0-63` |
+| 291 | fo11 | `0xa0404040` | 4096 | `r0-63/c0-63` |
+
+Every one reads `1 distinct in 4096 changed`, `other 0`. The two control draws are
+`0xffbf8040` (seq 1) and `0xff800000` (seq 3), as before.
+
+**VERDICT: `pass_fragcoord_flat_moved`** — the predicted third branch. The dword is not
+b680's baseline: A = the program's marker (0x40/0x60/0x70/0xa0), and **R, G and B are all
+0x40** where the baseline had R = 0x40/0x80 and G = B = 0. Under the programs' own scale
+(`B = r1.x/1242`, `G = r2.x/1242`, `R = r3.x/1242`) byte 0x40 = 64/255 means each probed
+register reads ≈ **311** — the value b680's third slot read, now in all three slots.
+
+The fields were honoured — the reading moved, which b681–b683 did not do — but the box is
+still a single dword over all 4096 fragments: a coordinate delivered to r1.x would have
+made the B slot a **column ramp** (x/1242 over 64 px → 0..13, ~13 distinct values), and it
+is flat. **The destination register is not the lever either.** What the rasteriser writes
+to r1.x — or where it writes the per-fragment value — is still not visible to these probes.
+
+History of the flat reading, per boot: b680 `R=0x40` (transform off, FRAGCOORD r0.x),
+b676 run 2 `R=0x80` (transform on, IJ off, r0.x), b681/b682/b683 `R=0x00` (transform on,
+IJ on / clip only), b684 `B=G=R=0x40` (transform on, IJ off, FRAGCOORD r1.x).
