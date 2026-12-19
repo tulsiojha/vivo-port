@@ -18163,3 +18163,52 @@ to r1.x — or where it writes the per-fragment value — is still not visible t
 History of the flat reading, per boot: b680 `R=0x40` (transform off, FRAGCOORD r0.x),
 b676 run 2 `R=0x80` (transform on, IJ off, r0.x), b681/b682/b683 `R=0x00` (transform on,
 IJ on / clip only), b684 `B=G=R=0x40` (transform on, IJ off, FRAGCOORD r1.x).
+
+## §7.244 — b685 BUILT (not yet flashed): the IJ pair on top of b684's FRAGCOORD destination
+
+### The reading that motivates it
+
+b684 (§7.243) moved `HLSQ_CONTROL_1.FRAGCOORDXYREGID` from r0.x to **r1.x** with the IJ pair off and
+measured `1 distinct in 4096` at `0x40404040 / 0x60404040 / 0x70404040 / 0xa0404040` — the reading
+MOVED (B = G = R = 0x40, ≈311 = w/4) but is still flat. b681/b682/b683 ran the IJ pair with
+FRAGCOORD still at **r0.x** — the register the shader overwrites — and the third slot read `0x00`
+flat. The combination never tried: the IJ pair **with** FRAGCOORD at r1.x.
+
+### The change (b681's pair on top of b684)
+
+| register | b684 | b685 | field |
+|---|---|---|---|
+| `clip` (`GRAS_CL_CLIP_CNTL`) | `0x018b0000` | `0x018b1000` | bit 12 `IJ_PERSP_CENTER` (b681's clip) |
+| `hlsq3` (`HLSQ_CONTROL_3`) | `0x3f3f3f3f` | `0x3f3f3f04` | `IJPERSPCENTERREGID` = regid(1,0) = **r1.x** (b681's) |
+| `hlsq1` (`HLSQ_CONTROL_1`) | `0x02040100` | `0x02040100` | unchanged — XY 4 → r1.x, ZW 2 kept |
+
+Everything else byte-identical to b684 (cycle fo6/fo7/fo8/fo11, viewport transform on, geometry,
+markers). `tools/ir3.py verify-ij` re-derives both literals from a3xx.xml and checks
+`BUILDS['b685']`; `ir3.py hlsq1 b685` → `0x02040100`.
+
+### The prediction (written before the flash)
+
+* the interpolator delivers the interpolated position to r1.x → the first read slot (B) becomes a
+  **column ramp** (B = x/1242 over the 64-px window, x 0..63 → 0..13, ~13 distinct values) →
+  **`pass_fragcoord_ramp`**;
+* the enable only zeroes the slot, as in b682/b683 → every box `1 distinct` at
+  `0x40000000 / 0x60000000 / 0x70000000 / 0xa0000000` (B = G = R = 0x00) →
+  **`pass_fragcoord_flat_moved`**;
+* still `0x40404040` (b684's dword) → the pair did nothing at all → `pass_fragcoord_flat_unchanged`.
+
+### The harness
+
+* **The identity string is folded into the per-draw witness** — `b685 FRAGCOORD R1X+IJ band WxH
+  hlsq1 0x.. XY 4->r1.x ZW 2->r0.z clip 0x.. hlsq3 0x..` — the b684 lesson (a once-per-boot
+  identity line falls out of the ramoops ring). The verdict's identity scan finds the b685 ident on
+  every band draw.
+* `tools/b685-verdict.sh` (from b684's: WANT b685, witness prefix, same tokens);
+  `tools/b685-fixtures.py`: **31 fixtures, 23 distinct verdicts, 8 deliberate duplicates → PASS**.
+* `tools/b685-run.sh`: preflight (identity ×2, witness format ×1, `op2gt=1`, bbox format), refuses
+  the b678..b684 image hashes, tees its own stdout to `out/b685-run.log`, runs `cycle.sh`, then the
+  verdict. Images: `out/b685-b1.img` `7dfbdc2f…` (cap 300/280), `out/b685-b2.img` `784c600e…`
+  (cap 60/50).
+
+### Status
+
+Built, packaged, fixtures PASS; **not flashed**. The prediction stands unmeasured.

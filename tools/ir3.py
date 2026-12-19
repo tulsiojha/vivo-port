@@ -309,8 +309,23 @@ BUILDS = {
                  clip=0x018b0000,
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24))),
+    # b685 -- THE IJ PAIR ON TOP OF b684's FRAGCOORD DESTINATION (docs/11
+    # 7.244). b684 moved FRAGCOORDXYREGID to r1.x and the slots became
+    # 0x40/0x40/0x40 flat; b681/b682/b683 ran the IJ pair with FRAGCOORD at
+    # r0.x (the shader's output) and the third slot read 0.00 flat. b685 is
+    # the one combination not yet tried: b681's IJ pair with FRAGCOORD at
+    # r1.x.
+    #   clip   0x018b1000  = b676's transform clip | bit 12 IJ_PERSP_CENTER
+    #   hlsq3  0x3f3f3f04  = IJPERSPCENTERREGID = regid(1,0) = r1.x (b681's)
+    #   hlsq1  0x02040100  = b684's, unchanged (XY 4 -> r1.x)
+    # The identity string is the prefix of the per-draw witness line.
+    "b685": dict(ident="b685 FRAGCOORD R1X+IJ",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=0x018b1000,
+                 hlsq3=0x3f3f3f04,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24))),
 }
-DEFAULT_BUILD = "b684"
+DEFAULT_BUILD = "b685"
 
 
 def build(tag=None):
@@ -849,6 +864,31 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b684'] clip/hlsq3/hlsq1 equal the driver's literals")
+
+    # b685 -- b684's hlsq1 (XY 4 -> r1.x) + b681's IJ pair (clip bit 12 and
+    # hlsq3 = regid r1.x).
+    clip5 = define("A306_D4_CLIP_COORD_B685")
+    h3f = define("A306_HLSQ3_B685")
+    if clip5 is None or h3f is None:
+        print("!! cannot read the b685 defines from %s" % src)
+        bad += 1
+    elif clip4 is None or h3e is None or clip5 != (clip4 | bit):
+        print("!! b685 clip 0x%08x is not b684's clip 0x%08x | bit %d"
+              % (clip5 or 0, clip4 or 0, lo))
+        bad += 1
+    elif h3f != h3b:
+        print("!! b685 hlsq3 0x%08x is not b681's 0x%08x" % (h3f, h3b))
+        bad += 1
+    else:
+        print("ok b685 clip 0x%08x = b684's clip | IJ_PERSP_CENTER, "
+              "hlsq3 0x%08x = b681's regid r1.x" % (clip5, h3f))
+    b5 = BUILDS.get("b685", {})
+    if (b5.get("clip") != clip5 or b5.get("hlsq3") != h3f or
+            b5.get("hlsq1") != h1b):
+        print("!! BUILDS['b685'] does not carry the driver's values")
+        bad += 1
+    else:
+        print("ok BUILDS['b685'] clip/hlsq3/hlsq1 equal the driver's literals")
     return 1 if bad else 0
 
 
