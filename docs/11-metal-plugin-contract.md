@@ -18796,3 +18796,64 @@ strip 3 → MARK1) and write a fourth marker MARK0 `0xd8d8d8d8` at `(0,512)` so 
 is a driver-written marker, independent of the client's frame. If the pattern is positional (H1), strips
 0 and 1 will read `0xa5a5a5a5` and `0xc3c3c3c3` and strips 2 and 3 will repeat `0xc3c3c3c3`; if it
 follows the texel (H2), the failures move with the texels.
+
+## §7.251 b690 — the permutation test: does the failure follow the strip position or the texel? (PREDICTION — written before any flash)
+
+**Question.** b689 (§7.250) placed its four scissor strips exactly but read back `0x00000000` /
+`0x5a5a5a5a` / `0x5a5a5a5a` / `0x5a5a5a5a`: strips 2 and 3 repeated strip 1's texel instead of their own
+`0xa5a5a5a5` / `0xc3c3c3c3`. Strip order equalled texel order, so H1 (the 3rd and 4th draw of a pass
+reuse the 2nd draw's UV — the §7.106 / §7.118 latch/coherency shape) and H2 (the fetch of
+`(300,2042)` and `(600,512)` is the one that goes stale or aliased — the b436 fetch cache) predict the
+same picture. b690 decouples them.
+
+**Change (driver `OP2GPU8916.cpp`, xnu commit follows this doc).** No instruction word changes: the band
+still runs fo1 (`kIr3SamTex`, UV = `c0.xy`) with the client's surface as `mip[0]`, and the screen scissor
+is the b689 one (`scx = 16*strip`, `scw = 16`). The strip→texel table is PERMUTED so the two texels that
+failed in b689 sit in strips 0 and 1 and the two that succeeded sit in strips 2 and 3:
+
+| strip | cols | scx | texel | uv (u, v) | pred | marker |
+|---|---|---|---|---|---|---|
+| 0 | 0..15 | 0 | `(300,2042)` | `0x3e77c157 0x3f6ccfc5` | `0xa5a5a5a5` | b688 MARK2 |
+| 1 | 16..31 | 16 | `(600,512)` | `0x3ef78c93 0x3e6dae60` | `0xc3c3c3c3` | b690 MARK3 |
+| 2 | 32..47 | 32 | `(0,512)` | `0x39d310e7 0x3e6dae60` | `0xd8d8d8d8` | b690 MARK0 |
+| 3 | 48..63 | 48 | `(300,1477)` | `0x3e77c157 0x3f2b4dea` | `0x5a5a5a5a` | b688 MARK1 |
+
+**Every prediction is now a driver-written marker.** b690 adds `MARK0 0xd8d8d8d8` at `(0,512)` — the
+first texel of probe 1's scan — so probe 1's scan (first non-zero dword in column order) stops there and
+no strip's prediction is the client's own frame (b689's lesson: a fixed prediction taken from a previous
+boot is stale when the subject is the client's frame). MARK3 `0xc3c3c3c3` stays at `(600,512)` for
+strip 1; MARK1 `0x5a5a5a5a` at `(300,1477)` and MARK2 `0xa5a5a5a5` at `(300,2042)` are unchanged. All
+four are written below row 512 (rows the band's sentinel fill never touches) and flushed with
+`op2_flush_dcache`. The strip UVs are the fixed table entries above, not the scan's — the scan only
+names the texels in the b634 log.
+
+**Witness and gates.** Per-draw witness `b690 PERMUTE band %ux%u prog %s op 0x%08x 0x%08x surf 0x%08x
+strip %u scx %u scw %u texel %u,%u uv 0x%08x 0x%08x pred 0x%08x` (identity folded in); the verdict
+(`tools/b690-verdict.sh`) refuses unless the witness names fo1 with `0x00000000 0x20244004`, a non-zero
+surface equal to the draw's target, the permuted strip table (strip/texel/scx/pred) and the b690 image
+identity; every draw must change 1024/4096 with one distinct dword and bbox `r0-63 / c=16k..16k+15`
+(b689's placement gate, unchanged).
+
+**Prediction (before any flash).** Every strip draw lands in its own 16 columns with one distinct dword.
+Then, in every pass:
+
+- **`strip_ramp`** — all four strips equal their pred (`0xa5a5a5a5`, `0xc3c3c3c3`, `0xd8d8d8d8`,
+  `0x5a5a5a5a`). Establishes: both position and texel are honoured when decoupled; b689's failure was a
+  confound of its own ordering (or an effect of which texel sat where), and the four-strip ramp is built.
+- **`strip_permute_positional`** (H1) — strips 0 and 1 read `0xa5a5a5a5` and `0xc3c3c3c3`; strips 2 and
+  3 both read `0xc3c3c3c3`, strip 1's texel, in every draw. Establishes: the failure follows the DRAW
+  POSITION (the 3rd and 4th draw of a pass reuse the 2nd draw's UV); the two texels that failed in b689
+  succeed in strips 0 and 1. The `c0.xy` write is not fresh for the last two draws of a pass.
+- **`strip_permute_texel`** (H2) — strips 2 and 3 read `0xd8d8d8d8` and `0x5a5a5a5a`; strips 0 and 1
+  fail, whatever they return (b689's two failing texels failed again). Establishes: the failure follows
+  the TEXEL; the UV delivery is fine and the fetch of `(300,2042)` / `(600,512)` is what goes wrong.
+- **`strip_wrong`** — anything else; the verdict prints the measured per-strip values.
+
+A draw that paints all 4096 fragments is `strip_unclipped`; a box whose 1024 changed fragments are not
+in the strip's columns is `strip_bbox_shifted`; a strip never drawn is `partial_strip_incomplete`.
+
+**Limits.** If the pipe hangs on boot 2 (`gpu_band_refused` / `fences 0/4`) or the capture is cut short,
+the verdict refuses and the boot is re-run; neither is a reading. The client's surface below row 512 was
+`0x00000000` in b689's boot; if it is not uniform in b690's, probes 2 and 3 may scan a different texel
+for their b634 log line, which does not affect the strip UVs or the prediction table. The control draws
+are not this boot's question and are reported, not classified.

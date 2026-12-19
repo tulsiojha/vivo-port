@@ -382,8 +382,26 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b690 -- THE PERMUTATION TEST (docs/11 7.251). b689 placed its scissor
+    # strips exactly (1024 of 4096, bbox c=16k..16k+15) but returned
+    # 0x00000000 / 0x5a5a5a5a / 0x5a5a5a5a / 0x5a5a5a5a for strips 0..3: the
+    # last two repeated strip 1's texel. Strip order equalled texel order,
+    # so H1 (the 3rd and 4th draw of a pass reuse the 2nd draw's UV) and H2
+    # (the fetch of (300,2042) and (600,512) is the one that fails) were
+    # confounded. b690 permutes the strip->texel table -- strip 0 ->
+    # (300,2042) 0xa5a5a5a5, strip 1 -> (600,512) 0xc3c3c3c3, strip 2 ->
+    # (0,512) 0xd8d8d8d8, strip 3 -> (300,1477) 0x5a5a5a5a -- and writes a
+    # fourth marker MARK0 0xd8d8d8d8 at (0,512), the first texel of probe
+    # 1's scan, so every strip's prediction is a driver-written marker and
+    # no longer the client's own dword. No instruction word changes: the
+    # band still runs fo1 (kIr3SamTex).
+    "b690": dict(ident="b690 PERMUTE",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b689"
+DEFAULT_BUILD = "b690"
 
 
 def build(tag=None):
