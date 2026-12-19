@@ -18640,3 +18640,37 @@ format, `op2gt=1`, bbox format and the marker-write log string; hash guard exten
 `out/b688-b1.img` `2850d82d…`, `out/b688-b2.img` `711e6551…` (10,835,968 B each); identity, witness format,
 `op2gt=1`, bbox format and marker-write strings each present in b1; boot-2 image carries the ramoops
 replay. Not yet flashed.
+
+**RESULT (2026-12-19, first attempt): `uv_honoured` — the UV selects the texel on the client's surface.**
+Boot 1 and boot 2 flashed cleanly; capture closed `=== captured 260789 bytes`, `cycle exit=0`. 40
+`fences 4/4`, 0 `REFUSED by drawSurface`, 8 band draws all `landed 4 changed 4096/4096` to target
+`0x95a7a000`, prog `ca_uber_fragment_lp0_cp0_fo1`. The one-shot identity and marker-write lines fell out
+of the 260 KB ring (b684's trap); the per-draw witness carried `b688 UVDMARK` and the verdict accepted it
+without refusal.
+
+Eight witnesses, all `fo1 op 0x00000000 0x20244004 surf 0x95a7a000` (== the draw target), cycling probes
+3, 1, 2, 3, 1, 2, 3, 1:
+
+| probe | texel | uv (u, v) | pred | distinct | boxes measured |
+|---|---|---|---|---|---|
+| 1 | `0,512` | `0x39d310e7 0x3e6dae60` | `0x40404040` | 0 | 3 × `0x40404040` |
+| 2 | `300,1477` | `0x3e77c157 0x3f2b4dea` | `0x5a5a5a5a` | 1 | 2 × `0x5a5a5a5a` |
+| 3 | `300,2042` | `0x3e77c157 0x3f6ccfc5` | `0xa5a5a5a5` | 1 | 3 × `0xa5a5a5a5` |
+
+Every box is `1 distinct in 4096`, `changed 4096`, bbox `r0-63/c0-63`; every box equals its own probe's
+CPU-read dword. The two markers are values **only the driver wrote** at texels in probe 2's and probe 3's
+thirds (rows ≥ 512, which the band never overwrites); the UVs are the texel centres
+(`u = (300.5)/1242`, `v = (1477.5)/2207` and `(2042.5)/2207`, matching to float32 rounding). Probes 2
+and 3 named different texels at different UVs and the sampler returned each one's marker, while probe 1's
+UV returned the surface's own `0x40404040`.
+
+**What it establishes.** The band's `fo1` (texture program in the named page, `kIr3SamTex`) with the
+client's surface as `mip[0]` selects its texel by the UV: three different constant UVs returned three
+different surface texels, two of them markers only this driver placed. Together with b671 (FS program
+choosable per draw) and b686 (the descriptor subject is the client's surface), the three constant-UV
+ingredients of the wallpaper path are now in place.
+
+**What it does not establish.** The UV is still a **constant per draw**, computed by the driver from the
+CPU-read texel centre. It does not deliver a **varying** UV (a ramp across the quad) — the varying path
+(`ldlv`, b623) still wedges the SP (b605/b608) — and it does not run a real Metal shader. Those are the
+remaining steps for wallpaper and animation.
