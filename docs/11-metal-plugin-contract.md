@@ -18675,7 +18675,7 @@ CPU-read texel centre. It does not deliver a **varying** UV (a ramp across the q
 (`ldlv`, b623) still wedges the SP (b605/b608) — and it does not run a real Metal shader. Those are the
 remaining steps for wallpaper and animation.
 
-## §7.250 b689 — the strip ramp: can a scissored constant-UV draw place its texel? (built, prediction before any flash)
+## §7.250 b689 — the strip ramp: can a scissored constant-UV draw place its texel? (RESULT: `strip_wrong` — two of four strips honour their UV, the last two repeat strip 1's texel)
 
 **Why this is the next question.** §7.249 proved the band's `fo1` (`kIr3SamTex`, UV = `c0.xy`) selects the texel
 on the client's surface: three UVs returned three different texels, two of them markers only the driver wrote.
@@ -18733,3 +18733,66 @@ duplicates, `RESULT: PASS`**), `tools/b689-run.sh` (tees `out/b689-run.log`; che
 unchanged) and `DEFAULT_BUILD = "b689"`; `check` and `verify-samtex` pass. Images `out/b689-b1.img`
 `5ef494ad…`, `out/b689-b2.img` `6f838d70…` (10,835,968 B each); identity, witness format, `op2gt=1`, bbox
 format and mark3-write strings present in b1; boot-2 image carries the ramoops replay. Not yet flashed.
+
+### RESULT — b689 ran (2026-12-19)
+
+`tools/b689-run.sh 90` exit 0; capture **983,453 B** → `out/b689-cycle.log`; **0 refused**; **10 band
+draws** (`b587 M3 surface … landed 4 changed 1024/4096`), **10 `b689 STRIPRAMP` witnesses**, 1024
+`fences 4/4` lines. Verdict: **`strip_wrong` — "7 of 10 strip draw(s) are single dwords of the wrong
+value"**.
+
+Per draw, read from the raw log (the bbox names the strip independently of the witness pairing):
+
+| draw | strip | cols | uv (u, v) | named texel | predicted | measured |
+|---|---|---|---|---|---|---|
+| 1 | 0 | c0-15 | `0x39d310e7 0x3e6dae60` | `(0,512)` | `0x40404040` | **`0x00000000`** |
+| 2 | 1 | c16-31 | `0x3e77c157 0x3f2b4dea` | `(300,1477)` | `0x5a5a5a5a` | **`0x5a5a5a5a`** |
+| 3 | 2 | c32-47 | `0x3e77c157 0x3f6ccfc5` | `(300,2042)` | `0xa5a5a5a5` | **`0x5a5a5a5a`** |
+| 4 | 3 | c48-63 | `0x3ef78c93 0x3e6dae60` | `(600,512)` | `0xc3c3c3c3` | **`0x5a5a5a5a`** |
+| 5..8 | 0,1,2,3 | same | same | same | same | same four values |
+
+The two strip draws on the second surface (`0x95a79000`, seq 259/261) repeat strip 0 → `0x00000000`,
+strip 1 → `0x5a5a5a5a`.
+
+**What the measurement says**
+
+1. **The scissor works.** Every strip draw: `changed 1024/4096`, one distinct dword, bbox exactly
+   `r0-63 / c=16k..16k+15`. Nothing spilled outside its strip.
+2. **Strip 0's `0x00000000` is the surface's own dword at `(0,512)` — not a miss.** In this boot the
+   client's surface below row 512 is `0x00000000`, not b688's `0x40404040`: the marker writes logged
+   `(was 0x00000000)` at `(600,512)` and `(300,1477)`, and probe 1's scan (first non-zero dword in
+   column order) now stops at MARK3 `(600,512)` (`predict texel (600,512) -> 0xc3c3c3c3`). So strip 0
+   honoured its UV; the fixed `pred` column (taken from b688's boot) is stale, and the verdict counted
+   that stale prediction as a miss — 3 of its 7.
+3. **Strip 1 honoured its UV:** `0x5a5a5a5a` = MARK1 at `(300,1477)`.
+4. **Strips 2 and 3 did not.** Both returned `0x5a5a5a5a` — the texel at `(300,1477)`, i.e. **strip 1's
+   texel** — not `0xa5a5a5a5` at `(300,2042)` and not `0xc3c3c3c3` at `(600,512)`. The same two values in
+   both passes.
+5. **The control draws are not a second reading this boot.** On `0x95a66000` all four controls gave
+   `0x5a5a5a5a`; on `0x95a79000` strip 0's control gave `0xff800000` (page C texel `(0,0)`) and strip 1's
+   `0x00000000`. In b688 the control tracked the probe; here it does not track the strip.
+
+**So: two of four scissored constant-UV draws placed their own texel; the third and fourth of each pass
+repeated the second's texel.** The ramp did not materialise.
+
+**Establishes.** The screen scissor origin is honoured per draw (placement works, 1024/4096, exact
+bboxes); the UV path is honoured for strips 0 and 1; b688's "the UV selects the texel" stands.
+
+**Does not establish why strips 2 and 3 repeat strip 1's texel.** Two families fit and b689 cannot
+separate them, because strip order and texel order are the same — "third and fourth draw of the pass"
+and "texel `(300,2042)` / `(600,512)`" are confounded:
+
+- **H1 — the `c0.xy` write is not fresh for the third and fourth draw of a pass.** A per-draw latch or
+  coherency effect of the shape §7.106 / §7.118 describe; the draws would then sample the last UV the
+  part actually saw (strip 1's).
+- **H2 — the UV is fresh but the sampler returns a stale or aliased texel for those UVs.** A fetch
+  cache keyed by address (b436) or a descriptor-side effect.
+
+Also unresolved: the control's `0xff800000` is page C's texel `(0,0)` — the descriptor subject before
+b686 — so the control draw may be sampling a latched, older texture state. Not measured this boot.
+
+**Next: b690** — permute the strip→texel table (strip 0 → MARK2, strip 1 → MARK3, strip 2 → MARK0,
+strip 3 → MARK1) and write a fourth marker MARK0 `0xd8d8d8d8` at `(0,512)` so every strip's prediction
+is a driver-written marker, independent of the client's frame. If the pattern is positional (H1), strips
+0 and 1 will read `0xa5a5a5a5` and `0xc3c3c3c3` and strips 2 and 3 will repeat `0xc3c3c3c3`; if it
+follows the texel (H2), the failures move with the texels.
