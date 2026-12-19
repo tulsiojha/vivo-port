@@ -292,8 +292,25 @@ BUILDS = {
                  cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
                  clip=0x018b1000,
                  hlsq3=((63 << 24) | (63 << 16) | (63 << 8) | 4)),
+    # b684 -- THE FRAGMENT COORDINATE'S DESTINATION. HLSQ_CONTROL_1's
+    # FRAGCOORDXYREGID named regid(0,0) = r0.x, and in THIS driver r0 is the
+    # fragment OUTPUT register (SP_FS_MRT[0].REGID 0, every kOp2FsProgs entry
+    # writes r0). b684 names the first input register the programs read in
+    # slot order -- r1.x, regid(1,0) = 4 -- and turns the IJ pair off so
+    # nothing else names r1.x:
+    #   hlsq1  (1<<8)|(4<<16)|(2<<24) = 0x02040100  XY 4 -> r1.x, ZW 2 kept
+    #   clip   0x018b0000  = A306_D4_CLIP_COORD_B676, IJ bits clear
+    #   hlsq3  0x3f3f3f3f  = A306_HLSQ3 (no IJ destination)
+    # Prediction: B = x/1242 over the 64-px window (a column ramp) ->
+    # pass_fragcoord_ramp; flat 0x40400000/0x60400000/0x70400000/0xa0400000
+    # -> pass_fragcoord_flat_unchanged.
+    "b684": dict(ident="b684 FRAGCOORD R1X",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24))),
 }
-DEFAULT_BUILD = "b683"
+DEFAULT_BUILD = "b684"
 
 
 def build(tag=None):
@@ -429,6 +446,15 @@ def main(argv):
         b = build(argv[2] if len(argv) > 2 else None)
         if "clip" in b and "hlsq3" in b:
             print("0x%08x 0x%08x" % (b["clip"], b["hlsq3"]))
+            return 0
+        return 1
+    if cmd == "hlsq1":
+        # b684: the HLSQ_CONTROL_1 value the build's witness must carry.
+        # Absent -> exit 1, so a verdict cannot read an absent expectation as
+        # a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "hlsq1" in b:
+            print("0x%08x" % b["hlsq1"])
             return 0
         return 1
     if cmd == "verify-ij":
@@ -750,6 +776,79 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b683'] clip/hlsq3 equal the driver's literals")
+
+    # b684 -- THE FRAGMENT COORDINATE'S DESTINATION. Three literals, each
+    # re-derived from a3xx.xml:
+    #   HLSQ_CONTROL_1.FRAGCOORDXYREGID  regid(0,0) -> regid(1,0) = 4 (r1.x),
+    #                                    ZW and every other bit unchanged;
+    #   GRAS_CL_CLIP_CNTL                b676's clip with ALL FOUR IJ bits clear;
+    #   HLSQ_CONTROL_3_REG               A306_HLSQ3 (all four destinations 63).
+    xyf = field("HLSQ_CONTROL_1_REG", "FRAGCOORDXYREGID")
+    zwf = field("HLSQ_CONTROL_1_REG", "FRAGCOORDZWREGID")
+    ijmask = 0
+    ijok = True
+    for nm in ("IJ_PERSP_CENTER", "IJ_NON_PERSP_CENTER",
+               "IJ_PERSP_CENTROID", "IJ_NON_PERSP_CENTROID"):
+        f = field("GRAS_CL_CLIP_CNTL", nm)
+        if f is None:
+            ijok = False
+            break
+        ijmask |= 1 << f[0]
+    h1 = define("A306_HLSQ1")
+    h1b = define("A306_HLSQ1_B684")
+    clip4 = define("A306_D4_CLIP_COORD_B684")
+    h3e = define("A306_HLSQ3_B684")
+    if (xyf is None or zwf is None or not ijok or h1 is None or
+            h1b is None or clip4 is None or h3e is None):
+        print("!! cannot read the b684 defines / HLSQ_CONTROL_1 fields "
+              "from the driver or a3xx.xml")
+        bad += 1
+    else:
+        def fld(v, f):
+            lo, hi = f
+            return (v >> lo) & ((1 << (hi - lo + 1)) - 1)
+        xmask = ((1 << (xyf[1] - xyf[0] + 1)) - 1) << xyf[0]
+        zmask = ((1 << (zwf[1] - zwf[0] + 1)) - 1) << zwf[0]
+        if fld(h1, xyf) != regid(0, 0):
+            print("!! A306_HLSQ1 FRAGCOORDXYREGID is %d, not regid(0,0) = 0"
+                  % fld(h1, xyf))
+            bad += 1
+        elif fld(h1b, xyf) != regid(1, 0):
+            print("!! A306_HLSQ1_B684 FRAGCOORDXYREGID is %d, not regid(1,0) "
+                  "= %d (r1.x)" % (fld(h1b, xyf), regid(1, 0)))
+            bad += 1
+        elif fld(h1b, zwf) != fld(h1, zwf):
+            print("!! A306_HLSQ1_B684 FRAGCOORDZWREGID %d != A306_HLSQ1's %d: "
+                  "ZW moved with XY" % (fld(h1b, zwf), fld(h1, zwf)))
+            bad += 1
+        elif (h1b & ~(xmask | zmask)) != (h1 & ~(xmask | zmask)):
+            print("!! A306_HLSQ1_B684 0x%08x changed bits outside the two "
+                  "FRAGCOORD fields (was 0x%08x)" % (h1b, h1))
+            bad += 1
+        else:
+            print("ok hlsq1  0x%08x -> 0x%08x: FRAGCOORDXYREGID %d -> %d "
+                  "(regid(1,0) = r1.x, a3xx.xml HLSQ_CONTROL_1_REG bits "
+                  "%d:%d); ZW stays %d and no other bit moved"
+                  % (h1, h1b, fld(h1, xyf), fld(h1b, xyf), xyf[0], xyf[1],
+                     fld(h1b, zwf)))
+        if clip4 != clip676 or (clip4 & ijmask) != 0:
+            print("!! b684 clip 0x%08x is not b676's 0x%08x with all IJ bits "
+                  "(mask 0x%x) clear" % (clip4, clip676, ijmask))
+            bad += 1
+        elif h3e != h3:
+            print("!! b684 hlsq3 0x%08x is not A306_HLSQ3 0x%08x" % (h3e, h3))
+            bad += 1
+        else:
+            print("ok b684 clip 0x%08x = b676's transform clip, IJ bits "
+                  "(mask 0x%x) clear; hlsq3 0x%08x = A306_HLSQ3 (no IJ "
+                  "destination)" % (clip4, ijmask, h3e))
+    b4 = BUILDS.get("b684", {})
+    if (b4.get("clip") != clip4 or b4.get("hlsq3") != h3e or
+            b4.get("hlsq1") != h1b):
+        print("!! BUILDS['b684'] does not carry the driver's values")
+        bad += 1
+    else:
+        print("ok BUILDS['b684'] clip/hlsq3/hlsq1 equal the driver's literals")
     return 1 if bad else 0
 
 
