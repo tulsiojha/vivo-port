@@ -18398,3 +18398,116 @@ Preflight strings in b1: identity 1, witness format 1, `op2gt=1` 1, bbox format 
 line 1; cmdline `op2_maxboot=300 op2_deadline=280` (b1) / `60` / `50` (b2).
 
 Next step: flash and run `tools/b686-run.sh 90`.
+
+## §7.247 — b686 RESULT: `surf_sampled` — the band's fo1 fetches the CLIENT'S SURFACE (verdict of record refuses on a console-corrupted line)
+
+### The boot
+
+Clean, one attempt: boot 1 flashed in 0.6 s and ran its cap (300/280), the device returned to
+fastboot; boot 2 flashed in 0.6 s and captured **1,000,413 bytes**:
+
+```
+=== captured 1000413 bytes -> out/b686-cycle.log ===
+cycle exit=0
+```
+
+### Preconditions, from the capture
+
+* **10 witness lines**, every one `prog ca_uber_fragment_lp0_cp0_fo1 op 0x00000000 0x20244004`
+  (the `kIr3SamTex` words `ir3.py samtex b686` names), `surf` non-zero, probe 1..3.
+* **8 on surface `0x978f1000`**, all `scan 1`, all `pred 0x40404040`:
+  probe 1 texel `(0,512)` uv `0x39d310e7 0x3e6dae60`; probe 2 texel `(0,1077)` uv `0x39d310e7
+  0x3ef9dae6`; probe 3 texel `(0,1642)` uv `0x39d310e7 0x3f3e6f4e` (repeated). The UV bits decode
+  to the texel centres: u = 0.0004026 → x 0.5, v = 0.23211 / 0.48800 / 0.74389 → y 512.5 / 1077.5
+  / 1642.5.
+* **2 on surface `0x978f2000`**, `scan 0`, `pred 0x00000000`, fallback fixed UVs `0x3ecccccd`
+  0.40 / `0x3f1eb852` 0.62, texels `(496,883)` / `(770,1368)` — the scan found no non-zero dword
+  below row 512 there.
+* **10 band draws** (`b587 M3 surface 2 box 64`), every one `landed 4 changed 4096/4096`; **0**
+  `REFUSED by drawSurface`; **1023** `fences 4/4`. One `b587` line (seq 286..288) was corrupted by
+  the serial console (`us 23006 loSkR1BRwAiPeI T: padd 15242o2d6 ps=qx2163e.d85  rarg`).
+* `b634 SURF id 2 0x978f2000+0x0 1242x2208 bpr 5120 kaddr 0xfffffff004675000 read 3/3` — the fixed
+  probes read `0x00000000` at `(496,883)`, `(770,1368)`, `(1041,1876)` on that surface.
+
+### The result
+
+**10 surface histograms** (all `1 distinct in 4096`, `other 0`, `bbox r0-63/c0-63`):
+
+| seq | target | dword | count | note |
+|---|---|---|---|---|
+| 277 | `0x978f1000` | `0x40404040` | 4096 | scan 1, pred `0x40404040` |
+| 279 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 281 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 283 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 285 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 287 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 289 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 291 | `0x978f1000` | `0x40404040` | 4096 | scan 1 |
+| 259 | `0x978f2000` | `0x00000000` | 4096 | scan 0, pred 0 — degenerate, refused |
+| 261 | `0x978f2000` | `0x00000000` | 4096 | scan 0, pred 0 — degenerate, refused |
+
+Control draws: seq 1 `0xffbf8040`, seq 3 `0xff800000` (both `0x978f2000`). seq 263 `0x40404040`
+on surface 2 is the CLIENT QUAD (`b652 CLIENT QUAD -> surface 2 … seq 262->264`), not a band box.
+
+### Reading
+
+**Every one of the 8 scanned band boxes is a single dword over all 4096 fragments, and it equals
+the CPU-read dword at the scanned texel: `0x40404040`.** Not page C (`0xff80xxxx`), not a zero,
+not a marker-carrying scan program's output — the witness names fo1 and its two instruction
+words, and the histogram is the band's own draw (`gOP2BandTex`).
+
+The descriptor is followed: the two surfaces differ in content (`0x978f1000` holds `0x40404040` at
+its first row below 512, `0x978f2000` is all zero) and the two boxes differ with them — `0x40404040`
+vs `0x00000000`. A stale subject (page C or an earlier page) would have given the same dword on
+both. The sampler fetched the surface its descriptor named, at the texel its UV named, and
+returned that texel unchanged (A = 0x40 is the pixel's own alpha; it coincides with fo6's marker
+byte, which is why the witness words — not the dword — attribute the box).
+
+**Two limits, stated plainly:**
+
+1. **The three scanned texels hold the same dword** (`0x40404040`; each scan hit at column 0 of its
+   band's first row, `(0,512)`, `(0,1077)`, `(0,1642)`). A fetch at any texel of that surface
+   returns `0x40404040`, so this boot does NOT discriminate the UV: it proves the descriptor's
+   subject and that the sampler returns a texel, not that the coordinate selects one. To
+   discriminate, the surface must be non-uniform where the probes land — e.g. the scan should look
+   for a texel whose dword differs from the first probe's, or the client quad should write a
+   pattern.
+2. **The post-handoff surface `0x978f2000` has no non-zero texel below row 512** (`scan 0`, pred 0,
+   box `0x00000000`); those 2 draws are refused as degenerate, not counted. This is the same
+   address split b685 recorded (the surface pointer moves when backboardd takes surface 2), now
+   with the surface content as the variable.
+
+### The verdict of record, and a harness defect this capture exposed
+
+The verdict as shipped printed **`surf_sampled`** (7 joined scanned boxes + 2 degenerate). That
+was **wrong to trust**: one `b587` line was corrupted by the serial console, so the parsed band
+list had 9 entries against 10 witnesses, and the verdict's tail-alignment shifted **5 of the 9
+pairs** (the pairs from position 1 to 5 were witness k+1 against band k). Every pre-handoff box is
+`0x40404040` so no classification changed, but a pairing that can shift silently is not a
+criterion.
+
+**Fixed:** `tools/b686-verdict.sh` now captures the band size (`band WxH`) from each `b587` line
+and refuses with **`invalid_pairing`** when a pair disagrees on it; fixture `shifted` reproduces
+this exact corruption (a garbled `b587` line in the middle of a 512/256 alternation). Fixtures now
+**25 / 19 distinct / 7 deliberate duplicates, `RESULT: PASS`**. On this capture the patched verdict
+returns:
+
+```
+VERDICT: invalid_pairing -- 5 of the paired (witness, band) lines disagree on the band size ...
+```
+
+The reading above is therefore taken **directly from the capture**, not from a verdict: all 8
+surface histograms on `0x978f1000` read `0x40404040 x4096`, all 8 witnesses on that surface carry
+`scan 1 pred 0x40404040`; the 2 on `0x978f2000` carry `scan 0 pred 0x00000000` and read
+`0x00000000 x4096`. No pairing is needed for that — every prediction is the same dword and every
+box is the same dword.
+
+### What this opens
+
+The wallpaper path now has (a) a texture program in the named page and (b) the client's surface
+as `mip[0]`, both measured. What it does not have is (c) a ramp: the box is one texel because the
+UV is a constant (`c0.xy` written once per draw), and the coordinate work (b681–b685) found no
+per-fragment coordinate through the FRAGCOORD/IJ registers. The next discriminating step is to
+make the surface non-uniform (a pattern from the client quad, or a scan for a dword different from
+the first probe's) and to look at the varying path (b623 `ldlv l[0]`) as the source of a
+per-fragment coordinate.

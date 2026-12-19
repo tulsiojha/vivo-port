@@ -217,7 +217,7 @@ hist_lookup() {  # $1 = seq, $2 = tgt
 	printf '%s\n' "$HIST" | awk -F'|' -v s="$1" -v t="$2" '$1 == s && $7 == t && $6 == 64 { print; exit }'
 }
 
-BANDS=$(printf '%s\n' "$BAND" | sed -n 's/.*phys \(0x[0-9a-f]*\) landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\4 \5 \6 \2 \3 \1/p')
+BANDS=$(printf '%s\n' "$BAND" | sed -n 's/.*phys \(0x[0-9a-f]*\) landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*band \([0-9]*x[0-9]*\) seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\5 \6 \7 \2 \3 \1 \4/p')
 
 # PAIR THE TWO STREAMS BY ORDER, ALIGNED AT THE END. Both lists are in draw
 # order (the witness is printed before the draw, the b587 line after it). A
@@ -241,12 +241,19 @@ NMIX=0
 NMATCH=0
 NBAD=0
 DETAIL=""
+PALIGNTXT=""
 BADTXT=""
 MIXTXT=""
 SHORTTXT=""
-while read -r wh wname wop1 wop2 wsurf wprobe wtexel wuvu wuvv wpred wscan s0 s1 prog landed changed phys; do
+NPAlIGN=0
+while read -r wh wname wop1 wop2 wsurf wprobe wtexel wuvu wuvv wpred wscan s0 s1 prog landed changed phys bwsize; do
 	[ -z "${wh:-}" ] && continue
 	[ "$landed" = "4" ] || continue
+	if [ "$wh" != "$bwsize" ]; then
+		NPAlIGN=$((NPAlIGN + 1))
+		PALIGNTXT="$PALIGNTXT $wh(witness) vs $bwsize(band seq $s0..$s1)"
+		continue
+	fi
 	if [ "$wsurf" != "$phys" ]; then
 		BADTXT="$BADTXT $wh(witness surf $wsurf, draw target $phys)"
 		continue
@@ -294,6 +301,10 @@ done <<EOF
 $PAIRS
 EOF
 
+if [ "$NPAlIGN" -gt 0 ]; then
+	echo "VERDICT: invalid_pairing -- $NPAlIGN of the paired (witness, band) lines disagree on the band size:$PALIGNTXT . The witness is printed before the draw and the b587 line after it, so the two lists pair one-to-one in order; a disagreement means a line was lost or corrupted and the witness can no longer be attributed to the box it is being compared with. The capture is readable line by line, but this pairing is not a measurement"
+	exit 1
+fi
 if [ -n "${BADTXT:-}" ] &&
    printf '%s\n' "$BADTXT" | grep -q 'witness surf'; then
 	echo "VERDICT: invalid_subject_mismatch -- a witness names a surface that is not the draw's target:$BADTXT . The descriptor's subject and the target moved apart, so the box cannot be attributed to the surface the CPU read"

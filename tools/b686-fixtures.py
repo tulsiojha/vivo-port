@@ -94,7 +94,8 @@ class Log:
              refused=False, phys=None, hist_phys=None, hist_box=64,
              seq_override=None, probe=1, tx=100, ty=600, scan=1, pred=PRED,
              uv=(UVU, UVV), surf=None, wit=True,
-             wop=None, wprog=None, wsurf=None, wprobe=None):
+             wop=None, wprog=None, wsurf=None, wprobe=None,
+             size="1242x512"):
         if refused:
             self.lines.append(
                 "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 REFUSED by "
@@ -128,18 +129,18 @@ class Log:
             wsurf = wsurf if wsurf is not None else surf
             wprobe = wprobe if wprobe is not None else probe
             self.lines.append(
-                "OP2 GPU8916 F4b-2b: b686 SURFSAMPLE band 1242x512 "
+                "OP2 GPU8916 F4b-2b: b686 SURFSAMPLE band %s "
                 "prog %s op 0x%08x 0x%08x surf %s probe %u "
                 "texel %u,%u uv 0x%08x 0x%08x pred 0x%08x scan %u"
-                % (wprog, wop[0], wop[1], wsurf, wprobe,
+                % (size, wprog, wop[0], wop[1], wsurf, wprobe,
                    tx, ty, uv[0], uv[1], pred, scan))
         first = top[0][0] if top else 0
         self.lines.append(
             "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys %s "
             "landed %u changed %u/4096 first 0x%08x rows 0..63 cols 0..63 "
-            "outside 1 us 41286 lock 1 waited 0 band 1242x512 seq %u..%u "
+            "outside 1 us 41286 lock 1 waited 0 band %s seq %u..%u "
             "prog ca_uber_fragment_lp0_cp0_fo1"
-            % (phys, landed, changed, first, s0, s1))
+            % (phys, landed, changed, first, size, s0, s1))
         if hist:
             hs = s0 + 1 if seq_override is None else seq_override
             slots = list(top[:4])
@@ -330,6 +331,27 @@ def _():
 
 
 # ---- refusals: the measurement is not there -----------------------------
+
+@fixture("shifted", "invalid_pairing")
+def _():
+    # b686's own capture had exactly this: one b587 line corrupted by the
+    # serial console, so the band list lost an entry and the tail alignment
+    # shifted the pairs. The band size of each pair no longer matches the
+    # witness, and the pairing must refuse rather than compare a witness with
+    # another draw's box.
+    log = Log()
+    for sz in ("1242x512", "1242x256", "1242x512", "1242x256"):
+        log.control()
+        log.band(size=sz)
+    for i, ln in enumerate(log.lines):
+        if "b587 M3 surface 2 box 64" in ln and "seq 104..106" in ln:
+            log.lines[i] = (
+                "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys "
+                "0x95a6c000 landed 4 changed 4096/4096 first 0x40201008 "
+                "rows 0..63 cols 0..63 outside 1 us 23006 loSkR1BRwAiPeI T: "
+                "padd 15242o2d6 ps=qx2163e.d85  rarg")
+    return log
+
 
 @fixture("nohist", "partial_no_histogram")
 def _():
