@@ -324,8 +324,25 @@ BUILDS = {
                  clip=0x018b1000,
                  hlsq3=0x3f3f3f04,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24))),
+    # b686 -- THE BAND SAMPLES THE CLIENT'S SURFACE (docs/11 7.246).
+    # b671 proved the fragment program is selectable per draw and b672 proved
+    # the sampler returns the predicted texel; b681-b685 spent both coordinate
+    # levers and no per-fragment coordinate arrives. b686 combines the two
+    # halves that were never combined: the band runs fo1 (kIr3SamTex, a
+    # FETCH) and the descriptor's subject is the client's surface (the
+    # A306_BAND_SUBJECT_SURF switch), with the probe UV scanned from the
+    # surface's own non-zero content below row 512.
+    #   cycle  ["fo1"] -- one program, no rotation: the sampler.
+    #   samtex -- the ten dwords of kIr3SamTex as the driver holds them; the
+    #             witness prints the first two, and `verify-samtex` checks
+    #             this table against the driver's array.
+    "b686": dict(ident="b686 SURFSAMPLE",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b685"
+DEFAULT_BUILD = "b686"
 
 
 def build(tag=None):
@@ -474,6 +491,17 @@ def main(argv):
         return 1
     if cmd == "verify-ij":
         return verify_ij()
+    if cmd == "samtex":
+        # b686: the two instruction dwords the sampler witness must carry.
+        # Absent -> exit 1, so a verdict cannot read an absent expectation as
+        # a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "samtex" in b:
+            print("0x%08x 0x%08x" % (b["samtex"][0], b["samtex"][1]))
+            return 0
+        return 1
+    if cmd == "verify-samtex":
+        return verify_samtex()
     if cmd == "disc":
         print(build(argv[2] if len(argv) > 2 else None)["disc"])
         return 0
@@ -889,6 +917,49 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b685'] clip/hlsq3/hlsq1 equal the driver's literals")
+    return 1 if bad else 0
+
+
+def verify_samtex(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp"):
+    """b686 -- the sampler program's words, checked against the driver.
+
+    Reads `static const uint32_t kIr3SamTex[10]` out of the driver source and
+    compares it with BUILDS['b686']['samtex'] -- the same shape `check()` uses
+    for the scan programs. The b686 witness prints the first two dwords, so
+    this is what makes those two dwords a statement about the image.
+    """
+    bad = 0
+    try:
+        s = open(src).read()
+    except OSError as exc:
+        print("!! cannot read %s: %s" % (src, exc))
+        return 2
+    at = s.find("static const uint32_t kIr3SamTex[")
+    if at < 0:
+        print("!! no `static const uint32_t kIr3SamTex[` in %s" % src)
+        return 2
+    body = s[at:s.find("};", at)]
+    got = []
+    for tok in body.replace(",", " ").split():
+        if tok.startswith("0x") and tok.endswith("U"):
+            got.append(int(tok[:-1], 16))
+    want = BUILDS.get("b686", {}).get("samtex")
+    if want is None:
+        print("!! BUILDS['b686'] carries no samtex table")
+        return 1
+    if got != want:
+        print("!! kIr3SamTex MISMATCH")
+        for i in range(max(len(got), len(want))):
+            g = got[i] if i < len(got) else None
+            w = want[i] if i < len(want) else None
+            if g != w:
+                print("     dword %2d: source %s  table %s" % (
+                    i, "0x%08x" % g if g is not None else "-",
+                    "0x%08x" % w if w is not None else "-"))
+        bad += 1
+    else:
+        print("ok kIr3SamTex 10 dwords equal BUILDS['b686']['samtex']; "
+              "witness op 0x%08x 0x%08x" % (want[0], want[1]))
     return 1 if bad else 0
 
 

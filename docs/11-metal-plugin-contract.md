@@ -18315,3 +18315,86 @@ the same witness, after backboardd's own Metal work has run, so some state that 
 slots is left different by the hand-off. It does not affect this verdict — every box in both
 phases is flat, and the b684→b685 comparison is within the pre-handoff phase — but the next
 build that reads G/B should pin it.
+
+## §7.246 — b686 BUILT (not yet flashed) — the band's sampler against the CLIENT'S SURFACE
+
+### Why this boot
+
+Geometry is closed (b670) and the FS program is choosable per draw (b671 `own_page`; §7.61-62 /
+b554/555 "latched per boot" retracted — they only wrote page A). The band has only ever sampled
+PAGE C (`A306_BAND_SUBJECT_SURF 0` since b635), and the client's quad has only ever run a `mov`
+immediate — hence a uniform box. The wallpaper needs three things: a texture-mapping program in
+the named page, the CLIENT'S SURFACE as the descriptor's `mip[0]`, and a ramp. The ramp is
+blocked: b681–b685 spent both coordinate levers and every box is still `1 distinct in 4096`
+(§7.241-245). The first two were never combined until now.
+
+### The change
+
+| what | before (b685) | b686 |
+|---|---|---|
+| `A306_BAND_SUBJECT_SURF` | 0 (PAGE C) | **1** — the client's surface |
+| band program | cycle fo6/fo7/fo8/fo11 | **`A306_BAND_PROG_SAMPLER`** = fo1 (entry 1, `kIr3SamTex`, UV = `c0.xy`) |
+| probes | three fixed UVs | **scanned**: each probe's third of the rows below `A306_TEX_SCAN_ROW0` 512 (step 4) is searched for the first non-zero dword; the UV becomes that texel's centre `((tx+0.5)/W, (ty+0.5)/H)` stored as float bits in `gOP2TexSurfUVU[]`/`gOP2TexSurfUVV[]` (u and v separate). Fallback: the fixed UV table bits |
+| descriptor | page C | built by `drawPrepare` when `surfOk`: `d[1] = (W<<14)\|H`, `d[2] = (Pitch<<12)\|INDX(1)`, `mb[0] = gOP2TexSurfPhys + gOP2TexSurfOff` |
+| histogram gate | `gOP2DrawSeen<10 \|\| gOP2ClientQuadW>0 \|\| mark!=0` | **+ `gOP2BandTex != 0U`** — the sampler writes the texel, not a marker, so the marker gate would drop the box; `gOP2BandTex` is set for exactly one band draw and cleared on both exit paths |
+| witness | `b685 FRAGCOORD R1X+IJ band …` | `b686 SURFSAMPLE band %ux%u prog %s op 0x%08x 0x%08x surf 0x%08x probe %u texel %u,%u uv 0x%08x 0x%08x pred 0x%08x scan %u` (196 chars, printed before the draw; identity folded in) |
+| identity | `b685 FRAGCOORD R1X+IJ` | `b686 SURFSAMPLE -- the band runs fo1 (kIr3SamTex, UV = c0.xy) with the CLIENT'S SURFACE as mip[0]; probes are scanned non-zero texels below row 512; predict the CPU-read dword` |
+
+Everything else is unchanged: same geometry, same viewport transform, same marker machinery.
+`gOP2B685 = 0U` (b686 carries the band; b685 functions kept).
+
+`tools/ir3.py`: `BUILDS["b686"]` with `ident="b686 SURFSAMPLE"`, `cycle=["fo1"]`, and
+`samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005, 0x00000009, 0xa0c01f00, 0x00000000,
+0x03000000, 0x00000000, 0x00000000]`; new CLI `samtex <build>` and `verify-samtex` (compares
+`kIr3SamTex[10]` in the driver against the table → `ok kIr3SamTex 10 dwords equal
+BUILDS['b686']['samtex']; witness op 0x00000000 0x20244004`). `DEFAULT_BUILD = "b686"`.
+
+### The prediction, written before any flash
+
+> every joined band box is `1 distinct in 4096` at the predicted CPU-read dword (A = the surface
+> pixel's own alpha, NOT a program marker — the sampler returns the texel unchanged). A dword of
+> the form `0xff80yyxx` is page C, i.e. the descriptor did not move to the surface. A zero dword
+> is the degenerate case and is refused.
+
+Branch table: match → **`surf_sampled`**; one dword, not the prediction → **`surf_wrong`**
+(`0xff80*` named as page C); some match some don't → **`partial_surf_partial`** (refuse); no
+probe found a non-zero texel → **`surf_degenerate`** (refuse: a zero prediction is what a black
+texel and a fetch that never happened both return); box not one dword → **`partial_surf_mixed`**;
+box not all 4096 changed → **`partial_surf_box`**; witness missing / wrong instruction words /
+wrong program / no surface / probe outside 1..3 / witness surface ≠ draw target →
+`invalid_no_sampler_witness`, `invalid_sampler_not_carried`, `invalid_subject_mismatch`; plus
+`gpu_no_capture`, `invalid_wrong_image`, `gpu_no_retire`, `partial_no_band`, `gpu_band_refused`,
+`gpu_geometry_regressed`, `partial_no_histogram`, `invalid_no_bbox`.
+
+### The harness, proven before the flash
+
+`tools/b686-verdict.sh` + `tools/b686-fixtures.py`: **24 fixtures, 18 distinct verdicts, 7
+deliberate duplicates, `RESULT: PASS`**. The witness is the precondition: its two `op` dwords
+are compared against `ir3.py samtex b686`, the program name must end `_fo1`, the surface must be
+non-zero, and the probe index in 1..3; in the paired loop the witness surface must equal the
+draw's target. Pairing is by order aligned at the END (a capture is a ramoops tail). The fixture
+baseline value `0x40201008` is a fixture value, not a measurement — no boot has sampled the
+client's surface yet.
+
+`tools/b686-run.sh`: preflight refuses an image without the identity string, the witness format
+string, `op2gt=1` or the bbox format; refuses any b678..b685 image hash (b685 pair `7dfbdc2f`
+`784c600e` added); requires a fastboot device; tees its own stdout.
+
+**Trap found while packaging:** `tools/mkimages.sh`'s default `BASE_CMDLINE` does NOT carry
+`op2gt=1` (nor `metal=2`) — the authoritative line is `out/cmdline-good.txt`. A build with the
+default line produced an image with 0 `op2gt=1` strings; the runner's preflight would have
+refused it. Rebuilt with
+`BASE_CMDLINE="$(sed -e 's/ op2_deadline=[0-9]*//' -e 's/ op2_maxboot=[0-9]*//' out/cmdline-good.txt)"`
+and caps `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`.
+
+### Images (built 2026-12-19, not yet flashed)
+
+| image | bytes | sha256 |
+|---|---|---|
+| `out/b686-b1.img` | 10,835,968 | `2942ed82dd9ecff45db9bd4bf1a68c8d0ec5909fe6bbf875d8b895556905fdae` |
+| `out/b686-b2.img` | 10,835,968 | `2594e07517a54f3814be46411c8a46212752b6a1f9a823d9d7663b504b9fa0e9` |
+
+Preflight strings in b1: identity 1, witness format 1, `op2gt=1` 1, bbox format 1, b634 BAND
+line 1; cmdline `op2_maxboot=300 op2_deadline=280` (b1) / `60` / `50` (b2).
+
+Next step: flash and run `tools/b686-run.sh 90`.
