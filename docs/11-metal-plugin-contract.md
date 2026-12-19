@@ -18550,3 +18550,39 @@ No `out/b687-cycle.log` was created (`0 bytes`), verdict `gpu_no_capture`. Per t
 reboot was issued: the wedge clears only on a physical power cycle, which also clears the ramoops
 ring, so the whole cycle must be re-run. **Operator action: hold power until off, then volume-down +
 power; re-run `tools/b687-run.sh 90`.**
+
+**Attempt 2 (2026-12-19, after the operator power cycle): `gpu_band_refused` — the pipe hung at the first
+band draw.** Boot 1 and boot 2 both flashed and the capture closed (`=== captured 990365 bytes`). The
+verdict refuses: **13 of 15 band attempts were refused by `drawSurface`**, the first at seq 134 with
+`fences 0/4 … parked at CP_WAIT_FOR_IDLE: the PIPE never went idle`. This is the intermittent boot-2 pipe
+hang b681/b685 recorded, not a reading. The two draws that did retire (seq 258..262, target
+`0x95a6a000`) carry `first 0x00000000`. All 14 witnesses report `scan 0 distinct 0`: the surface they
+scanned (`0x95a51000` early, `0x95a6a000` later) had **no non-zero dword below row 512** in this boot,
+unlike b686's `0x40404040`. No conclusion about the UV is possible from this capture; it is a failed boot
+and the cycle is re-run with the fastboot stack healthy.
+
+**Attempt 3 (2026-12-19): RESULT `uv_not_discriminated` — the client surface below row 512 is a uniform
+field.** Capture closed at 311,750 B, `cycle exit=0`, 0 refused, 40 `fences 4/4`, 8 band draws all
+`landed 4 changed 4096/4096`, 8 witnesses all `fo1 op 0x00000000 0x20244004 surf 0x95a5b000`, the
+witness surface equal to the draw target on every draw, every probe `scan 1`. The one-shot identity line
+fell out of the 311 KB ramoops ring (the b684 trap); the per-draw witness carried `b687 UVDISTINCT`, and
+the verdict's identity gate accepted it — no refusal was caused.
+
+**The measurement.** Probes 1 and 2 scanned their entire thirds of rows 512..2207 for a dword
+different from probe 0's `0x40404040` and found none: all eight predictions are `0x40404040`, all eight
+witnesses carry `distinct 0`, and all eight boxes are `0x40404040 x4096` over `1 distinct in 4096`.
+Because the distinct search is exhaustive when it fails, this says the sampled region of the client's
+surface is **uniformly `0x40404040`** — there is no second value below row 512 for the probe to name.
+The verdict refuses `uv_not_discriminated`: the three predictions are the same dword, so this boot still
+cannot tell "the UV selected that texel" from "the sampler always reads one texel".
+
+**What it establishes and what it does not.** It establishes a property of the subject: the client's
+surface content in the sampled region is a single dword, which is why b686's three probes all agreed and
+why scanning alone can never discriminate the UV on this surface. It does not weaken §7.247's
+`surf_sampled` (descriptor subject and texel return) and it says nothing against UV selection — page C
+already showed different texels at different UVs in b672. To discriminate the UV on the client's surface,
+the surface must first be made **non-uniform** at a known texel (the next step, e.g. the band's own write
+pattern), or the probe must read a region that carries a second value.
+
+**Harness note.** `tools/b687-verdict.sh` reported exactly one `VERDICT:` line, and its `uv_not_discriminated`
+branch fired as designed on the 27-fixture suite's `notdisc` fixture.
