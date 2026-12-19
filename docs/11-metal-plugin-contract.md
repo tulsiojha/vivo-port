@@ -18586,3 +18586,57 @@ pattern), or the probe must read a region that carries a second value.
 
 **Harness note.** `tools/b687-verdict.sh` reported exactly one `VERDICT:` line, and its `uv_not_discriminated`
 branch fired as designed on the 27-fixture suite's `notdisc` fixture.
+
+## §7.249 b688 — the marker texels: making the client's surface non-uniform so the UV can be discriminated (built, prediction before any flash)
+
+**Why this is the next question.** §7.248 proved the client's surface below row 512 is a **uniform field**
+(all `0x40404040`): probes 1/2 scanned their whole thirds for a dword differing from probe 0's and found
+none, so the three predictions were identical and the verdict refused `uv_not_discriminated`. Scanning a
+uniform surface can never name two different texels. b688 makes the subject **non-uniform** in the one way
+that cannot race the band: the driver itself writes distinct marker dwords at known texels below row 512
+(rows the band draw never overwrites), flushes them to the point of coherency, and lets the existing scan
+find them.
+
+**The change (driver only; no instruction word changes).**
+- `A306_B688_MARK1 0x5a5a5a5aU` written at texel `(A306_B688_MARK_TX 300, y0 + A306_B688_MARK_DY 400)`
+  inside probe 2's third (`i == 1`); `A306_B688_MARK2 0xa5a5a5a5U` at the same column/offset inside probe
+  3's third (`i == 2`). Probe 1 (`i == 0`) keeps the surface's own `0x40404040`.
+- The write happens in the probe-scan setup, before the scan; the line is cleaned with
+  `op2_flush_dcache((vm_offset_t)mp, 4U)` (the `dc civac` the b590 sentinel fill uses) so the TP reads the
+  marker and not the stale `0x40404040`. `tx = 300` and `dy = 400` are multiples of `A306_TEX_SCAN_STEP 4`,
+  and `y0 = 512 + i*bandH` (`bandH = (H-512)/3 = 565` for H=2207), so the scan visits `(300, 1477)` in
+  probe 2's third and `(300, 2042)` in probe 3's third. One-shot log:
+  `b688 UVDMARK wrote probe %u texel %u,%u 0x%08x (was 0x%08x)` (probe number is 1-based, matching the
+  witness).
+- Identity string `b688 UVDMARK -- the band runs fo1 (kIr3SamTex, UV = c0.xy) with the CLIENT'S SURFACE
+  as mip[0]; the driver writes a distinct marker dword at a texel in probe 2's and probe 3's third; predict
+  each probe's own CPU-read dword`, folded into the per-draw witness as before (b684's lesson). Witness
+  line is the b687 shape
+  under the new name: `b688 UVDMARK band %ux%u prog %s op 0x%08x 0x%08x surf 0x%08x probe %u texel %u,%u
+  uv 0x%08x 0x%08x pred 0x%08x scan %u distinct %u`.
+- The scan logic is b687's: probe 1 keeps the first non-zero dword; probes 2/3 prefer the first non-zero
+  dword differing from probe 1's (`distinct 1`, else `distinct 0` with the b686 fallback).
+
+**Prediction, written before the flash.** With the markers placed and found, the three predictions are
+`0x40404040` (probe 1), `0x5a5a5a5a` (probe 2), `0xa5a5a5a5` (probe 3) and every witness carries
+`distinct 1` for probes 2/3, `distinct 0` for probe 1.
+
+| observation | verdict |
+|---|---|
+| every box equals its own probe's prediction (`0x40404040` / `0x5a5a5a5a` / `0xa5a5a5a5`), ≥2 distinct preds | `uv_honoured` — the UV selects the texel: three UVs returned three different texels, two of them markers only the driver wrote |
+| every box is ONE dword although the predictions differ | `uv_ignored` — the sampler returned one texel for three different UVs |
+| distinct 0 everywhere (markers not placed/found) | `uv_not_discriminated` (refuse — the markers were not seen, UV untested) |
+| a probe says `distinct 1` but its prediction is not the marker that probe owns | `invalid_marker_missing` (refuse — the distinct value is not the subject this boot wrote) |
+| all boxes wrong, not all one dword | `uv_wrong` (page C `0xff80yyyy` named in the message) |
+| some match, some do not | `partial_uv_partial` (refuse) |
+
+**Harness, validated before the boot.** `tools/b688-verdict.sh` (new, cloned from b687's; adds the
+`invalid_marker_missing` gate: a witness with `distinct 1` must carry `probe 2 -> 0x5a5a5a5a` or
+`probe 3 -> 0xa5a5a5a5`), `tools/b688-fixtures.py` (**29 fixtures, 22 distinct verdicts, 8 deliberate
+duplicates, `RESULT: PASS`**), `tools/b688-run.sh` (tees `out/b688-run.log`; checks identity, witness
+format, `op2gt=1`, bbox format and the marker-write log string; hash guard extended with the b687 pair
+`8975a1f2`, `ea7b9415`). `tools/ir3.py` gained `BUILDS['b688']` (`ident "b688 UVDMARK"`, `cycle ["fo1"]`,
+`samtex` unchanged) and `DEFAULT_BUILD = "b688"`; `check` and `verify-samtex` pass. Images
+`out/b688-b1.img` `2850d82d…`, `out/b688-b2.img` `711e6551…` (10,835,968 B each); identity, witness format,
+`op2gt=1`, bbox format and marker-write strings each present in b1; boot-2 image carries the ramoops
+replay. Not yet flashed.

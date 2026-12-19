@@ -356,8 +356,22 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b688 -- THE MARKER TEXELS (docs/11 7.249). b687 proved the client's
+    # surface below row 512 is uniform (0x40404040), so the scan could not
+    # name two different texels. b688 changes no instruction: the driver
+    # writes 0x5a5a5a5a at one texel in probe 2's third and 0xa5a5a5a5 at one
+    # texel in probe 3's third (probe 1 keeps 0x40404040), flushes the lines
+    # to coherency, and lets the b687 scan find them. The witness is the same
+    # shape under the b688 UVDMARK name; the verdict adds
+    # `invalid_marker_missing` when a distinct probe's prediction is not the
+    # marker its probe owns.
+    "b688": dict(ident="b688 UVDMARK",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b687"
+DEFAULT_BUILD = "b688"
 
 
 def build(tag=None):
