@@ -18005,3 +18005,73 @@ with it on the slot reads 0.00, flat, under both the bypass (b681/b682) and the 
 every configuration tried so far. The remaining unmeasured lever is the destination register
 space (`fp->pos_regid` in fd3) and whether the fragment stage receives the interpolated position
 as a declared input at all.
+
+## §7.242 — b684 BUILT (not yet flashed): the coordinate's destination was the output register
+
+### The reading
+
+`HLSQ_CONTROL_1.FRAGCOORDXYREGID` has named `regid(0,0)` = **r0.x** since b641
+(`A306_HLSQ1 = 0x02000100`). The literal came from `ref/fd3/fd3_program.c:242`:
+
+```c
+HLSQ_CONTROL_1_REG, COND(fp->frag_coord,
+    FRAGCOORDXYREGID(regid(0, 0)) | FRAGCOORDZWREGID(regid(0, 2)))
+```
+
+In fd3 that is valid because the compiled fragment program there takes its inputs in
+**r0** — `regid(0,0)` is an input register. In **this** driver r0 is the fragment **output**:
+
+* `A306_D4_MRT0_REGID 0U` (`:11022`) and `SP_FS_MRT[0]` name regid 0 as the colour target;
+* every `kOp2FsProgs` entry writes its result to **r0.xyz / r0.w** (A = marker).
+
+So since b641 the rasteriser has been delivering the fragment coordinate to the register the
+shader overwrites three instructions later. That explains the whole negative history: no probe
+of r1..r9 (b678–b683) could see a coordinate, and the third slot stayed flat because the value
+written into r0.x was the program's own output, not the coordinate.
+
+### The change (one variable against b683)
+
+| register | b683 | b684 | field |
+|---|---|---|---|
+| `HLSQ_CONTROL_1` | `0x02000100` | `0x02040100` | FRAGCOORDXYREGID 0 → 4 = regid(1,0) = **r1.x**; ZW regid(0,2) kept; bit 8 kept |
+| `clip` (`GRAS_CL_CLIP_CNTL`) | `0x018b1000` | `0x018b0000` | all four IJ bits clear (b676's transform clip) |
+| `hlsq3` (`HLSQ_CONTROL_3`) | `0x3f3f3f04` | `0x3f3f3f3f` | `A306_HLSQ3`: no IJ destination named |
+
+r1.x is the first register the four band programs read in slot order (B slot reads r1.x in
+fo6/fo7/fo8/fo11); the IJ pair is off so nothing else names r1.x. The clip/hlsq3 revert
+restores b680's measured state (transform ON, third slot = target centre), leaving the
+destination as the single new variable. All three literals are re-derived from `a3xx.xml` by
+`tools/ir3.py verify-ij`; `tools/ir3.py hlsq1 b684` → `0x02040100`.
+
+### The prediction (written before the flash)
+
+* the coordinate arrives in r1.x → the first read slot (B) becomes a **column ramp**:
+  B = x/1242 over the 64-px window, x 0..63 → 0..13, ~13 distinct values, each a column band
+  → **`pass_fragcoord_ramp`**;
+* still `1 distinct` `0x40400000 / 0x60400000 / 0x70400000 / 0xa0400000` (B=0, G=0, R=0x40/0x80,
+  A=marker) → **`pass_fragcoord_flat_unchanged`**: the destination is not the lever either;
+* flat but a different dword → `pass_fragcoord_flat_moved`; a second value spanning the whole
+  box → `partial_fragcoord_unplaced`.
+
+### The harness
+
+* `tools/b684-verdict.sh`: witness line `b684 FRAGCOORD band WxH hlsq1 0x.. XY 4->r1.x ZW
+  2->r0.z clip 0x.. hlsq3 0x..` checked against `ir3.py hlsq1 b684` + `ir3.py ij b684`
+  (`invalid_no_fragcoord_witness` / `invalid_fragcoord_not_carried`), then the inherited
+  encoding/bbox/join guards.
+* `tools/b684-fixtures.py`: 29 fixtures, 23 distinct verdicts, 6 deliberate duplicates →
+  `RESULT: PASS`. One fixture defect was found and fixed: the b684 log builder emitted the
+  witness line but not the identity line, so every fixture resolved to `invalid_wrong_image`;
+  the builder now always emits the identity (and `inherited` prepends b683's).
+* `tools/b684-run.sh`: image preflight (identity ×1, witness format ×1, `op2gt=1`, bbox format),
+  old-hash refusal including the b683 pair `dfe13869` / `eaf5c388`, fastboot check, cycle,
+  verdict. Images: `out/b684-b1.img` `564c2b9d…`, `out/b684-b2.img` `d3b92c82…`.
+
+### Harness fix carried by this build
+
+The `b676 VIEWPORT ON` and `b676 NDCVERTS` lines are now printed **on every band draw** (they
+were once per boot and fell outside the ramoops ring's retained tail in b683, §7.241).
+
+### Status
+
+Built and packaged; **not flashed**. The prediction stands unmeasured.
