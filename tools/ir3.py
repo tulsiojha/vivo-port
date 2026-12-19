@@ -341,8 +341,23 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b687 -- THE PROBE TEXELS MUST DIFFER TO DISCRIMINATE THE UV (docs/11
+    # 7.248). b686's three probes all returned 0x40404040, so the box could
+    # not tell "the UV selected that texel" from "the sampler always reads
+    # one texel". b687 changes only the probe selection: probe 0 keeps the
+    # first non-zero dword in its third of the rows below 512, probes 1 and
+    # 2 prefer the first non-zero dword that DIFFERS from probe 0's (with the
+    # b686 first-non-zero fallback). The witness gains `distinct N`; the
+    # verdict refuses `uv_not_discriminated` when no probe found a distinct
+    # texel, and reads `uv_honoured` only when every box equals its own
+    # probe's prediction and at least two distinct predictions were measured.
+    "b687": dict(ident="b687 UVDISTINCT",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b686"
+DEFAULT_BUILD = "b687"
 
 
 def build(tag=None):

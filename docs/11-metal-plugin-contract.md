@@ -18511,3 +18511,42 @@ per-fragment coordinate through the FRAGCOORD/IJ registers. The next discriminat
 make the surface non-uniform (a pattern from the client quad, or a scan for a dword different from
 the first probe's) and to look at the varying path (b623 `ldlv l[0]`) as the source of a
 per-fragment coordinate.
+
+## §7.248 b687 — the probe texels must differ: discriminating the UV (built, prediction before any flash)
+
+**Why this is the next question.** §7.247 proved the band's `fo1` fetches the **client's surface** at
+the texel the descriptor and UV name — but all three probes landed on texels holding the same dword
+(`0x40404040`), so the box could not distinguish "the UV selected that texel" from "the sampler always
+reads one texel". This boot changes only the probe selection and leaves the rest of b686 intact.
+
+**The change.** Probe 0 keeps the first non-zero dword in its third of the rows below 512. Probes 1 and
+2 now **prefer the first non-zero dword that differs from probe 0's**, falling back to the first
+non-zero when their band has none. The witness gains `distinct N`, 1 only for a probe that actually
+found a distinct texel, and the identity string is `b687 UVDISTINCT` (folded into the per-draw witness
+line). Nothing else moves: same program (`fo1`, `kIr3SamTex`), same descriptor subject
+(`A306_BAND_SUBJECT_SURF` 1), same geometry, same 90 s capture.
+
+**Prediction, written before the flash:**
+
+| observation | verdict |
+|---|---|
+| every box equals its own probe's CPU-read dword, and at least two probes have distinct predictions | `uv_honoured` — the UV selects the texel |
+| every box carries the SAME dword although the predictions differ | `uv_ignored` — the UV is not selecting the texel |
+| predictions distinct, boxes wrong and not all one dword | `uv_wrong` |
+| some match, some do not | `partial_uv_partial` (refuse) |
+| no probe found a distinct texel (`distinct 0` everywhere) | `uv_not_discriminated` (refuse — the b686 limit, stated) |
+
+**Harness, validated before the boot.** `tools/b687-verdict.sh` (27 fixtures, 21 distinct verdicts,
+7 deliberate duplicates, `RESULT: PASS`) and `tools/b687-fixtures.py`. `tools/ir3.py` gained
+`BUILDS['b687']` (`ident "b687 UVDISTINCT"`, `cycle ["fo1"]`, `samtex` unchanged); `check` and
+`verify-samtex` pass. Images `out/b687-b1.img` `8975a1f2…`, `out/b687-b2.img` `ea7b9415…`; the
+identity string, witness format string, `op2gt=1` and bbox format are each present once.
+
+**Attempt 1 (2026-12-19): no capture — boot 2's flash failed `e00002ed`.** Boot 1 flashed and ran its
+cap cleanly (`Sending 'boot' OKAY [11.336s]`, returned to fastboot). Boot 2's flash failed with
+`usb_write failed with status e00002ed`; the device enumerates (`fastboot devices` → `c25ac45b`) but
+`getvar version` fails on the read path — the wedged LK fastboot stack b684 saw on its first attempt.
+No `out/b687-cycle.log` was created (`0 bytes`), verdict `gpu_no_capture`. Per the runbook no retry or
+reboot was issued: the wedge clears only on a physical power cycle, which also clears the ramoops
+ring, so the whole cycle must be re-run. **Operator action: hold power until off, then volume-down +
+power; re-run `tools/b687-run.sh 90`.**
