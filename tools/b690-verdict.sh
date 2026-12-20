@@ -256,18 +256,52 @@ hist_lookup() {  # $1 = seq, $2 = tgt
 
 BANDS=$(printf '%s\n' "$BAND" | sed -n 's/.*phys \(0x[0-9a-f]*\) landed \([0-9]*\) changed \([0-9]*\)\/[0-9]* .*band \([0-9]*x[0-9]*\) seq \([0-9]*\)\.\.\([0-9]*\) prog ca_uber_fragment_lp0_cp0_\([a-z0-9]*\).*/\5 \6 \7 \2 \3 \1 \4/p')
 
-# PAIR THE TWO STREAMS BY ORDER, ALIGNED AT THE END. Both lists are in draw
-# order (the witness is printed before the draw, the b587 line after it). A
-# capture is a ramoops tail, so the END is the complete side: if the tail cut
-# into the middle of a pair, drop the leading lines of the longer list.
+# PAIR THE TWO STREAMS BY ORDER, ALIGNED ON THE BAND SIZE. Both lists are in
+# draw order (the witness is printed before the draw, the b587 line after it).
+# The console is not atomic: a b587 line can be garbled by an interleaved
+# record and drop out of the band list (b690's own capture lost its LAST one
+# to a logd abort), so the two lists can differ in length -- and the lost line
+# may sit at either end (a live capture is cut at the END; a ramoops tail at
+# the START). So neither end is privileged: the alignment is chosen by the
+# one field both records carry, the band size WxH. Exactly one alignment must
+# agree. If neither does the capture really is mispaired, and if both do the
+# pairing is ambiguous; both refuse as invalid_pairing.
 NW=$(printf '%s\n' "$WIT" | grep -c . )
 NB=$(printf '%s\n' "$BANDS" | grep -c . )
-if [ "$NW" -lt "$NB" ]; then
-	BANDS=$(printf '%s\n' "$BANDS" | tail -n "$NW")
-elif [ "$NB" -lt "$NW" ]; then
-	WIT=$(printf '%s\n' "$WIT" | tail -n "$NB")
+AMBIG=0
+if [ "$NW" -eq "$NB" ]; then
+	PAIRS=$(paste <(printf '%s\n' "$WIT") <(printf '%s\n' "$BANDS"))
+else
+	WSZ=($(printf '%s\n' "$WIT" | awk '{print $1}'))
+	BSZ=($(printf '%s\n' "$BANDS" | awk '{print $7}'))
+	NS=$NW
+	[ "$NB" -lt "$NS" ] && NS=$NB
+	align_ok() {   # $1 = witness offset, $2 = band offset, $3 = count
+		local i
+		for ((i = 0; i < $3; i++)); do
+			[ "${WSZ[$(( $1 + i ))]}" = "${BSZ[$(( $2 + i ))]}" ] || return 1
+		done
+		return 0
+	}
+	OKS=0; OKE=0
+	align_ok 0 0 "$NS" && OKS=1
+	align_ok $((NW - NS)) $((NB - NS)) "$NS" && OKE=1
+	if [ "$OKS" = 1 ] && [ "$OKE" = 0 ]; then
+		WO=0; BO=0
+	elif [ "$OKE" = 1 ] && [ "$OKS" = 0 ]; then
+		WO=$((NW - NS)); BO=$((NB - NS))
+	else
+		WO=0; BO=0
+		[ "$OKS" = 1 ] && [ "$OKE" = 1 ] && AMBIG=1
+	fi
+	WIT=$(printf '%s\n' "$WIT" | tail -n +$((WO + 1)) | head -n "$NS")
+	BANDS=$(printf '%s\n' "$BANDS" | tail -n +$((BO + 1)) | head -n "$NS")
+	PAIRS=$(paste <(printf '%s\n' "$WIT") <(printf '%s\n' "$BANDS"))
 fi
-PAIRS=$(paste <(printf '%s\n' "$WIT") <(printf '%s\n' "$BANDS"))
+if [ "$AMBIG" = 1 ]; then
+	echo "VERDICT: invalid_pairing -- the witness list ($NW) and the band list ($NB) differ in length and the band size cannot choose the alignment: dropping the leading OR the trailing witnesses both leave every size matching, so which witness lost its band line is not determined and no pair can be attributed to a draw"
+	exit 1
+fi
 
 # ------------------------------------- 6. classify every paired band draw
 NSCAN=0

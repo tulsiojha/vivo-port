@@ -222,6 +222,9 @@ ALLOW_DUP = {
     "b689image": "same refusal: the previous build judged by this script",
     "nocapture": "same refusal: cut short instead of empty",
     "wrong2": "same finding: the positional shape but with the wrong value",
+    "tailgarbled": "same finding: the positional shape, last band line garbled",
+    "tailgarbled_ramp": "same finding: the full ramp, last band line garbled",
+    "ambigpair": "same refusal: the band size cannot choose the alignment",
 }
 
 
@@ -450,6 +453,69 @@ def _():
                 "rows 0..63 cols 0..63 outside 1 us 23006 loSkR1BRwAiPeI T: "
                 "padd 15242o2d6 ps=qx2163e.d85  rarg")
     return log
+
+
+
+def garble_last_band(log):
+    """Replace the last b587 line with the interleaved-console shape: it
+    keeps the prefix and 'landed 4' but the fields are cut by another
+    record, so the sed that builds BANDS cannot parse it."""
+    for i in range(len(log.lines) - 1, -1, -1):
+        if "b587 M3 surface 2 box 64" in log.lines[i]:
+            log.lines[i] = (
+                "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 phys "
+                "0x95a7a000 landed 4 changed 1024/4096 first 0xffab12cd "
+                "UoEs_F.TA6_ BoRs S4A.K6  c=uxs9d0 1e 0sl4=0x 9o0kf1fwaited 0 "
+                "band 1> 4xx950 fef 290..2-2 pxo19 04_3b4r_frag e> txl105c7201fo1")
+            return log
+    return log
+
+
+@fixture("tailgarbled", "strip_permute_positional")
+def _():
+    # b690's own capture shape: the LAST b587 line is garbled by an
+    # interleaved console record (a logd abort), so the band list is one
+    # short at the TAIL while the remaining sizes still match the witnesses
+    # in order. The pairing must start-align, not end-align.
+    log = Log()
+    for i in range(8):
+        log.control()
+        k = i % 4
+        sz = "1242x512" if k % 2 == 0 else "1242x256"
+        if k == 2:
+            log.band(strip=2, size=sz,
+                     top=[(0xc3c3c3c3, 1024, 0, 63, 32, 47)])
+        elif k == 3:
+            log.band(strip=3, size=sz,
+                     top=[(0xc3c3c3c3, 1024, 0, 63, 48, 63)])
+        else:
+            log.band(strip=k, size=sz)
+    return garble_last_band(log)
+
+
+@fixture("tailgarbled_ramp", "strip_ramp")
+def _():
+    # Same tail-garbled shape, all four strips reading their own texels: the
+    # missing last band line must not turn a complete ramp into a refusal.
+    log = Log()
+    for i in range(8):
+        log.control()
+        k = i % 4
+        sz = "1242x512" if k % 2 == 0 else "1242x256"
+        log.band(strip=k, size=sz)
+    return garble_last_band(log)
+
+
+@fixture("ambigpair", "invalid_pairing")
+def _():
+    # Uniform band sizes and one band line missing: both the leading and the
+    # trailing drop leave every size matching, so the pairing is ambiguous
+    # and must refuse rather than guess.
+    log = Log()
+    for i in range(4):
+        log.control()
+        log.band(strip=i % 4)
+    return garble_last_band(log)
 
 
 @fixture("nohist", "partial_no_histogram")

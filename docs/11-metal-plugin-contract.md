@@ -18857,3 +18857,51 @@ the verdict refuses and the boot is re-run; neither is a reading. The client's s
 `0x00000000` in b689's boot; if it is not uniform in b690's, probes 2 and 3 may scan a different texel
 for their b634 log line, which does not affect the strip UVs or the prediction table. The control draws
 are not this boot's question and are reported, not classified.
+
+## §7.252 b690 RESULT: `strip_permute_positional` — the failure follows the DRAW POSITION, not the texel
+
+**Capture.** `out/b690-cycle.log`, 449,501 bytes, one SESSION at 14:34:01, 90 s, `cycle exit=0`.
+Boot 1 (b1 `40f87fb6…`) reached its 360 s cap and returned to fastboot; boot 2 (b2 `a6011b6e…`) was
+flashed after a single `usb_write failed (e00002ed)` retry and captured cleanly. 8 band draws
+(2 passes × strips 0..3): 8 witness lines, 8 surface histograms (seq 277, 279, …, 291), 7 parseable
+`b587` band lines — the 8th (seq 290..292) was garbled on the wire by an interleaved
+`USER_FATAL_ABORT: pid=349[logd]` record (the console is not atomic), so its band line did not parse.
+Its own surface histogram at seq 291 is intact and is the 8th reading below.
+
+**Measured (every draw: 1 distinct dword in 1024 changed, bbox exactly the strip's 16 columns):**
+
+| draw | strip | texel (pred) | measured | bbox |
+|---|---|---|---|---|
+| 1 | 0 | (300,2042) `0xa5a5a5a5` | `0xa5a5a5a5` ✓ | c0–15 |
+| 2 | 1 | (600,512) `0xc3c3c3c3` | `0xc3c3c3c3` ✓ | c16–31 |
+| 3 | 2 | (0,512) `0xd8d8d8d8` | `0xc3c3c3c3` ✗ | c32–47 |
+| 4 | 3 | (300,1477) `0x5a5a5a5a` | `0xc3c3c3c3` ✗ | c48–63 |
+| 5 | 0 | (300,2042) `0xa5a5a5a5` | `0xa5a5a5a5` ✓ | c0–15 |
+| 6 | 1 | (600,512) `0xc3c3c3c3` | `0xc3c3c3c3` ✓ | c16–31 |
+| 7 | 2 | (0,512) `0xd8d8d8d8` | `0xc3c3c3c3` ✗ | c32–47 |
+| 8 | 3 | (300,1477) `0x5a5a5a5a` | `0xc3c3c3c3` ✗ | c48–63 |
+
+Strips 2 and 3 return `0xc3c3c3c3`, **strip 1's texel**, in both passes; strips 0 and 1 read their
+own texels, including the two texels that failed in b689 ((300,2042) and (600,512)). The scissor still
+places each strip exactly (bbox = 16*strip..16*strip+15), so the failure is not in the clip.
+
+**What this settles.** H1 (positional) and H2 (texel) predicted the same picture in b689 because its
+strip order equalled its texel order. Permuting the table separates them: **H1 holds** — the 3rd and
+4th draw of a pass reuse the 2nd draw's UV. The UV (`c0.xy`) write is not fresh for draws 3 and 4 of a
+pass; the fetch of the two previously-failing texels is fine (they succeed in strips 0 and 1).
+
+**Harness note (found by this capture, fixed before the verdict was accepted).** The pre-registered
+verdict first refused `invalid_pairing`: its pairing aligned the witness and band lists *at the end*,
+assuming a ramoops-style head cut, but this live capture's missing band line is at the **tail** (the
+garbled 8th line), so end-alignment shifted every pair by one. The fix pairs by the band size `WxH`
+(the one field both records carry): exactly one alignment (start or end) must agree; neither →
+`invalid_pairing`, both (ambiguous) → `invalid_pairing`. The classification criterion is unchanged.
+New fixtures: `tailgarbled` (8 witnesses, last band line garbled → `strip_permute_positional`),
+`tailgarbled_ramp` (→ `strip_ramp`), `ambigpair` (uniform sizes → `invalid_pairing`). Suite:
+34 fixtures, 24 distinct verdicts, PASS; `shiftedpair` (mid-list garble) still refuses.
+
+**Next question.** Why do draws 3 and 4 of a pass see draw 2's `c0.xy`? Candidate: the per-draw
+constant-buffer write (c0.xy / the UV constant) is not flushed or not re-pointed for the last two
+draws of a pass — the same freshness fault as docs/11 §7.106/§7.118. Check the UV write path per
+draw (whether c0.xy is written before every draw and whether the sampler/const state is re-emitted
+for draws 3 and 4), then build the boot that varies only that.
