@@ -400,8 +400,26 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b691 -- THE ECHO (docs/11 7.253). b690 showed strips 2 and 3 returned
+    # strip 1's texel while strips 0 and 1 returned their own, leaving two
+    # worlds: the constant block the FS read was UV[1]'s for draws 3 and 4
+    # (a stale constant block), or the block was fresh and the sampler read
+    # a stale texel. b691 runs fo13 (kIr3CopyConst, `mov r0 <- c0`) -- a
+    # program that samples NOTHING, so the colour IS the constant block the
+    # FS read. Same four strips, same scissor, same UV table as b690; the
+    # one variable is the fragment program.
+    #   cycle      ["fo13"] -- the echo.
+    #   copyconst  -- the ten dwords of kIr3CopyConst as the driver holds
+    #                 them; the witness prints the first two, and
+    #                 `verify-copyconst` checks this table against the
+    #                 driver's array.
+    "b691": dict(ident="b691 ECHO",
+                 cycle=["fo13"],
+                 copyconst=[0x00000000, 0x20244000, 0x00000001, 0x20244001,
+                            0x00000002, 0x20244002, 0x00000003, 0x20244003,
+                            0x00000000, 0x03000000]),
 }
-DEFAULT_BUILD = "b690"
+DEFAULT_BUILD = "b691"
 
 
 def build(tag=None):
@@ -561,6 +579,17 @@ def main(argv):
         return 1
     if cmd == "verify-samtex":
         return verify_samtex()
+    if cmd == "copyconst":
+        # b691: the two instruction dwords the echo witness must carry.
+        # Absent -> exit 1, so a verdict cannot read an absent expectation
+        # as a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "copyconst" in b:
+            print("0x%08x 0x%08x" % (b["copyconst"][0], b["copyconst"][1]))
+            return 0
+        return 1
+    if cmd == "verify-copyconst":
+        return verify_copyconst()
     if cmd == "disc":
         print(build(argv[2] if len(argv) > 2 else None)["disc"])
         return 0
@@ -1018,6 +1047,50 @@ def verify_samtex(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp"):
         bad += 1
     else:
         print("ok kIr3SamTex 10 dwords equal BUILDS['b686']['samtex']; "
+              "witness op 0x%08x 0x%08x" % (want[0], want[1]))
+    return 1 if bad else 0
+
+
+def verify_copyconst(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp"):
+    """b691 -- the echo program's words, checked against the driver.
+
+    Reads `static const uint32_t kIr3CopyConst[10]` out of the driver source
+    and compares it with BUILDS['b691']['copyconst'] -- the same shape
+    `verify_samtex` uses for the sampler. The b691 witness prints the first
+    two dwords, so this is what makes those two dwords a statement about
+    the image.
+    """
+    bad = 0
+    try:
+        s = open(src).read()
+    except OSError as exc:
+        print("!! cannot read %s: %s" % (src, exc))
+        return 2
+    at = s.find("static const uint32_t kIr3CopyConst[")
+    if at < 0:
+        print("!! no `static const uint32_t kIr3CopyConst[` in %s" % src)
+        return 2
+    body = s[at:s.find("};", at)]
+    got = []
+    for tok in body.replace(",", " ").split():
+        if tok.startswith("0x") and tok.endswith("U"):
+            got.append(int(tok[:-1], 16))
+    want = BUILDS.get("b691", {}).get("copyconst")
+    if want is None:
+        print("!! BUILDS['b691'] carries no copyconst table")
+        return 1
+    if got != want:
+        print("!! kIr3CopyConst MISMATCH")
+        for i in range(max(len(got), len(want))):
+            g = got[i] if i < len(got) else None
+            w = want[i] if i < len(want) else None
+            if g != w:
+                print("     dword %2d: source %s  table %s" % (
+                    i, "0x%08x" % g if g is not None else "-",
+                    "0x%08x" % w if w is not None else "-"))
+        bad += 1
+    else:
+        print("ok kIr3CopyConst 10 dwords equal BUILDS['b691']['copyconst']; "
               "witness op 0x%08x 0x%08x" % (want[0], want[1]))
     return 1 if bad else 0
 

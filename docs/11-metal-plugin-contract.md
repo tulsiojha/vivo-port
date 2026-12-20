@@ -18905,3 +18905,72 @@ constant-buffer write (c0.xy / the UV constant) is not flushed or not re-pointed
 draws of a pass — the same freshness fault as docs/11 §7.106/§7.118. Check the UV write path per
 draw (whether c0.xy is written before every draw and whether the sampler/const state is re-emitted
 for draws 3 and 4), then build the boot that varies only that.
+
+## §7.253 b691 — the echo: is the stale read in the constant block the FS read? (PREDICTION — written before any flash)
+
+**Question.** b690 (§7.252) placed its four scissored strips exactly and read back strips 0/1 their
+own texels (`0xa5a5a5a5`, `0xc3c3c3c3`) and strips 2/3 both `0xc3c3c3c3`, strip 1's texel, in both
+passes. Two worlds predict that: **stale block** (the c0 block the FS read for draws 3 and 4 of a pass
+was UV[1]'s — the `c0.xy` write did not reach the FS) and **stale fetch** (the block was the strip's
+own and the sampler/TP read the texel of an older coordinate). fo1 samples in both worlds, so b690
+cannot separate them. b691 reads the constant block itself.
+
+**Change (driver `OP2GPU8916.cpp`; one variable: the fragment program, fo1 -> fo13).** fo13 is
+`kIr3CopyConst` (`mov r0.{x,y,z,w}, c0.{x,y,z,w}`, instruction words `0x00000000 0x20244000 …
+0x00000000 0x03000000`; `tools/ir3.py copyconst b691` / `verify-copyconst` green). No fetch at all:
+the colour IS the c0 block the FS read. With `r0.x->B, r0.y->G, r0.z->R, r0.w->A` and the RB's
+round-to-nearest UNORM8 conversion (b387/b542: 0.25->0x40, 0.5->0x80, 0.75->0xbf, 1.0->0xff):
+
+```
+echo = 0xff000000 | round(c0.z*255)<<16 | round(c0.y*255)<<8 | round(c0.x*255)
+```
+
+`c0.xy` is the strip's UV (b690's table, unchanged), `c0.z = op2_b582_arm_const(128) = 0x3f010000`
+(0.50390625 -> 0x80). The four strips, the scissor (`scx = 16*strip`, `scw = 16`) and the UV write in
+`drawPrepare()` are b690's, byte for byte:
+
+| strip | cols | uv (u, v) | float (u, v) | echo pred |
+|---|---|---|---|---|
+| 0 | 0..15 | `0x3e77c157 0x3f6ccfc5` | 0.2419, 0.9250 | `0xff80ec3e` |
+| 1 | 16..31 | `0x3ef78c93 0x3e6dae60` | 0.4835, 0.2321 | `0xff803b7b` |
+| 2 | 32..47 | `0x39d310e7 0x3e6dae60` | 0.0004, 0.2321 | `0xff803b00` |
+| 3 | 48..63 | `0x3e77c157 0x3f2b4dea` | 0.2419, 0.6692 | `0xff80ab3e` |
+
+The static `kFsConst` block (0.25, 0.5, 0.75, 1.0) echoes `0xffbf8040`. All four strip predictions are
+distinct, none equals `0xffbf8040`, and none is the client's frame, so "its own block", "strip 1's
+block", "the static block" and "some other dword" are four different observations.
+
+**Witness and gates.** Per-draw witness `b691 ECHO band %ux%u prog %s op 0x%08x 0x%08x strip %u scx %u
+scw %u uv 0x%08x 0x%08x c0z 0x%08x pred 0x%08x` (identity folded in). `tools/b691-verdict.sh` refuses
+unless the witness names fo13 with the two copyconst words, a strip in 0..3, `scx = 16*strip`, `scw =
+16`, the strip's own UV words, and a `pred` that the script RECOMPUTES from the witness's own
+`c0z/v/u` (a typed prediction is not a prediction). Placement gate = b689/b690's: 1024 of 4096 changed,
+one distinct dword, bbox `r0-63 / c=16k..16k+15`; pairing by band size `WxH` (b690's repair). The
+control draw's echo is reported beside the band's (`CTL=own|strip1|kfsconst|other`) and changes no
+branch.
+
+**Prediction (before any flash).** Every strip draw lands in its own 16 columns with one distinct dword:
+
+- **`echo_ramp`** — all four strips equal their own echo in both passes. The constant block the FS read
+  was fresh for every strip: b690's stale texel is a STALE FETCH, not a stale block.
+- **`echo_stale_positional`** — strips 0 and 1 own; strips 2 and 3 both `0xff803b7b`, strip 1's block.
+  The block itself is stale for draws 3 and 4 — the `c0.xy` write does not reach the FS (the
+  §7.106/§7.118 freshness fault), and the texel follows from it.
+- **`echo_stale_prev`** — strips 0,1 own; strip 2 echoes strip 1's block and strip 3 echoes strip 2's
+  (`0xff803b00`): the block is ONE DRAW BEHIND for draws 3 and 4, a lag rather than a repeat of draw 2.
+- **`echo_kfsconst`** — every strip echoes `0xffbf8040`: the FS read the direct `kFsConst` load and the
+  per-strip indirect page never reached the shader in this boot.
+- **`echo_wrong`** — anything else; the verdict prints the measured per-strip values.
+
+A draw that paints all 4096 fragments is `echo_unclipped`; a box whose 1024 changed fragments are not
+in the strip's columns is `echo_bbox_shifted`; a strip never drawn is `partial_strip_incomplete`.
+
+**Harness.** `tools/b691-fixtures.py`: 37 fixtures, 25 distinct verdicts, 12 deliberate duplicates,
+`RESULT: PASS`. `tools/b691-run.sh`: tees its own stdout to `out/b691-run.log`; preflight refuses an
+image without the b691 identity string, the witness format string, `op2gt=1` or the bbox format, refuses
+any b678..b690 image hash (b690 pair `40f87fb6` `a6011b6e` added), and requires a fastboot device.
+
+**Limits.** If the pipe hangs on boot 2 (`gpu_band_refused` / `fences 0/4`) or the capture is cut short,
+the verdict refuses and the boot is re-run; neither is a reading. The echo path does not touch the
+client's surface or the markers, so the b690 marker writes are inert here. The control is reported,
+not classified.
