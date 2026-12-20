@@ -236,6 +236,17 @@ PROGS = [
     dict(name="fo12", index=12, marker=0xB0, cat=1, reads=[(1, 0), (3, 0), (1, 0)],
          why="b679 THE CAT1 PROBE: fo11's fields through mov.f32f32 instead of "
              "mul.f32"),
+    # b696 -- THE READ-ORDER PROBE.  fo11's three reads, same marker role,
+    # different SLOT ORDER: the r1.x read that writes R goes first, the r3.x
+    # read stays in the middle, and the r1.x read that writes B goes last.
+    # `reads` stays (B, G, R) -- what each channel reads -- and `order` says
+    # which channel each instruction slot writes.  `program()` builds the
+    # words in slot order, so the literals in kIr3DiscOrder are these rules'
+    # output and not a second copy of them.
+    dict(name="fo14", index=14, marker=0xC0, cat=2, reads=[(1, 0), (3, 0), (1, 0)],
+         order=[2, 1, 0],
+         why="b696 THE READ-ORDER PROBE: fo11's two r1.x reads in swapped "
+             "slots (R first, B last)"),
 ]
 
 CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
@@ -453,8 +464,36 @@ BUILDS = {
                  samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
                          0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
                          0x00000000, 0x00000000]),
+    # b695 -- THE REGISTER FOOTPRINT (docs/11 7.262). b684 measured every scan
+    # slot flat with HLSQ_CONTROL_1's FRAGCOORD destination at r1.x. Every bind
+    # since b343 told the SP FULLREGFOOTPRINT 1 while fd3 derives
+    # HALFREGFOOTPRINT(max_half_reg + 1) / FULLREGFOOTPRINT(max_reg + 1) from
+    # the program. b695 writes fd3's values (VS 2, FS 4) and runs b684's exact
+    # stream: same cycle, same hlsq1/clip/hlsq3, same geometry and viewport.
+    # fo7/fo8 read r4..r9, outside a 4-register footprint: they run unchanged
+    # and are NOT judged.
+    #   fsfp 4, vsfp 2 -- the two FULLREGFOOTPRINT values the witness prints
+    #                     and `verify-fp` checks against the driver macros.
+    "b695": dict(ident="b695 FOOTPRINT",
+                 cycle=["fo6", "fo7", "fo8", "fo11"], disc="fo11",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
+    # b696 -- THE READ-ORDER PROBE + PER-ROW HISTOGRAM (docs/11 7.264).
+    # b695 measured fo11's minority as B (slot 0, r1.x) at the rail and R
+    # (slot 2, r1.x) at 0x40.  fo14 swaps the two r1.x reads' slots (R first,
+    # B last): the rail follows the slot -> R rails; the channel -> B rails.
+    # Same clip/hlsq3/hlsq1 and the same footprint (VS 2, FS 4) as b695; the
+    # one variable is the program in fo11's cycle slot.
+    "b696": dict(ident="b696 ORDER",
+                 cycle=["fo6", "fo7", "fo8", "fo14"], disc="fo14",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b694"
+DEFAULT_BUILD = "b696"
 
 
 def build(tag=None):
@@ -479,10 +518,17 @@ def program(p):
     """The ten dwords of one program, from its `reads` triple and category."""
     b, g, r = p["reads"]
     cat = p.get("cat", 2)
+    # b696: `order` is the destination component each SLOT writes, in slot
+    # order.  Default [0,1,2] is the B,G,R order every program before fo14
+    # used; fo14 writes R,G,B.  `reads` is always (B, G, R).
+    order = p.get("order", [0, 1, 2])
+    if sorted(order) != [0, 1, 2]:
+        raise ValueError("order %r is not a permutation of B,G,R" % (order,))
+    src = {0: b, 1: g, 2: r}
     out = []
-    out += list(read_instr(cat, 0, b[0], b[1]))
-    out += list(read_instr(cat, 1, g[0], g[1]))
-    out += list(read_instr(cat, 2, r[0], r[1]))
+    for comp in order:
+        reg, scomp = src[comp]
+        out += list(read_instr(cat, comp, reg, scomp))
     out += list(mov_imm(0, 3, p.get("alpha_imm", p["marker"] / 255.0)))
     out += list(END)
     return out
@@ -603,6 +649,17 @@ def main(argv):
         return 1
     if cmd == "verify-ij":
         return verify_ij()
+    if cmd == "fp":
+        # b695: the two FULLREGFOOTPRINT values the build's witness must carry.
+        # Prints "fsfp vsfp"; absent -> exit 1, so a verdict cannot read an
+        # absent expectation as a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "fsfp" in b and "vsfp" in b:
+            print("%u %u" % (b["fsfp"], b["vsfp"]))
+            return 0
+        return 1
+    if cmd == "verify-fp":
+        return verify_fp()
     if cmd == "samtex":
         # b686: the two instruction dwords the sampler witness must carry.
         # Absent -> exit 1, so a verdict cannot read an absent expectation as
@@ -1040,6 +1097,104 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
         bad += 1
     else:
         print("ok BUILDS['b685'] clip/hlsq3/hlsq1 equal the driver's literals")
+
+    # b695 -- b684's stream entry for entry: same clip, same hlsq3, same hlsq1.
+    # The one variable (the register footprint) is checked by verify-fp.
+    b6 = BUILDS.get("b695", {})
+    if (b6.get("clip") != clip4 or b6.get("hlsq3") != h3e or
+            b6.get("hlsq1") != h1b):
+        print("!! BUILDS['b695'] does not carry b684's clip/hlsq3/hlsq1")
+        bad += 1
+    else:
+        print("ok BUILDS['b695'] clip/hlsq3/hlsq1 equal b684's (one variable: "
+              "the footprint)")
+    # b696 -- b695's stream entry for entry; the ONE variable is fo11 -> fo14
+    # in the cycle's fourth slot (docs/11 7.264).  A drift in clip/hlsq1/
+    # hlsq3/fp would make the witness check compare against the wrong image.
+    b7 = BUILDS.get("b696", {})
+    if (b7.get("clip") != b6.get("clip") or b7.get("hlsq3") != b6.get("hlsq3") or
+            b7.get("hlsq1") != b6.get("hlsq1") or b7.get("fsfp") != b6.get("fsfp") or
+            b7.get("vsfp") != b6.get("vsfp")):
+        print("!! BUILDS['b696'] does not carry b695's clip/hlsq3/hlsq1/fp")
+        bad += 1
+    else:
+        print("ok BUILDS['b696'] clip/hlsq3/hlsq1/fp equal b695's (one "
+              "variable: fo11 -> fo14)")
+    cyc7 = b7.get("cycle") or []
+    if (len(cyc7) != 4 or cyc7[3] != b7.get("disc") or "fo14" not in cyc7 or
+            "fo11" in cyc7):
+        print("!! BUILDS['b696'] cycle %s is not fo6/fo7/fo8/fo14 with disc "
+              "fo14" % " ".join(cyc7))
+        bad += 1
+    else:
+        print("ok BUILDS['b696'] cycle %s ends in its disc program fo14"
+              % " ".join(cyc7))
+    return 1 if bad else 0
+
+
+def verify_fp(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp"):
+    """b695 -- the register footprint macros and every ctrl0 site.
+
+    Reads A306_VS_FULLFOOTPRINT / A306_FS_FULLFOOTPRINT out of the driver,
+    checks them against BUILDS['b695'] (vsfp 2, fsfp 4 -- fd3's
+    FULLREGFOOTPRINT(max_reg + 1): the VS reads r0..r1, fo6/fo11 r0..r3),
+    and checks that the old literal `(1U << 10)` is no longer a ctrl0
+    footprint anywhere: every SP_VS/FS_CTRL_REG0 construction uses one of
+    the two macros. HALFREGFOOTPRINT (bits 4:9) stays 1 at every site.
+    """
+    bad = 0
+    try:
+        s = open(src).read()
+    except OSError as exc:
+        print("!! cannot read %s: %s" % (src, exc))
+        return 2
+
+    def define(name):
+        m = re.search(r"^#define\s+%s\s+(.+?)\s*$" % re.escape(name), s, re.M)
+        if not m:
+            return None
+        try:
+            return int(eval(m.group(1).replace("U", ""), {"__builtins__": {}}))
+        except Exception:
+            return None
+
+    vsfp = define("A306_VS_FULLFOOTPRINT")
+    fsfp = define("A306_FS_FULLFOOTPRINT")
+    b = BUILDS.get("b695", {})
+    if vsfp is None or fsfp is None:
+        print("!! cannot read the footprint macros from %s" % src)
+        return 1
+    if b.get("vsfp") != vsfp or b.get("fsfp") != fsfp:
+        print("!! BUILDS['b695'] vsfp/fsfp %s/%s != driver %s/%s"
+              % (b.get("vsfp"), b.get("fsfp"), vsfp, fsfp))
+        bad += 1
+    else:
+        print("ok BUILDS['b695'] vsfp %d fsfp %d equal the driver's macros"
+              % (vsfp, fsfp))
+    if vsfp != 2 or fsfp != 4:
+        print("!! footprint values %d/%d are not fd3's 2/4 (VS reads r1, "
+              "fo6/fo11 read r0..r3)" % (vsfp, fsfp))
+        bad += 1
+    nvs = s.count("(A306_VS_FULLFOOTPRINT << 10)")
+    nfs = s.count("(A306_FS_FULLFOOTPRINT << 10)")
+    if nvs < 3 or nfs < 3:
+        print("!! only %d VS and %d FS ctrl0 sites use the footprint macros "
+              "(want >= 3 each)" % (nvs, nfs))
+        bad += 1
+    else:
+        print("ok %d VS and %d FS ctrl0 sites carry the footprint macros"
+              % (nvs, nfs))
+    # the old literal `(1U << 10)` must not survive inside any ctrl0 word:
+    # the only legal uses in the file are unrelated flags (bit 10 elsewhere).
+    stale = [i + 1 for i, ln in enumerate(s.splitlines())
+             if "(1U << 10)" in ln and "FOOTPRINT" not in ln
+             and "OP2_GPU_FLAG_DRAW" not in ln
+             and "A306_RB_MSAA_ONCE" not in ln]
+    if stale:
+        print("!! stale `(1U << 10)` at lines %s" % stale)
+        bad += 1
+    else:
+        print("ok no stale FULLREGFOOTPRINT=1 literal remains")
     return 1 if bad else 0
 
 
@@ -1143,7 +1298,7 @@ def check(path):
         # the array name the driver uses for this program
         name = {"fo6": "kIr3RegScanA", "fo7": "kIr3Scan456",
                 "fo8": "kIr3Scan789", "fo11": "kIr3Disc",
-                "fo12": "kIr3Cat1"}[p["name"]]
+                "fo12": "kIr3Cat1", "fo14": "kIr3DiscOrder"}[p["name"]]
         at = src.find("static const uint32_t %s[" % name)
         if at < 0:
             print("!! %-12s MISSING -- no `static const uint32_t %s[`" %

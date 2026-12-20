@@ -19347,3 +19347,331 @@ mispairing still refuses `invalid_pairing` / `invalid_subject_mismatch`. Result 
 constant delivery (rotate the block address) + UV selection + scissor + sampler reading each
 strip's own texel. Still open for a real wallpaper: a varying UV / ramp (ldlv wedges the SP since
 b605/b608) and real Metal shaders; plus the warm-boot band/arm state difference seen in boot 2.
+
+## §7.262 b695 — the register footprint: fd3 derives it from the program, this driver has always written 1 (PREDICTION — written before any flash)
+
+**Why this is the next question.** b694 closed the wallpaper ingredient set for a per-draw constant
+UV (`strip_ramp`): geometry + per-draw block delivery + UV selection + scissor + sampler reading each
+strip's own texel. What is still missing is a **per-fragment coordinate**. The record has three routes
+to it, all negative:
+
+- fo1 UV = `c0.xy` — constant by construction (b694);
+- fo4 FRAGCOORD (`HLSQ_CONTROL_1` destination r0.x or r1.x, clip ZCOORD/WCOORD, `COORD_MASK`, the IJ
+  pair) — every slot reads a constant (b673–b685);
+- VPC varying — the declaration wedges the pipe at the first declaring draw (b605–b631).
+
+**The untested field.** Every write of `SP_VS_CTRL_REG0` (0x22c4) and `SP_FS_CTRL_REG0` (0x22e0) in
+this driver sets
+
+```
+HALFREGFOOTPRINT (bits 4:9)   = 1
+FULLREGFOOTPRINT (bits 10:15) = 1
+```
+
+with the comment *"Footprints are 1 register because these shaders touch r0 only."* That comment is
+stale: `kIr3FetchVertex` **reads r1** (`mov r0.x, r1.x`); `kIr3SamTex` writes r1.x/r1.y;
+`kIr3FragCoordTex` writes r1; the band's scan programs read r1..r9. And fd3 does not hardcode the
+footprint — it derives both from the program's own register usage (`fd3_program.c`):
+
+```
+HALFREGFOOTPRINT(fsi->max_half_reg + 1)
+FULLREGFOOTPRINT(fsi->max_reg + 1)
+```
+
+The completeness audit in §7.174 listed "footprints" as **match**. It checked that the field is
+written, not that the value is the one fd3 derives from the program — the defect §7.175 named for
+`SP_SP_CTRL_REG` ("an audit of presence must be an audit of reachability"), one register over.
+`FULLREGFOOTPRINT` has had exactly one measured value (1) since b343.
+
+**The hypothesis.** The SP allocates a thread's register file from the footprint. With
+`FULLREGFOOTPRINT` 1 the thread owns r0 only; reads of r1..r3 are outside the allocation. That is one
+mechanism that explains the whole negative history of the coordinate probes at once:
+
+- every read of r1..r3 returns a constant that changes between draws and not between fragments
+  (0x00, 0x00, 0x40/0x80 — §7.226's "target centre" is a reading of whatever is physically there);
+- the FRAGCOORD destination r1.x (b684) is a register the thread was never allocated;
+- b678's "SRC1's regid is ignored" (fo11 reading r1, r3, r1 and getting B ≠ R) is what reads outside
+  the allocation look like.
+
+**The change, one field.** b695 is b684's stream — the fo6/fo7/fo8/fo11 cycle, `HLSQ_CONTROL_1` =
+0x02040100 (FRAGCOORD XY → r1.x), clip 0x018b0000, `HLSQ_CONTROL_3` 0x3f3f3f3f, the b676 viewport
+transform ON — with the footprints set to fd3's values for these two stages:
+
+| field | b684 | b695 | why |
+|---|---|---|---|
+| VS `FULLREGFOOTPRINT` | 1 | **2** | `kIr3FetchVertex` touches r0 and r1 |
+| FS `FULLREGFOOTPRINT` | 1 | **4** | fo6 and fo11 touch r0..r3 |
+| `HALFREGFOOTPRINT` (both) | 1 | 1 | no program uses a half (f16) register |
+
+fo7 (r4..r6) and fo8 (r7..r9) stay in the cycle unchanged and are **NOT judged**: 4 < 7 and 4 < 10,
+so their registers are still outside the footprint. The cycle order and the witness are b684's; only
+the footprint fields move. The witness line printed on every band draw carries the values:
+
+```
+b695 FOOTPRINT band WxH hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2
+```
+
+The footprint is written by the init bind (`SP_FS_CTRL_REG0` is not emitted in a drawing submission);
+the witness prints the same macro the bind writes, so the two cannot drift.
+
+**Prediction.**
+- **`pass_fragcoord_ramp`** — fo6's B slot (r1.x) becomes a **column ramp**: B = x/1242 over the
+  64-px window → x = 0..63 → 0..13, ~13 distinct values in a proper column band; fo11's B and R (both
+  r1.x) equal and ramping, G (r3.x) ramping. The coordinate arrives once the thread owns r1..r3.
+- `pass_fragcoord_flat_moved` — flat but a different dword from b684's (B=G=R=0x40): the footprint is
+  honoured by the allocator and something moved, but no coordinate arrives.
+- `pass_fragcoord_flat_b684` — flat and byte-identical to b684's dwords (0x40404040 / 0x60404040 /
+  0x70404040 / 0xa0404040): the footprint is not what limits register reads; the reads at r1..r3 were
+  real.
+- a witness with `fsfp != 4` or `vsfp != 2` → `invalid_footprint_not_carried` (refusal: the footprint
+  was not in the stream); no witness → `invalid_no_footprint_witness`.
+
+**What it cannot say.** kIr3FetchVertex has always read r1 with footprint 1 and the geometry has
+always been correct (the quad lands where it should), so the footprint does not gate *reads* in the
+VS. A null would still be informative: the field is inert for the FS too, or the allocation granule
+is already ≥ 4 registers.
+
+**Harness.** `tools/b695-verdict.sh` = b684's with the b695 witness prefix, the `fsfp`/`vsfp` fields
+and the `invalid_footprint_not_carried` gate; `tools/b695-fixtures.py`; `tools/b695-run.sh`;
+`tools/ir3.py` gains `b695` (ident "b695 FOOTPRINT", cycle fo6/fo7/fo8/fo11, clip 0x018b0000,
+hlsq3 0x3f3f3f3f, hlsq1 0x02040100, fp 4/2).
+
+---
+
+## §7.263 b695 RESULT — `partial_fragcoord_unplaced`: footprint 4 breaks the flat box into a 3-value scatter, and the first verdict that called it a ramp was wrong
+
+**Boot.** `out/b695-b1.img` `c2baec3d…`, `b2` `12fca911…` (the first pair, built with `mkimages.sh`'s
+default cmdline, lacked `op2gt=1` and was rebuilt before any flash), cmdline from
+`out/cmdline-good.txt`, caps 300/280/60/50. Cycle exit 0, `out/b695-cycle.log` 983,325 B, 20
+`b695 FOOTPRINT band` witness lines all `fsfp 4 vsfp 2` (hlsq1 0x02040100, clip 0x018b0000,
+hlsq3 0x3f3f3f3f), 8 band surface draws + 8 control draws, every one `fences 4/4`, geometry
+4096/4096. The `b695-run.sh` that was on disk was a stale copy of b685's (b685 images, b685 witness
+string, called b685-verdict) and was rewritten for b695 before the run.
+
+**The capture.** Every judged box is no longer flat. Three distinct dwords, not the predicted ~13:
+
+| prog | surface histogram (A = marker) | control (driver page) |
+|---|---|---|
+| fo6 (0x40) | `0x40404040` ×3840, `0x40404000` ×112, `0x404040ff` ×144 | `0x40404040` ×3808, `…00` ×126, `…ff` ×162 |
+| fo7 (0x60) | `0x60404040` ×3824, `0x60404000` ×119, `0x604040ff` ×153 | `0x60404040` ×3808, `…00` ×126, `…ff` ×162 |
+| fo8 (0x70) | `0x70404040` ×3840, `0x70404000` ×112, `0x704040ff` ×144 | `0x70404040` ×3808, `…00` ×126, `…ff` ×162 |
+| fo11 (0xa0) | `0xa0404040` ×3824, `0xa0404000` ×119, `0xa04040ff` ×153 | `0xa0404040` ×3808, `…00` ×126, `…ff` ×162 |
+
+bboxes: fo6/fo8 minority `0x…ff` r0-63 c0-62 (144 fragments in a 4032-cell box), `0x…00` r0-63
+c0-63; fo7/fo11 `0x…ff` and `0x…00` both span r0-63 c0-63. The modal dword is b684's (0x40 =
+r1.x/1242 → r1.x ≈ 311.7); G and R stay 0x40 in every fragment. The two minorities are the rails
+(0x00 → r1.x < 2.4; 0xff → r1.x ≥ 1240). The split is reproducible per program across the two
+passes (fo6 = fo8, fo7 = fo11). The sweep's arm draws also carry a 0xff minority in this boot
+(seq 258/259: `0x40800000` ×3988/3952 + `0x408000ff` ×108/144; seq 260/261: ×3934/3943 + ×162/153):
+the footprint change is global.
+
+**The first verdict was a false positive, and why.** The verdict script returned
+`pass_fragcoord_ramp` ("3 of 5 joined boxes carry a second value inside a PROPER sub-rectangle").
+The pre-registered pass was *"a column ramp … ~13 distinct values in a proper column band; fo11's B
+and R (both r1.x) equal and ramping"*. Neither holds:
+
+- **A bounding box is not a band.** The classifier called any second value whose bbox did not span
+  the whole box "placed". `0x404040ff` ×144 has bbox r0-63 c0-62 — 144 fragments of 4032 cells
+  (3.6%), a scatter whose extremes stop one column short — and it was read as a column band.
+  Fixed: the minority value must FILL its bbox (`count == area`); otherwise `unplaced`.
+- **fo11 contradicts itself.** fo11 writes r1.x into B and into R with the identical word
+  (`0x10100004 0x40C00000` / `0x10100004 0x40C00002`). In the minority dwords `0xa04040ff` and
+  `0xa0404000` one channel is 0xff/0x00 and the other is 0x40 — the same register read twice in one
+  fragment disagrees. A per-fragment coordinate cannot do that.
+
+**The corrected verdict on the same capture** (no re-flash): `partial_fragcoord_unplaced`, exit 1 —
+5 of 5 joined boxes carry a second value that is not a filled rectangle. Fixtures: `rowband` made
+dense (256 in its 256-cell bbox), new fixture `railminority` reproducing the capture's own 3-value
+shape → 34 fixtures, 23 distinct verdicts, 12 deliberate duplicates, PASS.
+
+**What the capture says.** (1) `FULLREGFOOTPRINT` is not inert: b684 (footprint 1, same stream) was
+flat 4096; b695 (footprint 4) is 3-valued. (2) What moved is only r1.x, and only in ~3–4% of
+fragments, to the rails; no ramp, no per-column step. (3) The reading is not a consistent
+per-fragment register value (fo11's B ≠ R). Hypothesis, not established: with 4 registers the SP
+allocates r1..r3, r1.x receives the FRAGCOORD XY (HLSQ_CONTROL_1 0x02040100), the majority reads
+311.7 (the per-primitive "centre" value of §7.226), and a minority reads r1.x before/without that
+write and sees a rail value. What is NOT in doubt is that the footprint did not deliver a
+coordinate.
+
+**Next (b696).** The refusal names its own next measurement: a per-row histogram of the minority
+(which rows/columns the 0x00 and 0xff fragments occupy — a row/column/quad pattern separates a
+timing race from a position-dependent value), and the same program with the two r1.x reads in
+different instruction slots to see whether B and R disagree the same way. Nothing in b695 is
+re-runnable to answer either.
+
+---
+
+## §7.264 b696 PRE-REGISTERED — the read-order probe (fo14) and the per-row histogram of the minority
+
+**What b695 left.** `partial_fragcoord_unplaced`: every judged box was 3-valued — a modal
+dword (`0x40404040` / `0x60404040` / `0x70404040` / `0xa0404040`, B = G = R = 0x40 = r1.x/1242
+≈ 311.7) and two minority rails at B (`0x00` and `0xff`) of 112–162 fragments each, with
+bounding boxes spanning almost the whole box. fo11 wrote r1.x into B (slot 0) and R (slot 2)
+with the identical instruction word, yet in the minority B was at a rail and R was 0x40. The
+refusal named two measurements: **where** the minority sits (per-row/column), and whether the
+disagreement follows the **instruction slot** or the **channel**.
+
+**Two changes: one instrument (read-only) and one experimental variable.**
+
+1. **Instrument — the per-row histogram.** In `drawInto`, for every slot that is not the modal
+   one of a gated box (`hn > 1`, `box <= 64`), three lines keyed by the same sequence number:
+   - `… %s rows seq N slot 0x………… -- <64 × 2 hex digits>`: count of that slot's fragments per
+     row 0..63.
+   - `… %s cols seq N slot 0x………… -- <64 × 2 hex digits>`: count per column 0..63.
+   - `… %s par seq N slot 0x………… -- ee A eo B oe C oo D`: counts by (row mod 2, col mod 2).
+   Each line is < 200 characters (the console truncates at 255). Read-only: it changes what the
+   log says, not what the GPU does.
+
+2. **Variable — fo14 (`kIr3DiscOrder`) replaces fo11 in the cycle.** fo11's three reads with
+   their slots swapped so the r1.x read that writes R is FIRST and the r1.x read that writes B
+   is LAST:
+
+   | slot | fo11 (b695) | fo14 (b696) | words |
+   |---|---|---|---|
+   | 0 | B ← r1.x | **R ← r1.x** | `0x10100004 0x40C00002` |
+   | 1 | G ← r3.x | G ← r3.x | `0x1010000c 0x40C00001` |
+   | 2 | R ← r1.x | **B ← r1.x** | `0x10100004 0x40C00000` |
+   | 3 | A ← 0xa0 | A ← 0xc0 | `0x3f40c0c1 0x20444003` |
+   | 4 | end | end | `0x00000000 0x03000000` |
+
+   Marker `0xc0` is used by no other program. Everything else is b695's stream: cycle
+   `fo6/fo7/fo8/fo14` in the same four slots, `hlsq1 0x02040100` (XY 4 → r1.x), clip `0x018b0000`,
+   `hlsq3 0x3f3f3f3f`, `fsfp 4` / `vsfp 2`, same geometry and viewport. fo7/fo8 stay outside
+   the 4-register footprint and are **not judged**.
+
+   The `b674 BAND` line now decodes B/G/R by the instruction's **destination component** (the
+   low two bits of the high dword), not by slot order, so fo14's line reads
+   `B r1.x G r3.x R r1.x` and fo6..fo12 print exactly as before.
+
+**Witness and identity.** Every band draw prints
+`b696 ORDER band WxH prog <name> hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2`
+and the one-shot line begins `b696 ORDER --`. The verdict refuses
+`invalid_no_order_witness` / `invalid_order_not_carried` if the witness is absent or disagrees
+with `ir3.py ij/hlsq1/fp b696`.
+
+**Predictions, written before the flash.**
+
+- **Order (fo14).** Majority `0xc0404040` (band stream) or `0xc0800000` (the arm-128 sweep band
+  stream, where the registers read 0/0/623 as in b695). The minority is classified by which
+  channel rails relative to the majority:
+  - R at a rail, B = majority, G = majority → **`pass_order_slot`**: the rail follows the
+    instruction slot (the earlier read).
+  - B at a rail, R = majority, G = majority → **`pass_order_channel`**: the rail follows the
+    channel B regardless of slot.
+  - both B and R at rails → **`pass_order_both`**.
+  - no minority (flat `0xc0404040`) → **`pass_order_none`**.
+  **Predicted: `pass_order_slot`** — b695's fo11 had the rail on its slot-0 read and 0x40 on
+  its slot-2 read; moving the r1.x read that writes R to slot 0 should move the rail to R. Note
+  b679's fo11 (footprint 1, reordered cycle) had the opposite: B = 0x00 at slot 0 and R = 0xff
+  at slot 2 — the probe is built to separate those two readings.
+- **Reference (fo6).** Must reproduce b695: majority `0x40404040` (band) or `0x40800000`
+  (sweep), minority with **B** at a rail and G/R equal to the majority. Anything else →
+  `partial_reference_changed` (the boot moved more than the program).
+- **Shape (rows/cols/parity).** For each minority slot: `nzr`/`nzc` = rows/columns with a
+  non-zero count; a dimension is *concentrated* when `nz × 2 <= 64` and `max × 64 >= 2 × total`.
+  - both concentrated → **`shape_lattice`**
+  - rows only → **`shape_rowband`**
+  - columns only → **`shape_colband`**
+  - neither → **`shape_uniform`** (a scatter)
+  All judged minority slots must give the same class, else `partial_shape_mixed`.
+  **Predicted: `shape_lattice`** — b695's minority counts are exact multiples of 16 with an
+  exact 9:7 split (`144:112`, `153:119`, `162:126`), which a uniform scatter does not produce.
+- **Verdict token.** `pass_order_<order>_shape_<shape>` (e.g. `pass_order_slot_shape_lattice`);
+  the first line of the capture the verdict reads is the last build identity in
+  `tools/ir3.py builds`.
+
+**Refusals.** `invalid_no_rowhist` (a judged box has a minority slot but no rows/cols/par line),
+`invalid_rowhist_mismatch` (row/col/parity sums differ from the slot's histogram count),
+`partial_order_unexpected` (a fo14 minority is not rail-shaped or its majority is neither known
+state), `partial_order_inconsistent` (fo14 boxes disagree), `partial_reference_changed`,
+`partial_shape_mixed`, plus b695's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains `fo14` (`order [2,1,0]`, marker `0xc0`) and build `b696`;
+`tools/b696-verdict.sh`; `tools/b696-fixtures.py`; `tools/b696-run.sh`. `ir3.py check` verifies
+the ten dwords of `kIr3DiscOrder` against the rules and that marker `0xc0` is in
+`kOp2DiagMarkers` (6 of 6).
+
+---
+
+## §7.265 b696 RESULT — `pass_order_channel_shape_uniform`: the rail follows the B output channel, and the minority is a height-determined quad set, not a scatter
+
+**Boot.** `out/b696-b1.img` `03cc3eb2…`, `b2` `dc0a5b4e…`, built with `mkimages.sh` and the
+`op2gt=1` cmdline from `out/cmdline-good.txt` (caps 300/280/60/50). Strings preflight: identity
+`b696 ORDER -- the` (1), witness format (1), `rows seq %u slot 0x%08x -- %s` (1), `op2gt=1` (1),
+bbox format (1). Cycle exit 0, `out/b696-cycle.log` 996,761 B (9,831 lines, sha256 `7029f0c6…`),
+`=== captured 996761 bytes` on the runner's tee (`out/b696-run.log`), not in the cycle log. 19
+`b696 ORDER band` witness lines, all `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000
+hlsq3 0x3f3f3f3f fsfp 4 vsfp 2`; 1022 `fences 4/4`; every band draw `landed 4 changed 4096/4096`.
+
+**The capture.** Boot 1's ramoops ring (lines 8..2907, `PREVIOUS RAMOOPS`) holds the main band
+stream: 2 cycles of fo6/fo7/fo8/fo14 on tgt `0x97912000`, seq 276..284 and 284..292, every draw
+4096/4096. Boot 2's live console holds controls seq 1/3 and the arm-128 sweep band at seq 258..262
+on tgt `0x95a64000`: fo6 (1242x512) `0x40800000`×3952 + `0x408000ff`×144, fo7 (1242x256)
+`0x60800000`×3943 + `0x608000ff`×153, then the client quad at seq 263. The band height is fixed by
+the cycle slot: fo6/fo8 run 1242x512, fo7/fo14 run 1242x256.
+
+| prog | band | surface histogram (A = marker) | control (driver page) |
+|---|---|---|---|
+| fo6 (0x40) | 1242x512 | `0x40404040`×3840, `0x40404000`×112, `0x404040ff`×144 | `0x40404040`×3808, `…00`×126, `…ff`×162 |
+| fo7 (0x60) | 1242x256 | `0x60404040`×3824, `0x60404000`×119, `0x604040ff`×153 | `0x60404040`×3808, `…00`×126, `…ff`×162 |
+| fo8 (0x70) | 1242x512 | `0x70404040`×3840, `0x70404000`×112, `0x704040ff`×144 | `0x70404040`×3808, `…00`×126, `…ff`×162 |
+| fo14 (0xc0) | 1242x256 | `0xc0404040`×3824, `0xc0404000`×119, `0xc04040ff`×153 | `0xc0404040`×3808, `…00`×126, `…ff`×162 |
+
+fo6 reproduced b695 exactly (0x40404040, 112/144) → the reference held; fo7/fo8 too. fo14 carries
+fo7's box (119/153) under marker `0xc0`: majority `0xc0404040` (B = G = R = 0x40), minorities
+`0xc0404000` and `0xc04040ff` — **B at the rail, R = G = 0x40**.
+
+**Verdict: `pass_order_channel_shape_uniform`** (exit 0). Both predictions were wrong, and the
+measurement says which half of the pre-registration was the lever:
+
+- **Order — `channel`, not `slot`.** fo14 writes R ← r1.x at slot 0 and B ← r1.x at slot 2; fo11
+  (b695) wrote B ← r1.x at slot 0 and R ← r1.x at slot 2. In both the minority has B at the rail
+  and R at 0x40. Swapping the two r1.x reads' instruction slots did NOT move the rail: it follows
+  the **B output channel (r0.x)**, not the slot. It is not the source register either: fo7's B
+  slot reads r4.x and fo8's reads r7.x and their minorities are also B-only, and in fo14 the two
+  r1.x reads disagree with each other in the same fragment (B = rail, R = 0x40). The disagreement
+  is in what the B output of those fragments receives.
+- **Shape — `uniform` by the pre-registered rule, but the map is a structured quad set, not a
+  scatter.** The classifier said uniform because `nz = 56 > 32` rows (and 35..52 columns) are
+  occupied, so neither dimension is "concentrated". The maps say otherwise:
+  - 18 minority slots produce only **4 distinct maps**. The map is fixed by the **band height**
+    (and the slot's count), not by the program: the 1242x512 draws (fo6, fo8 and the sweep's fo6)
+    share the 112- and 144-maps; the 1242x256 draws (fo7, fo14 and the sweep's fo7) share the
+    119- and 153-maps. The sweep's fo6 at seq 259 carries the byte-identical 144-map of the main
+    stream's fo6 at seq 277, in the other ring session. The control draws' maps (126/162) are
+    likewise identical for all four programs.
+  - The row marginals are 4-periodic. For the 144-map: rows 0..31 = `[2,1,3,3]`×8, rows 32..35 =
+    0, rows 36..47 = `[2,1,3,3, 4,2,6,6, 2,1,3,3]`, rows 48..51 = 0, rows 52..63 = `[3,3,2,1,
+    6,6,4,2, 3,3,2,1]`. The 112-map has the same zero rows with `[2,3,1,1]`.
+  - Parity counts `(ee, eo, oe, oo)` are `16/48, 32, 32, 32` for 112/144 and `17/51, 34, 34, 34`
+    for 119/153. The two rails' sets differ only in the ee class, by exactly 32 (resp. 34); their
+    union has **equal parity counts** — 64 each (256 fragments = 64 quads) for the 512 band and 68
+    each (272 = 68 quads) for the 256 band. The 0x00 : 0xff split is 7:9 everywhere (112:144,
+    119:153); the control box follows the same rule with K = 18 (126:162 = 7:9, 288 = 72 quads,
+    its differing class is oe). So the minority is a fixed set of 2x2 quads in the 64x64 box whose
+    size is set by the geometry, with a fixed 7:9 rail split. A timing race would not reproduce
+    byte-identical maps across programs, boots and ring sessions.
+
+**What is established.** (1) The rail is a property of the **B output (r0.x)** in a fixed set of
+fragments; it is not the instruction slot, not the source register, not the marker, not the
+program. (2) The fragment set is a function of the **draw geometry** (the band height), identical
+across programs and across boots. (3) G and R always land at the majority and A always carries the
+marker, so the program executed in every fragment; only r0.x is off in those quads.
+**Not established: the mechanism.** Hypothesis: in those quads the SP's r0.x write does not reach
+the RB (or is overwritten), while r0.y, r0.z, r0.w do; why the set scales with the band height is
+open.
+
+**Harness.** `tools/b696-fixtures.py`: 45 fixtures, 31 distinct verdicts, 14 deliberate
+duplicates, PASS. The suite caught two defects in `tools/b696-verdict.sh` before the boot: (1) the
+rows/cols/par slot key was captured without its `0x` prefix while `box_values` yields `0x%08x`, so
+every map lookup would have missed and every capture been refused `invalid_no_rowhist`; (2) the
+witness names the program as `kOp2FsProgs[].name` (`ca_uber_fragment_lp0_cp0_fo14`) while the
+cycle holds short names (`fo14`), so the cycle check would have refused every real capture as
+`invalid_order_not_carried`. Both fixed and exercised by fixtures. `ir3.py verify-ij` now also
+checks `BUILDS['b696']` carries b695's clip/hlsq3/hlsq1/fp and ends its cycle in fo14.
+
+**Next (b697).** The open question this boot names is the mechanism: (a) a program whose B slot
+writes a constant (`mov imm`) instead of a register read — if the rail still appears in the same
+quads, r0.x is overridden after the shader; (b) a band height between 256 and 512 (or another
+geometry) to see whether the quad count tracks the height; (c) a program that writes no r0.x at
+all, to see whether those quads keep the prefill instead of the rail.
