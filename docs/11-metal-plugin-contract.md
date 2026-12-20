@@ -18974,3 +18974,60 @@ any b678..b690 image hash (b690 pair `40f87fb6` `a6011b6e` added), and requires 
 the verdict refuses and the boot is re-run; neither is a reading. The echo path does not touch the
 client's surface or the markers, so the b690 marker writes are inert here. The control is reported,
 not classified.
+
+## §7.254 b691 RESULT: `echo_stale_positional` — the stale read is in the CONSTANT BLOCK the FS read
+
+**Capture.** `out/b691-cycle.log`, 991,641 bytes, one SESSION at 15:42:51, 90 s, `cycle exit=0`.
+Boot 1 (b1 `187873d5…`) reached its 300 s cap and returned to fastboot; boot 2 (b2 `25ab6be7…`) flashed
+in 0.6 s and was captured live. The capture carries **two boots' band draws**:
+
+- the `===== PREVIOUS RAMOOPS =====` block from boot 1 (lines 7..4702): 8 band draws, 2 complete passes
+  of strips 0..3, surface `0x95a66000`, seq 276..292;
+- boot 2's live console: 2 band draws (strips 0 and 1, surface `0x95a69000`, seq 258..262) before the
+  90 s window closed.
+
+10 witnesses, 10 `b587` band lines (all parsed, none garbled), 10 surface histograms at the band seqs,
+140 `control: fences 4/4`, 0 `REFUSED by drawSurface`.
+
+**Measured (every draw: landed 4, 1 distinct dword in 1024 changed, bbox exactly its strip's columns):**
+
+| boot | seq | strip | uv (u, v) | pred | measured | bbox | |
+|---|---|---|---|---|---|---|---|
+| 1 | 277 | 0 | `0x3e77c157 0x3f6ccfc5` | `0xff80ec3e` | `0xff80ec3e` | c0–15 | ✓ |
+| 1 | 279 | 1 | `0x3ef78c93 0x3e6dae60` | `0xff803b7b` | `0xff803b7b` | c16–31 | ✓ |
+| 1 | 281 | 2 | `0x39d310e7 0x3e6dae60` | `0xff803b00` | `0xff803b7b` | c32–47 | ✗ |
+| 1 | 283 | 3 | `0x3e77c157 0x3f2b4dea` | `0xff80ab3e` | `0xff803b7b` | c48–63 | ✗ |
+| 1 | 285 | 0 | same | `0xff80ec3e` | `0xff80ec3e` | c0–15 | ✓ |
+| 1 | 287 | 1 | same | `0xff803b7b` | `0xff803b7b` | c16–31 | ✓ |
+| 1 | 289 | 2 | same | `0xff803b00` | `0xff803b7b` | c32–47 | ✗ |
+| 1 | 291 | 3 | same | `0xff80ab3e` | `0xff803b7b` | c48–63 | ✗ |
+| 2 | 259 | 0 | same | `0xff80ec3e` | `0xff80ec3e` | c0–15 | ✓ |
+| 2 | 261 | 1 | same | `0xff803b7b` | `0xff803b7b` | c16–31 | ✓ |
+
+Strips 2 and 3 — draws 3 and 4 of each pass — echo **`0xff803b7b`, strip 1's constant block**, in both
+passes of boot 1; strips 0 and 1 echo their own blocks in every pass of both boots.
+
+**What this settles.** The stale read b690 measured is a **stale constant block**, not a stale fetch:
+for draws 3 and 4 of a pass the FS read the c0 block of draw 2 (UV[1] = `0x3ef78c93 0x3e6dae60`), so
+the sampler in b690 was asked for strip 1's texel and returned it. The `c0.xy` write that
+`drawPrepare()` makes for draws 3 and 4 does not reach the FS. The echo itself is confirmed as a
+readout: strips 0 and 1 return their predicted dwords byte for byte (`0xff80ec3e`, `0xff803b7b`), which
+pins `r0.x->B, r0.y->G, r0.z->R, r0.w->A` and the round-to-nearest UNORM8 conversion at four independent
+bytes (`0.2419->0x3e`, `0.9250->0xec`, `0.4835->0x7b`, `0.2321->0x3b`, c0.z `0.5039->0x80`, A `0xff`).
+
+**Control (reported, changes no branch).** 9 of the 10 controls echo `0xff803b7b` (strip 1's block);
+the exception is boot 2's first control (seq 258), which echoed its own strip-0 block `0xff80ec3e`.
+Boot 1's first control in the ring (seq 276) already echoes strip 1's block — boot 1's ring begins
+mid-loop. This is b690's control shape (strip 1's texel) in the block. The capture also holds 120
+full-box (4096 changed) control histograms echoing `0xff800000` and 8 echoing `0xff800332` — other
+`drawSurface()` calls (no witness, c0.xy = 0), outside the band's measurement.
+
+**Next question.** Why does the `c0.xy` write of draws 3 and 4 of a pass not reach the FS? The witness
+shows the driver's strip index does advance (strip 2 and 3 witnesses carry their own UV), so the
+question is where the write or its delivery is lost between `drawPrepare()` and the FS. Candidates:
+(a) the CPU-side page itself — `gOP2ConstVirt` still holds UV[1] when draws 3/4 are submitted (the
+write is skipped, ordered after the load, or to the wrong offset); (b) the write is right on the CPU
+but the per-draw indirect const load (`CP_LOAD_STATE`) for draws 3/4 reads a cached/stale copy, or the
+three loads of a pass collapse to draw 2's. The next boot prints the page's c0.xy **at submission time,
+from the CPU** beside the echo witness: CPU page == UV[2]/UV[3] while the echo says UV[1] ⇒ delivery;
+CPU page == UV[1] ⇒ the write.
