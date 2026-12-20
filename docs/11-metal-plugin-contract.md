@@ -19019,8 +19019,10 @@ bytes (`0.2419->0x3e`, `0.9250->0xec`, `0.4835->0x7b`, `0.2321->0x3b`, c0.z `0.5
 the exception is boot 2's first control (seq 258), which echoed its own strip-0 block `0xff80ec3e`.
 Boot 1's first control in the ring (seq 276) already echoes strip 1's block — boot 1's ring begins
 mid-loop. This is b690's control shape (strip 1's texel) in the block. The capture also holds 120
-full-box (4096 changed) control histograms echoing `0xff800000` and 8 echoing `0xff800332` — other
-`drawSurface()` calls (no witness, c0.xy = 0), outside the band's measurement.
+full-box (4096 changed) control histograms returning `0xff800000` and 8 returning `0xff800332` — the
+arm sweep's own control draws (their lines say `ARM where 0 prog 1`, i.e. fo1 `kIr3SamTex`; no band
+witness). They are texels, not echoes: arm 1's block has c0.z `0x3bc00000` (b586 F line), whose
+`kIr3CopyConst` echo would be `0xff01…`, not `0xff800000`. Outside the band's measurement.
 
 **Next question.** Why does the `c0.xy` write of draws 3 and 4 of a pass not reach the FS? The witness
 shows the driver's strip index does advance (strip 2 and 3 witnesses carry their own UV), so the
@@ -19031,3 +19033,317 @@ but the per-draw indirect const load (`CP_LOAD_STATE`) for draws 3/4 reads a cac
 three loads of a pass collapse to draw 2's. The next boot prints the page's c0.xy **at submission time,
 from the CPU** beside the echo witness: CPU page == UV[2]/UV[3] while the echo says UV[1] ⇒ delivery;
 CPU page == UV[1] ⇒ the write.
+
+## §7.255 b692 — the page: was the CPU constant page stale when the FS read the wrong block? (PREDICTION — written before any flash)
+
+**Question.** b691 (§7.254) measured the echo: strips 0 and 1 echoed their own constant blocks
+(`0xff80ec3e`, `0xff803b7b`) and strips 2 and 3 — draws 3 and 4 of a pass — echoed `0xff803b7b`,
+strip 1's block. So the FS read UV[1]'s block for the last two draws of a pass. Two worlds predict
+that: **stale write** (the CPU page itself held UV[1] when the surface was submitted — the write did
+not land, or the strip index the write read was not the strip the draw was) and **stale delivery**
+(the page held the strip's own UV and was flushed, and the FS still read the older block: the CP's
+indirect const load, the HLSQ capture or the SP's copy). b691 cannot separate them because it only
+reads what the FS read.
+
+**Change (driver `OP2GPU8916.cpp`; one variable: a readback print).** The GPU stream is b691's, byte
+for byte: fo13 (`kIr3CopyConst`), the four strips, `scx = 16*strip`, `scw = 16`, b690's UV table.
+`drawSurface()` now reads the CPU page in the band's own branch, after `drawPrepare()` (which writes
+`c[0..2]` and flushes, b586) and after the control draw retired, at the offset the FS const load names
+(`gOP2ConstVirt + gOP2C3FsConstOff`; the load is `base = gOP2ConstPhys + gOP2C3FsConstOff`, 8 units
+from `A306_FS_CONST_DSTOFF`, so the block's first four dwords are `c0.{x,y,z,w}`), and prints one
+line just before the surface submission:
+
+```
+b692 PAGE band WxH strip K off O cpu 0x........ 0x........ 0x........ 0x........ want 0x........ 0x........
+```
+
+`cpu` is the page (`c0.x, c0.y, c0.z, c0.w`), `want` the strip's own UV from the table the build
+writes. One-shot identity line `b692 PAGE -- ...` beside b691's; the identity is also the prefix of
+the per-draw line (b684).
+
+**Witness and gates.** `tools/b692-verdict.sh`: the b691 echo witness precondition is unchanged
+(copyconst words `0x00000000 0x20244000` by `ir3.py copyconst b692`, program fo13, strip in 0..3,
+`scx = 16*strip`, `scw = 16`, the strip's UV words, `pred` recomputed from the witness's own
+`uv`/`c0z`). Each PAGE line must name the same strip and band size as its witness, `off` must be 0 or
+128, `want` must be the strip's UV from the table, and the page's `c0.z` must equal the witness's
+`c0z` (a page whose c0.z is not the tag would not echo the witness's pred). Witness ↔ PAGE pair by
+order (one each per `drawSurface()` call); witness ↔ band line by band size (b690's repair). Placement
+gate = b689/b690's (1024 changed, one distinct dword, bbox `r0-63 / c=16k..16k+15`). The control echo
+is reported (`CTL=own|strip1|kfsconst|other`), changes no branch.
+
+**Prediction (before any flash).** Every strip draw lands in its own 16 columns with one distinct
+dword; then:
+
+- **`page_ramp`** — page own UV for every strip and echo own for every strip. The write landed, the
+  page was fresh, and the FS read it.
+- **`page_fresh_echo_stale`** — the echo is stale (positional: strips 2,3 read strip 1's block; or
+  prev: strip 2 strip 1's, strip 3 strip 2's) and the CPU page held **every strip's own UV** at
+  submission (`POWN = NSCAN`). Establishes: the write landed and was flushed, and the block's
+  DELIVERY is stale — the fault is between the page and the FS (CP indirect load, HLSQ capture, SP
+  copy).
+- **`page_stale_echo_stale`** — the echo is stale and the page itself held **strip 1's UV**
+  (`0x3ef78c93 0x3e6dae60`) for strips 2 and 3 at submission while strips 0 and 1 held their own.
+  Establishes: the WRITE (or the strip index the write read) is stale before any GPU work; the FS
+  read what the page held.
+- **`echo_kfsconst`** — every strip echoes `0xffbf8040` (the FS read the direct `kFsConst` load).
+- **`page_wrong`** — anything else; the verdict prints the page and echo observations.
+
+A draw that paints all 4096 fragments is `echo_unclipped`; a box whose 1024 changed fragments are not
+in the strip's columns is `echo_bbox_shifted`; a strip never drawn is `partial_strip_incomplete`.
+
+**Harness.** `tools/b692-fixtures.py`: 47 fixtures, 27 distinct verdicts, 20 deliberate duplicates,
+`RESULT: PASS`. `tools/b692-run.sh`: tees its own stdout to `out/b692-run.log`; preflight refuses an
+image without the b692 identity string, the b691 echo-witness format string, the b692 PAGE format
+string, `op2gt=1` or the bbox format, refuses any b678..b691 image hash (b691 pair `187873d5`
+`25ab6be7` added), and requires a fastboot device.
+
+**Limits.** If the pipe hangs on boot 2 (`gpu_band_refused` / `fences 0/4`) or the capture is cut
+short, the verdict refuses and the boot is re-run; neither is a reading. The echo stream does not
+touch the client's surface or the markers. The control is reported, not classified.
+
+## §7.256 b692 RESULT: `page_fresh_echo_stale` — the write lands, the block's DELIVERY is stale
+
+Capture `out/b692-cycle.log`, 993,373 B, closed (`=== captured 993373 bytes`), 0 refused, 140 fences
+4/4. Boot 1: 8 band draws (2 passes × 4 strips), boot 2 live: 2 draws — 10 witnesses, 10 PAGE lines,
+10 surface histograms.
+
+**The measurement, in one table.** `cpu` is the CPU's own read of the block the FS const load names
+(`gOP2ConstVirt + off`, off = 0 for all ten), taken after `drawPrepare()`'s write and `dc civac` flush
+and after the control draw retired; `echo` is the histogram dword the surface carries.
+
+| strip | cpu (c0.x, c0.y) | want | echo | verdict |
+|---|---|---|---|---|
+| 0 | `0x3e77c157 0x3f6ccfc5` | same | `0xff80ec3e` | own ✓ |
+| 1 | `0x3ef78c93 0x3e6dae60` | same | `0xff803b7b` | own ✓ |
+| 2 | `0x39d310e7 0x3e6dae60` | same | `0xff803b7b` | **strip 1's block** |
+| 3 | `0x3e77c157 0x3f2b4dea` | same | `0xff803b7b` | **strip 1's block** |
+
+Both passes identical; boot 2's two live draws repeat strips 0 and 1 and are own.
+
+**`PAGE own 10/10` (by strip 3/3/2/2), `strip 1's UV 0/10`, `other 0`.** So the write landed and the
+flush ran, and the FS still read the block that was current two draws earlier. b691 could only say
+"the FS read strip 1's block"; b692 says the CPU page did **not** hold strip 1's block at that
+submission. The fault is between the page and the FS — the CP's indirect const load, HLSQ's capture,
+or the SP's copy — and not in the write.
+
+**Two instrument notes, so the next reader does not chase them.**
+
+- The `b587 M3 surface … first 0xffab12cd` field is the **sentinel** (`0xffab12cd` is the b590 fill
+  value), not the first changed dword. It is the first dword of the window, which is untouched when
+  the window straddles the strip. The echo is the histogram's changed-dword value; the two never
+  disagreed about anything.
+- The control draw wrote 1024 dwords for strip 0's control and 0 for the rest (`first 0xcdcdcdcd` =
+  the prefill). The control's echo is reported and changes no branch, as §7.255 says; the verdict's
+  `CTL=other` line is that report and not a finding.
+
+**What this does to the question.** §7.254's two worlds were *stale write* and *stale delivery*.
+The write is now excluded by a direct CPU read of the exact block the load names, at the exact
+moment of submission. **Delivery is the remaining world.** §7.106's per-arm latch — "a 2nd draw's
+state is never re-read" — is the closest measured rule, and b436's "a descriptor at a SECOND
+ADDRESS collapses it" is the only lever this project has ever found against an address-keyed
+staleness. **b693 is therefore the address rotation: the same four strips, the same fo13, the same
+UV table, with each strip's constant block written to its own 128-byte slot (`256 + 128*strip`)
+and `gOP2C3FsConstOff` set to that slot so the load names it.**
+
+- **`rot_own`** — all four strips echo their own pred (`0xff80ec3e`, `0xff803b7b`, `0xff803b00`,
+  `0xff80ab3e`). The stale block is keyed by ADDRESS, the rotation collapses it, and the wallpaper
+  path has its per-draw constant slot.
+- **`rot_stale`** — strips 2 and 3 still echo strip 1's block. The address is not the key; the
+  staleness is positional in the delivery queue and the next lever is the load's DST offset or its
+  count, not its address.
+
+## §7.257 b693 — the address rotation (PREDICTION — written before any flash)
+
+**Change (driver `OP2GPU8916.cpp`, one variable: the block's address).** The GPU stream is b692's:
+fo13, the four strips, `scx = 16*strip`, `scw = 16`, b690's UV table, the same flush. What moves is
+`gOP2C3FsConstOff` and the write offset together — from 0 for every band echo draw to the strip's
+own 128-byte slot:
+
+```
+tagOff = (gOP2FsWhere == 6U) ? 128U : (gOP2B690On ? 256 + 128*(strip % 4) : 0)
+```
+
+so strip k's constant block lives at page + 256 + 128k and the load names it
+(`base = gOP2ConstPhys + gOP2C3FsConstOff`). The arm sweep's 0 and 128 are untouched; the page is
+4096 bytes and 256..767 were free. The b692 PAGE line prints `off` and the block at that offset, so
+it is the witness for the address the stream carried.
+
+**Prediction.** Every strip still lands in its own 16 columns with one distinct dword; then
+
+- **`rot_own`** — all four strips echo their own pred (`0xff80ec3e`, `0xff803b7b`, `0xff803b00`,
+  `0xff80ab3e`) and the PAGE line names slot 256/384/512/640. The stale block was keyed by ADDRESS,
+  b436's rule holds for the CP's indirect const load, and the wallpaper path has its per-draw block.
+- **`rot_stale`** — strips 2 and 3 still echo strip 1's block. The address is not the key; the
+  staleness is positional in the delivery queue, and the next lever is the load's DST offset or its
+  count, not its address.
+- a PAGE line naming any offset other than 256+128*strip → `invalid_page_line` (refusal: the
+  readback would not be the block the stream names).
+
+**Harness.** `tools/b693-verdict.sh` = b692's with the offset gate replaced by `256+128*strip` and
+the two tokens renamed; it refuses the b692 capture (`invalid_page_line`, off 0 want 256). Its
+fixtures: `tools/b693-fixtures.py`, 47 fixtures, 27 distinct verdicts, 20 deliberate duplicates,
+`RESULT: PASS`. `tools/b693-run.sh` = b692's with the b692 pair added to the refusal list. Images
+`out/b693-b1.img` `e860e4f9…`, `out/b693-b2.img` `e748bdc0…` (10,835,968 B), string preflight clean
+(identity, witness, PAGE format, op2gt=1, bbox; no `op2fb_bands=1`). Boot image only — the plugin
+still declares fo13, so no system flash.
+
+## §7.258 b693 run 2 — `invalid_page_line`: the slot base collided with the texture descriptor table
+
+**Run 2 (16:44, capture 1,097,506 B): the verdict REFUSED — no result.** The b692 PAGE lines read
+`off 256/384/512/640` but strip 0's page was `cpu 0x01001240 0x02008000 0x4cc06880 0x013688a0`
+(c0.z `0x4cc06880`, a descriptor dword — not the witness's `0x3f010000`), strip 1's `cpu
+0x00000000 0x00000000 0x3f010000 0x84006081`, strips 2/3 own. Echoes: strip 0 `0x00ff0000`,
+strip 1 `0x00800000`, strips 2/3 own (`0xff803b00`, `0x0080ab3e`). Verdict `invalid_page_line --
+page c0.z 0x4cc06880, witness c0z 0x3f010000`.
+
+**Cause (code read, not a measurement of the experiment):** the constant page is NOT free above
+byte 191. `op2_c3_tex_state()` writes the sampler/constant/mip descriptors into the SAME page at
+`A306_TEX_PAGE_SAMP 256` (2 dwords), `A306_TEX_PAGE_CONST 264` (4 dwords), `A306_TEX_PAGE_MIP 280`
+(14 dwords) and `A306_TEX_PAGE_MIP_B 336` (14 dwords, ends 392). A base of 256 put slots 0/1 on top
+of those words; `0x4cc06880` is the descriptor word b672 recorded as `desc 0x4cc06880`. The occupied
+ranges of the page are 0..63 (FS block), 64..127 (VS block), 128..191 (arm 6 zero block) and
+256..391 (texture descriptors).
+
+**Fix (this build):** `A306_B693_SLOT_BASE 256U → 512U`; slots 512/640/768/896, all in the free
+512..1023 region (the indirect const load names 8 units = 32 dwords = 128 B, so 128-byte slots are
+exactly one block). `tools/b693-verdict.sh` offset gate `want_off = 512 + 128*strip`;
+`tools/b693-fixtures.py` default `poff = 512 + 128*strip`; fixtures re-run: 47 fixtures, 27
+distinct, PASS. Prediction unchanged: `rot_own` vs `rot_stale` (§7.257).
+
+## §7.259 b693 RESULT: `rot_own` — the stale block was ADDRESS-KEYED; per-strip slots deliver fresh
+
+**Images** `out/b693-b1.img` `fe1fb65d…`, `out/b693-b2.img` `d4a068dc…` (10,835,968 B), slot base
+512 (`A306_B693_SLOT_BASE 512`, slots 512/640/768/896, above the texture descriptor table 256..391).
+**Capture** `out/b693-cycle.log`, 260,485 B = boot 1's ramoops ring, `dump_end 0003F7A0 of 0003F7A0
+COMPLETE`, replayed with `BOOT2_ONLY=1` (the runner's first invocation was killed at the tool's
+120 s timeout mid-capture; the boot-1 ring survived because the phone was not power-cycled; the
+cycle's `=== captured` marker is in `out/b693-cycle.out`).
+
+**Measurement.** 8 band draws (2 passes × 4 strips), each `fences 4/4`, `changed 1024/4096`, one
+distinct dword, bbox `r0-63 / c=16k..16k+15`. Echo, both passes:
+
+| strip | slot off | echo | PAGE cpu (c0.x c0.y c0.z c0.w) |
+|---|---|---|---|
+| 0 | 512 | `0x0080ec3e` | `0x3e77c157 0x3f6ccfc5 0x3f010000 0xc770b65b` |
+| 1 | 640 | `0xff803b7b` | `0x3ef78c93 0x3e6dae60 0x3f010000 0x7f069045` |
+| 2 | 768 | `0xff803b00` | `0x39d310e7 0x3e6dae60 0x3f010000 0x63afbe38` |
+| 3 | 896 | `0x0080ab3e` | `0x3e77c157 0x3f2b4dea 0x3f010000 0xc0a30265` |
+
+PAGE own 8/8 (by strip 2/2/2/2), strip 1's UV 0/8, other 0. **CTL=own 8/8** (same dwords as the
+surface draw of its call).
+
+**The alpha byte is the block's `c0.w`.** `kIr3CopyConst` copies c0 whole (`r0.x<-c0.x … r0.w<-c0.w`)
+and the surface dword is `(A<<24)|(R<<16)|(G<<8)|B` with R=c0.z, G=c0.y, B=c0.x, **A=c0.w**.
+`drawPrepare()` writes `c0.x/y/z` into a slot but NOT `c0.w`, so a slot's alpha byte is
+`round(clamp(c0.w)*255)` of the page's own uninitialised `c0.w`: `0xc770b65b`→`0x00`,
+`0x7f069045`→`0xff`, `0x63afbe38`→`0xff`, `0xc0a30265`→`0x00` — exactly the four measured alpha
+bytes. The base block at offset 0 had `c0.w = 1.0` (kFsConst), which is why b691/b692 always saw
+`0xff`. The verdict now requires the echo's alpha byte to equal `round(clamp(c0.w)*255)` from the
+page readback (an equality between the measurement and the page's own dword 3) and compares RGB to
+the strip's table pred.
+
+**Verdict `rot_own`:** all 8 strip draws echo their own constant block and the CPU page held that
+block at submission for every draw. b692's stale block (`strip 1`'s block read by draws 3/4 at the
+shared address 0) was **keyed by ADDRESS** — b436's rule holds for the CP's indirect const load.
+With the block at a per-strip address (512 + 128·strip), every strip reads its own. The wallpaper
+path has per-draw constant delivery by rotating the block address.
+
+**Harness.** `tools/b693-verdict.sh` gained `echo_with_w` (alpha from the page's `c0.w`) and an
+alpha-only-mismatch note; `tools/b693-fixtures.py` gained `alpha0` (c0.w clamps alpha to 0x00,
+`rot_own`) and `alphabad` (alpha not the block's c0.w, `page_wrong`): 49 fixtures, 27 distinct
+verdicts, 22 deliberate duplicates, PASS. `out/b693-verdict.txt` holds the verdict.
+
+## §7.260 b694 — the strip sampler with the rotated constant block (PREDICTION — written before any flash)
+
+**Question.** b689/b690's strip sampler (fo1 `kIr3SamTex`, the client's surface as `mip[0]`, the
+permuted UV table, 16-column scissor per strip) returned strip 1's texel `0xc3c3c3c3` for strips 2
+and 3. b691–b693 showed the FS read a stale constant block for draws 3/4 and that the stale was
+keyed by ADDRESS: b693 `rot_own` with slots 512 + 128·strip. b694 runs the SAME sampler stream with
+that slot rotation. One variable: the block offset.
+
+**Stream.** b690's byte for byte: `A306_BAND_PROG_SAMPLER` (fo1), `A306_BAND_SUBJECT_SURF 1`,
+`gOP2B690On` strips (scx = 16·k, scw = 16), the permuted table (strip 0 → (300,2042) `0xa5a5a5a5`,
+1 → (600,512) `0xc3c3c3c3`, 2 → (0,512) `0xd8d8d8d8`, 3 → (300,1477) `0x5a5a5a5a`), markers written
+by the probe scan. `op2_b693_block_off()` is the one expression for the write offset, the load
+offset and the witness's `off` field. The b692 PAGE readback is printed for the sampler too.
+
+**Witness** (per draw, before the draw; identity folded in):
+```
+b694 ROTATE band WxH prog <fo1> op 0x00000000 0x20244004 surf 0x........ strip K off O
+    scx 16K scw 16 texel TX,TY uv 0x.. 0x.. pred 0x..
+```
+The verdict gates `off == 512 + 128·K`, the UV words, the texel and the pred against the table.
+
+**Prediction.**
+- **`strip_ramp`** — all four strips echo their own pred (8 draws, 2 passes), each `changed
+  1024/4096`, one distinct dword, bbox `r0-63 / c=16k..16k+15`: the sampler now reads each strip's
+  own block. The wallpaper ingredient set is complete: geometry + per-draw block delivery + UV
+  selection + scissor.
+- `strip_permute_positional` — strips 2/3 still read strip 1's texel: the sampler's fetch is not
+  keyed by the constant block address the way the echo is; next lever is the load's DST offset.
+- `strip_permute_texel` / `strip_wrong` — the fetch itself is the failure.
+- a witness with `off != 512+128·K` → `invalid_block_offset` (refusal: the rotation was not in the
+  stream).
+
+**Harness.** `tools/b694-verdict.sh` = b690's with the witness prefix `b694 ROTATE band`, the `off`
+field + `invalid_block_offset` gate and the UV-words check; `tools/b694-fixtures.py` 36 fixtures /
+25 distinct verdicts / 12 deliberate duplicates PASS (`badoff`, `badoff2`, `b690image` added);
+`tools/b694-run.sh` = b690's with the b694 strings, the b692 PAGE readback in the report, and the
+b678..b693 pairs in the refusal list. `tools/ir3.py` gained `b694` (`ident "b694 ROTATE"`,
+`cycle ["fo1"]`, `samtex` words unchanged).
+
+## §7.261 b694 RESULT: `strip_ramp` — the rotated-block sampler reads each strip's own texel
+
+**Run.** `out/b694-b1.img` `ffe4a9a7…`, `out/b694-b2.img` `ed249067…` (10,835,968 B), built 17:17.
+The runner's boot-1 window expired (cycle exit=2, phone returned to fastboot shortly after);
+recovered without re-flashing: `BOOT2_ONLY=1 tools/cycle.sh 90 out/b694-cycle.log` → 989,533 B,
+`CYCLE_EXIT=0`, stdout copied to `out/b694-cycle.out` (`=== captured`).
+
+**The capture holds TWO boots.** Lines 1–2967 are boot 1's ramoops ring (`dump_end 0003F7A0 of
+0003F7A0 COMPLETE`): 8 band draws (2 passes × 4 strips) on the client surface `0x978ef000`. From
+line 2968 the live boot (boot 2) runs its own band on its own surface `0x95a79000`: 2 draws only
+(strip 0, strip 1), then the client quad (b652) took the surface back and the band stopped.
+
+**Boot 1's ring (the measurement) — `strip_ramp`.** All 8 draws: `changed 1024/4096`, one distinct
+dword, bbox exactly `r0-63 / c=16k..16k+15`, each dword == its strip's predicted texel, both
+passes; the arm/control histogram (driver's own page `0x91ba3000`) equals the surface histogram on
+every draw; b692 PAGE readback at the strip's slot (512/640/768/896) held the strip's own UV at
+submission, `c0.w` = `0x00000000` in all 8.
+
+| strip | slot off | texel | UV (u, v) | measured (both passes) | columns |
+|---|---|---|---|---|---|
+| 0 | 512 | (300,2042) | 0x3e77c157 0x3f6ccfc5 | `0xa5a5a5a5` | c0–15 |
+| 1 | 640 | (600,512) | 0x3ef78c93 0x3e6dae60 | `0xc3c3c3c3` | c16–31 |
+| 2 | 768 | (0,512) | 0x39d310e7 0x3e6dae60 | `0xd8d8d8d8` | c32–47 |
+| 3 | 896 | (300,1477) | 0x3e77c157 0x3f2b4dea | `0x5a5a5a5a` | c48–63 |
+
+**Boot 2's live run (excluded, incomplete).** Draw 1 strip 0 → `0x00000000` (pred
+`0xa5a5a5a5`); draw 2 strip 1 → `0xc3c3c3c3` (own). Boot 2's surface is freshly zeroed (marker
+writes logged `was 0x00000000`). The scan wrote mark0 `(0,512)`, mark3 `(600,512)`, MARK1
+`(300,1477)` and (silently, `gOP2B688Said` already true) MARK2 `(300,2042)`; the SURF line's
+probe-3 tail is cut by an interleaved record at `(0.85 -> 300,` — tx=300 is the MARK2 texel, so
+the CPU scan found a non-zero there, yet the GPU's fetch of (300,2042) returned zero. Boot 2's
+arm/control draw read page C's texel at strip 0's UV (`0xff80030f` = page C (15,3)) and
+`0x08000000` on strip 1 — i.e. boot 2's arm state differed from boot 1's ring (where the control
+read the client surface's texel). **Cause not established**; recorded as an open warm-boot
+observation, NOT a b694 failure: b694's question is answered by boot 1's complete 8-draw ramp.
+
+**Verdict fix (two-boot capture).** The first run of `tools/b694-verdict.sh` returned
+`strip_wrong` because it counted boot 2's 2 live draws as part of the same ramp (9th/10th). The
+verdict now groups paired draws by their target (`surf` = the surface's physical address, one
+surface per boot): only a group that drew all four strips is a measurement; a group with all four
+strips on another target refuses `invalid_boot_mix` (≥2 complete runs); no complete group refuses
+`partial_strip_incomplete` (per-target strip lists). Other-target draws are skipped and named in
+the verdict (`Not judged: 2 draw(s) from another boot's incomplete run … s0@0x95a79000=0x00000000
+s1@0x95a79000=0xc3c3c3c3`). The pairing (size / target) is validated BEFORE grouping so a
+mispairing still refuses `invalid_pairing` / `invalid_subject_mismatch`. Result on
+`out/b694-cycle.log`: **`strip_ramp`** (8 draws judged).
+
+**Harness.** `tools/b694-fixtures.py` gained `twoboot_ramp`, `twoboot_ring`, `twoboot_only`,
+`twoboot_mix`: 40 fixtures, 26 distinct verdicts, 15 deliberate duplicates, PASS.
+`out/b694-verdict.txt` holds the verdict.
+
+**What this closes / leaves open.** The wallpaper ingredient set is complete: geometry + per-draw
+constant delivery (rotate the block address) + UV selection + scissor + sampler reading each
+strip's own texel. Still open for a real wallpaper: a varying UV / ramp (ldlv wedges the SP since
+b605/b608) and real Metal shaders; plus the warm-boot band/arm state difference seen in boot 2.

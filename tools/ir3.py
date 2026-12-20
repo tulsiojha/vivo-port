@@ -418,8 +418,43 @@ BUILDS = {
                  copyconst=[0x00000000, 0x20244000, 0x00000001, 0x20244001,
                             0x00000002, 0x20244002, 0x00000003, 0x20244003,
                             0x00000000, 0x03000000]),
+    # b692 -- THE PAGE (docs/11 7.255). b691 measured the echo: strips 2 and 3
+    # (draws 3 and 4 of a pass) echoed 0xff803b7b, strip 1's constant block,
+    # while strips 0 and 1 echoed their own -- the FS read UV[1]'s block for
+    # the last two draws of a pass. b692 asks where that block comes from:
+    # the SAME echo stream (fo13, same strips, scissor and UV table as b691),
+    # plus one readback line: the CPU page at the offset the FS const load
+    # names (gOP2ConstVirt + gOP2C3FsConstOff), read just before the surface
+    # submission. One variable: the readback print only -- no instruction
+    # word, no strip, no scissor, no UV changes.
+    #   ident "b692 PAGE" -- matches the once-per-boot identity line
+    #         ("b692 PAGE -- ...") AND the per-draw readback line
+    #         ("b692 PAGE band ..."), so the identity survives the ramoops
+    #         ring losing the once-per-boot line (b684). The b691 ECHO
+    #         witness is still printed in the same boot, so this tag must
+    #         stay AFTER b691 in this table: the verdict takes the LAST match.
+    #   cycle ["fo13"] -- the echo, unchanged.
+    #   copyconst      -- the same ten dwords; the witness is b691's.
+    "b692": dict(ident="b692 PAGE",
+                 cycle=["fo13"],
+                 copyconst=[0x00000000, 0x20244000, 0x00000001, 0x20244001,
+                            0x00000002, 0x20244002, 0x00000003, 0x20244003,
+                            0x00000000, 0x03000000]),
+    # b694 -- THE SAMPLER WITH THE ROTATED BLOCK (docs/11 7.260).
+    # b693 measured rot_own: with the constant block at 512 + 128*strip
+    # every echo draw read its own block, so the stale delivery was keyed
+    # by ADDRESS. b689/b690's strip sampler returned strip 1's texel for
+    # strips 2 and 3 because the block sat at the shared address 0. b694 is
+    # b690's stream -- fo1 (kIr3SamTex), the client's surface as mip[0], the
+    # permuted UV table, the 16-column scissor -- with b693's slot rotation.
+    # The witness carries `off` = 512 + 128*strip; identity folded in.
+    "b694": dict(ident="b694 ROTATE",
+                 cycle=["fo1"],
+                 samtex=[0x00000000, 0x20244004, 0x00000001, 0x20244005,
+                         0x00000009, 0xa0c01f00, 0x00000000, 0x03000000,
+                         0x00000000, 0x00000000]),
 }
-DEFAULT_BUILD = "b691"
+DEFAULT_BUILD = "b694"
 
 
 def build(tag=None):
