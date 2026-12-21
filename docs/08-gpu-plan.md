@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b703a pre-registration (2026-12-21)
+## Current status — consolidated, through b703a result (2026-12-21)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -34,7 +34,7 @@ approaches that failed.
 | 9a | Stale constant block in the echo | **verified (negative)** | b691–b693 | the stale read is the constant block the FS read (`echo_stale_positional`); the page is fresh, delivery is stale; the block is ADDRESS-KEYED and address rotation delivers fresh (`rot_own`) |
 | 9b | Four-strip IOSurface composition | **verified** | b694 | `strip_ramp` — four correct texels in four adjacent regions, scissor placement, 4/4 fences, per-draw constants; permanent regression |
 | 9c | Fragment-output B-channel anomaly | **mechanism A complete (pipe state)** | b695–b702 | class `uniform` (not a scatter); the minority follows the B output channel and is fixed by band height; the slot read returns the previous draw's output per channel **regardless of target** (b702, fo20 redirected to surface 1); see docs/11 §7.263–§7.277 |
-| 9d | What clears the persistent slot read | **open — b703a pre-registered, build-only** | b703a | one variable vs b702: slot 0 fo6 → fo21 (marker `0x69`); `STATE_PERSISTED` vs `PROGRAM_SWITCH_RESET`; Phase A audit + Phase B fd3/a3xx findings in docs/11 §7.278; 49 fixtures PASS; no flash yet |
+| 9d | What clears the persistent slot read | **a program switch does not** | b703a | one variable vs b702: slot 0 fo6 → fo21 (marker `0x69`); booted `STATE_PERSISTED [switch_persist_map_na]` — fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1; two-boot capture fixed by run grouping (53 fixtures PASS); docs/11 §7.278–§7.279 |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
 | 11 | CoreAnimation GPU composition | **not implemented** | — | — |
 | 12 | General Metal app compatibility | **not established** | — | — |

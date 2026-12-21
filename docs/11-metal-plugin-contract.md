@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703a pre-registration, 2026-12-21)
+> ## Latest status (through b703a result, 2026-12-21)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **open — b703a pre-registered** | §7.278 |
+> | what clears the persistent state | **a program switch does NOT** | §7.278–§7.279, b703a |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -52,12 +52,14 @@
 > the slot read is the previous draw **anywhere** — pipe state across fenced
 > draws, not target-bound. Verdict of record `pass_s1_flat_ref_pipe_map_na`.
 >
-> **b703a (§7.278) is pre-registered, build-only.** It moves one variable
-> against b702 — slot 0's program becomes fo21 (fo6's r1/r2/r3 reads under
-> marker `0x69`) — asking whether a program switch clears the state
-> (`PROGRAM_SWITCH_RESET`) or not (`STATE_PERSISTED`). Phase A (source audit)
-> and Phase B (Mesa fd3 / a3xx.xml / a3xx_gpu.c) are recorded in §7.278; the
-> harness passes 49 fixtures. No flash has been performed.
+> **b703a (§7.279) answered its question.** One variable against b702 — slot 0's
+> program becomes fo21 (fo6's r1/r2/r3 reads under marker `0x69`) — booted
+> `STATE_PERSISTED [switch_persist_map_na]`: fo21 reads fo20's output
+> `0x58bf8000` as `0x69bf8000`, fo7 reads fo21's as `0x60bf8000`, fo18
+> `0x50bf8099`, fo20 `0x58bf8000` on surface 1. A fragment program switch does
+> **not** clear the persistent slot read. The capture held two boots (ring +
+> live sweep arm); the verdict's new run grouping judged the complete ring run
+> and excluded the incomplete live one (fixtures 53 / 35 distinct / PASS).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -20641,3 +20643,64 @@ Images: `out/b703-b1.img`
 performed** (the b703 brief requires explicit authorisation before device-level operations); the
 previous known-working kernel (b702, `a682b4ce…`/`2d152e33…`) is untouched. The result section
 will be appended as §7.279 once a capture exists.
+
+## §7.279 b703a RESULT — `STATE_PERSISTED [switch_persist_map_na]`: a fragment program switch does not clear the persistent slot read
+
+### The boot
+
+One cycle after the build-only pre-registration (§7.278). Phone in fastboot `c25ac45b`;
+`tools/b703-run.sh 90` flashed `out/b703-b1.img` `144427c4…` / `out/b703-b2.img` `2566ac97…`,
+cycle exit 0, capture `out/b703-cycle.log` **986,521 B** closed with `=== captured 986521 bytes`.
+20 `b703 SWITCH band` witness lines, all `hlsq1 0x02040100 clip 0x018b0000 hlsq3 0x3f3f3f3f
+fsfp 4 vsfp 2 swap 0 mrt0 0`; 10 band draws, every one `landed 4 changed 4096/4096`; 0 refused.
+
+### The capture holds two boots
+
+Boot 1's ramoops ring (target `0x95ab3000`; fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a52000`) carries the sweep arm's first two draws only:
+fo21 `0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 + `0x608000ff` ×153
+(seq 261) — an incomplete run (two of four programs).
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad minority and fo7's 153-quad minority have
+rows/cols/parity sums equal to their histogram counts; fo18/fo20 are flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [switch_persist_map_na]`** — the predicted branch, first try.
+A fragment program switch does not clear the persistent slot read: fo21, the first reference after
+the producer fo20, reads fo20's output across the switch (fo20→fo21), and fo7 reads fo21's across
+the next (fo21→fo7). The state that survives is pipe state, as b702 established; the program
+identity in slot 0 is not what resets it.
+
+### Harness defect found and fixed (the two-boot capture)
+
+The first verdict on this capture returned `INCONCLUSIVE [switch_other]` — fo21 `0x69800000`,
+fo7 `0x60800000` — because the state loop iterated over every joined band draw and let the LAST
+draw for each program overwrite its reading. With boot 1's ring (8 draws, complete) and boot 2's
+live sweep arm (2 draws, incomplete) in one capture, boot 2's values won. Fixed in
+`tools/b703-verdict.sh`: band draws are grouped into runs by sequence continuity (a draw's
+`seq s0..s1` begins where the previous draw's ends; the target cannot delimit a run because fo20 is
+redirected to surface 1), only a run that drew all four programs is judged, ≥2 complete runs →
+`invalid_boot_mix`, none → `partial_run_incomplete`, and other-run draws are excluded and named in
+`Not judged:`. Fixtures gained `twoboot` (the capture's own shape), `twoboot_reset`, `bootmix`,
+`runincomplete` → **53 fixtures / 35 distinct verdicts / 21 deliberate duplicates, PASS**. The
+re-slice of the same capture (no re-flash) is the verdict of record above.
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf. This is the same boot-2 state difference seen in b685 (post-handoff pair all-zero) and
+b694 (boot-2 strip 0 read 0): a fresh boot's arm state differs from the ring boot's. It is excluded
+from the verdict by the run grouping; isolating it is a separate question.
