@@ -20226,3 +20226,69 @@ draw's G/R. The pre-registered prediction `pass_constc_flat_ref_prevb_map_na` wa
 the mechanism, the B byte, fo19's flatness and the merge counts; it was wrong only about R/G
 (predicted `0x40`, measured `0x00`) — a criterion assumption, not a harness defect (57
 fixtures PASS).
+
+---
+
+## §7.274 b701 PRE-REGISTERED — the distinct-channel probe (fo20: B ← c0.x = 0x00, G ← 0.5 = 0x80, R ← 0.75 = 0xbf): is the slot read per-channel, or do G/R follow the previous draw's B output?
+
+**The question.** b700 (§7.273) measured mechanism A: the slot read returns the previous draw's
+output. But fo19 wrote B = G = R = `0x00`, so b700 cannot separate two hypotheses:
+
+- **S (per-channel):** the G read returns the previous draw's G output and the R read returns its
+  R output;
+- **B (follow the B output):** G and R read the previous draw's B output.
+
+**One device variable against b700:** slot 3 (fo19, 1242x256) is replaced by **fo20**, the
+distinct-channel probe (index 20, marker `0x58`, cat 1):
+
+| slot | instruction | words |
+|---|---|---|
+| 0 | B ← c0.x (`mov.f32f32 r0.x, c0.x`) | `0x00000000 0x20244000` |
+| 1 | G ← 0.5 (`mov.f32f32 r0.y, 0.5`) | `0x3f000000 0x20444001` |
+| 2 | R ← 0.75 (`mov.f32f32 r0.z, 0.75`) | `0x3f400000 0x20444002` |
+| 3 | A ← 0x58 | `0x3eb0b0b1 0x20444003` |
+| 4 | end | `0x00000000 0x03000000` |
+
+`c0.x = kFsConst[0] = 0x3a5310e7 = 1/1242` quantises to UNORM8 `0x00`; 0.5 → `0x80`, 0.75 → `0xbf`.
+The cycle is `fo6/fo7/fo18/fo20` (slot 2 fo18 @512 unchanged from b699: B ← immediate 0.6 →
+`0x99`; slot 3 fo20 @256). Everything else is b700's stream: `hlsq1 0x02040100`, `clip
+0x018b0000`, `hlsq3 0x3f3f3f3f`, `fsfp 4`, `vsfp 2`, `COLOR_SWAP = 0` for every program in the
+cycle. Identity `b701 DISTINCT -- the band runs fo6/fo7/fo18/fo20 …`; per-draw witness `b701
+DISTINCT band WxH prog <name> hlsq1 … swap S mrt0 0`; decode `b701 DISTINCT WxH prog
+ca_uber_fragment_lp0_cp0_fo20 B 0x00000000/0x20244000 G 0x3f000000/0x20444001 R
+0x3f400000/0x20444002 -- distinct-channel probe: B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75
+(0xbf), marker 0x58` (fo18's decode is unchanged: `b699 CONSTB …`).
+
+**The criterion, written before the flash.**
+
+- **fo20** majority must be `0x58bf8000` (A `0x58`, B `0x00`, G `0x80`, R `0xbf`); flat →
+  `constd_flat`; a single-channel rail minority (exactly one of B/G/R replaced by `0x00` or `0xff`,
+  A at the marker) → `constd_rail`; anything else → `partial_constd_unexpected`.
+- **References:** fo6/fo7 majority `0x40bf8000` / `0x60bf8000` → `ref_same` (hypothesis S);
+  `0x40000000` / `0x60000000` → `ref_prevb` (hypothesis B). The sweep form `0x40800000` /
+  `0x60800000` stays accepted for a joined sweep box. Both references must agree; a disagreement
+  or another state → `partial_reference_changed`.
+- **fo18** unchanged: A `0x50`, B `0x99`; its G/R bytes are the reference reads and move with the
+  reference state.
+- **Map:** fo18's minority rows/cols/par must equal fo6's, fo20's must equal fo7's →
+  `map_same` / `map_differs` / `na`.
+- **Token:** `pass_distinct_<flat|rail>_ref_<same|prevb>_map_<same|differs|na>`.
+
+**Prediction.** Per-channel read → **`pass_distinct_flat_ref_same_map_na`**: fo20 flat at
+`0x58bf8000`, the references `0x40bf8000`/`0x60bf8000`. G/R follow the previous B →
+**`pass_distinct_flat_ref_prevb_map_na`**: the references `0x40000000`/`0x60000000` although fo20
+wrote G = `0x80` and R = `0xbf`.
+
+**Refusals.** `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_not_same_height`, `partial_constd_unexpected`,
+`partial_constb_unexpected`, `partial_reference_changed`, plus b700's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains `fo20` (`reads [None,None,None]`, `const_c 0`, `imm {1: 0.5,
+2: 0.75}`, marker `0x58`) and build `b701` (`DEFAULT_BUILD = "b701"`); `tools/b701-verdict.sh`
+(prints `REFS: … -- reference state <r>`, `CONSTD: …`, `CONSTB: …`, `MAP: …`); `tools/b701-fixtures.py`
+(52 fixtures, 31 distinct verdicts, 22 deliberate duplicates, PASS — baseline `predicted`
+per-channel, `prevb` hypothesis B, `constd_rail_same`/`diff`, `constb_rail_*`, refusals);
+`tools/b701-run.sh` (blocklist extended with the b699 pair). `tools/ir3.py check` → 12/12 programs,
+12/12 markers registered.
+
+---

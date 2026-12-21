@@ -312,6 +312,21 @@ PROGS = [
          reads=[None, None, None], const_c=0,
          why="b700 THE CONSTANT RESET: B,G,R <- mov.f32f32 r0.{x,y,z}, c0.x "
              "(1/1242 -> 0x00), no immediate, marker 0x78"),
+    # b701 -- THE DISTINCT-CHANNEL PROBE.  b700 (docs/11 7.273) measured
+    # mechanism A with B=G=R=0x00, which cannot separate "G/R follow the
+    # previous draw's G/R output" from "G/R follow the previous draw's B
+    # output".  fo20 writes the three channels DISTINCT:
+    #   B <- c0.x  = 1/1242 -> 0x00   (constant source, cat1)
+    #   G <- 0.5   -> 0x80            (immediate, cat1)
+    #   R <- 0.75  -> 0xbf            (immediate, cat1)
+    # A is the 0x58 marker, used by no other program.  The next pass's fo6
+    # reads 0x40bf8000 if the slot read is per-channel, 0x40000000 if G/R
+    # follow the previous B.
+    dict(name="fo20", index=20, marker=0x58, cat=1,
+         reads=[None, None, None], const_c=0,
+         imm={1: 0.5, 2: 0.75},
+         why="b701 THE DISTINCT-CHANNEL PROBE: B <- c0.x (0x00), "
+             "G <- 0.5 (0x80), R <- 0.75 (0xbf), marker 0x58"),
 ]
 
 CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
@@ -611,8 +626,20 @@ BUILDS = {
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                  fsfp=4, vsfp=2),
+    # b701 -- b700's stream with fo19's slot given to fo20, the
+    # distinct-channel probe: B <- c0.x (0x00), G <- 0.5 (0x80), R <- 0.75
+    # (0xbf).  b700 wrote B=G=R=0x00 and so could not separate "G/R follow
+    # the previous draw's G/R" from "G/R follow the previous draw's B".
+    # The next pass's fo6 reads 0x40bf8000 if the read is per-channel and
+    # 0x40000000 if G/R follow the previous B.
+    "b701": dict(ident="b701 DISTINCT",
+                 cycle=["fo6", "fo7", "fo18", "fo20"], disc="fo20",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b700"
+DEFAULT_BUILD = "b701"
 
 
 def build(tag=None):
@@ -644,8 +671,16 @@ def program(p):
     if sorted(order) != [0, 1, 2]:
         raise ValueError("order %r is not a permutation of B,G,R" % (order,))
     src = {0: b, 1: g, 2: r}
+    imm = p.get("imm", {})
     out = []
     for comp in order:
+        # b701 -- a channel can be an immediate of its OWN (fo20: G <- 0.5,
+        # R <- 0.75) while another is a constant source (B <- c0.x).  The
+        # per-channel map is `imm`; `const_b` stays as the single-channel
+        # shorthand the earlier probes use.
+        if comp in imm:
+            out += list(mov_imm(0, comp, imm[comp]))
+            continue
         # b697: a channel can be an immediate instead of a register read
         # (fo15's B slot).  The instruction is the cat1 mov-imm form fo2 uses.
         if comp == 0 and "const_b" in p:
@@ -1622,7 +1657,7 @@ def check(path):
                 "fo12": "kIr3Cat1", "fo14": "kIr3DiscOrder",
                 "fo15": "kIr3ConstB", "fo16": "kIr3ColorSwap",
                 "fo17": "kIr3ConstB75", "fo18": "kIr3ConstB60",
-                "fo19": "kIr3ConstC"}[p["name"]]
+                "fo19": "kIr3ConstC", "fo20": "kIr3ConstD"}[p["name"]]
         at = src.find("static const uint32_t %s[" % name)
         if at < 0:
             print("!! %-12s MISSING -- no `static const uint32_t %s[`" %
