@@ -19675,3 +19675,544 @@ writes a constant (`mov imm`) instead of a register read — if the rail still a
 quads, r0.x is overridden after the shader; (b) a band height between 256 and 512 (or another
 geometry) to see whether the quad count tracks the height; (c) a program that writes no r0.x at
 all, to see whether those quads keep the prefill instead of the rail.
+
+---
+
+## §7.266 b697 PRE-REGISTERED — the fragment-output isolation: the constant-B probe (fo15) and the color-swap probe (fo16)
+
+**What b696 left.** `pass_order_channel_shape_uniform`: the minority rail follows the **B output
+channel (r0.x)**, not the instruction slot and not the source register, in a fixed set of quads
+determined by the **band height** (112 + 144 = 256 fragments at 512 rows; 119 + 153 = 272 at 256
+rows; the 0x00 : 0xff split is 7:9), identical across programs, boots and ring sessions. G and R
+land at the majority and A always carries the marker in every fragment. What b696 could not say:
+whether the shader **computed** a wrong r0.x in those quads (layer 1–2, before the render
+backend), or wrote it correctly and the value was **overwritten / not exported / re-mapped**
+after the FS write (layers 3–8).
+
+**Two probes, one 4-slot cycle, each against a same-height reference.** The band alternates
+height by slot (even 512, odd 256), so the cycle is:
+
+| slot | prog | band | role |
+|---|---|---|---|
+| 0 | fo6 | 1242×512 | reference: b696's `0x40404040` + `0x40404000`×112 + `0x404040ff`×144 |
+| 1 | fo7 | 1242×256 | reference: b696's `0x60404040` + `0x60404000`×119 + `0x604040ff`×153 |
+| 2 | **fo15** | 1242×512 | **constant-B probe** |
+| 3 | **fo16** | 1242×256 | **color-swap probe** |
+
+1. **fo15 (`kIr3ConstB`), marker `0xd0`.** fo6 with its B slot replaced by a cat1 immediate
+   write; G and R are fo6's reads:
+
+   | slot | fo6 | fo15 | words |
+   |---|---|---|---|
+   | 0 | B ← r1.x, c4.x | **B ← 0.5 (immediate)** | `0x3f000000 0x20444000` |
+   | 1 | G ← r2.x, c0.x | G ← r2.x, c0.x | `0x10100008 0x40C00001` |
+   | 2 | R ← r3.x, c0.x | R ← r3.x, c0.x | `0x1010000c 0x40C00002` |
+   | 3 | A ← 0x40 | A ← 0xd0 | `0x3f50d0d1 0x20444003` |
+   | 4 | end | end | `0x00000000 0x03000000` |
+
+   The immediate form is the instruction class `kIr3MovQuarter` already uses for r0.x; 0.5
+   quantises to `0x80` (measured, b387/b542). Under the measured **WZYX** mapping (shader
+   `(1,0,0,1)` → `0xff0000ff`, docs/08) dst comp 0 (x, the B channel) is **byte 0** of the dword
+   and dst comp 3 (w, the marker) is **byte 3**, so a box that delivers the constant has majority
+   **`0xd0404080`** (`0xd0` marker, R `0x40`, G `0x40`, B `0x80`).
+
+2. **fo16 (`kIr3ColorSwap`), marker `0xe0`.** fo7's three reads, with the **draw's**
+   `RB_MRT[0].BUF_INFO.COLOR_SWAP` = **3 (XYZW)** instead of 0 (WZYX). The swap is a property of
+   the draw (`op2_b697_swap()`), not of the program: `bufInfo = 8 | (swap<<10) | pitch<<17`, and
+   only fo16's draw writes 3. Under XYZW the components land in the opposite order — x → byte 3,
+   y → byte 2, z → byte 1, w → byte 0:
+
+   | | WZYX (0) | XYZW (3) |
+   |---|---|---|
+   | majority (x=y=z=0x40, w=0xe0) | `0xe0404040` | **`0x404040e0`** |
+   | rail on the shader's x (byte 3) | — | `0x004040e0` / `0xff4040e0` |
+   | rail on destination byte 0 (w) | — | `0x40404000` / `0x404040ff` |
+
+   The marker `0xe0` therefore lives in **byte 0** when the swap is applied and in byte 3 when the
+   field is inert; the verdict checks fo16 by its own rule (majority one of the two known forms,
+   every minority that majority with exactly one byte replaced by `0x00`/`0xff`) and attributes
+   its marker as `0xe0` wherever it lands.
+
+**Everything else is b696's stream**: `hlsq1 0x02040100` (XY 4 → r1.x), clip `0x018b0000`,
+`hlsq3 0x3f3f3f3f`, `fsfp 4` / `vsfp 2`, `SP_FS_MRT[0].REGID = 0`, same geometry, viewport and
+strip sampler. No change to GPU init, firmware loading, command submission, fences, texture
+descriptors, IOSurface access or the b694 strip composition.
+
+**Witness and identity.** Every band draw prints
+`b697 ISOLATE band WxH prog <name> hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000
+hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap S mrt0 R`, where `S` is the value `op2_b697_swap()` writes
+into the draw's `BUF_INFO` and `R` is `SP_FS_MRT[0].REGID`; the one-shot line begins
+`b697 ISOLATE -- the`. fo15's decode prints `b697 CONSTB WxH prog <name> B imm 0x3f000000 word
+0x20444000 G r2.x R r3.x` instead of the generic `b674 BAND` line. The verdict requires every
+witness to carry the image's constants, `mrt0 0`, the program's expected swap (fo16 → 3, every
+other program → 0), at least one witness per judged program, and fo15/fo16 at the same height as
+fo6/fo7.
+
+**Predictions, written before the flash.**
+
+- **Constant-B (fo15).** Majority `0xd0404080`. Relative to it:
+  - no minority (flat) → **`constb_flat`**: writing B from an immediate removed the rail, so the
+    rail requires the shader's register read / mul — the anomaly is in the shader's B value,
+    **before the render backend**.
+  - minority with **byte 0 (B) at 0x00/0xff** and R, G, A at the majority →
+    **`constb_rail`**: r0.x was written 0.5 in every fragment and the surface still shows the
+    rail in the same channel, so the value is overridden or lost **after the FS write** (export,
+    routing or RB).
+  - anything else → `partial_constb_unexpected`.
+- **Color swap (fo16).** Majority `0x404040e0` (swap applied) or `0xe0404040` (inert). Relative to
+  the majority:
+  - applied, minority **byte 3 (x) at 0x00/0xff** → **`swap_xrail`**: the rail follows the
+    shader's x component through the channel swap, so it is attached to r0.x **before** the RB's
+    destination-byte mapping.
+  - applied, minority **byte 0 at 0x00/0xff** → **`swap_b0rail`**: the rail stayed on destination
+    byte 0 while the shader's x moved to byte 3, so it is attached to the destination channel,
+    **after** the RB's mapping.
+  - applied, no minority → **`swap_flat`**.
+  - inert majority, byte-0 rail → **`swap_inert`**: the field did not move the channels.
+  - anything else → `partial_swap_unexpected`.
+- **References (fo6, fo7).** Must reproduce b696's reading: fo6 majority `0x40404040` or the arm
+  sweep's `0x40800000`, fo7 `0x60404040` or `0x60800000`, each with the **B** channel at a rail
+  and the other channels at the majority. Anything else → `partial_reference_changed`.
+- **Map equality (the prediction as an equality).** b696 established the quad set is a function
+  of the band height, not the program. fo15's minority `rows`/`cols`/`par` (per rail 0x00/0xff)
+  must equal fo6's (both 512), fo16's must equal fo7's (both 256); the arm-sweep draws
+  (`0x40800000`/`0x60800000`) are filtered out of the comparison. A difference is reported in the
+  token as `map_differs`, not refused: it would mean the railing fragment set moved with the
+  program.
+- **Verdict token.** `pass_constb_<flat|rail>_swap_<xrail|b0rail|flat|inert>_map_<same|differs|na>`
+  (e.g. `pass_constb_rail_swap_xrail_map_same`). **Predicted:
+  `pass_constb_rail_swap_xrail_map_same`** — the rail is the B channel's r0.x value itself (an
+  immediate does not remove it) and it travels with the shader's x through the swap, i.e. the
+  anomaly is **before the render backend's channel mapping**.
+
+**Refusals.** `invalid_no_isolate_witness` (no witness / unparseable / a judged program has
+none), `invalid_isolate_not_carried` (hlsq1/clip/hlsq3/fsfp/vsfp/mrt0 disagree with the image,
+or the program is not in the cycle), `invalid_swap_not_carried` (a draw's `swap` is not its
+program's expected value), `invalid_not_same_height` (fo15 ≠ fo6 or fo16 ≠ fo7 height),
+`partial_constb_unexpected`, `partial_swap_unexpected`, `partial_reference_changed`, plus b696's
+preconditions unchanged (`invalid_no_rowhist`, `invalid_rowhist_mismatch`,
+`invalid_misattributed`, `invalid_duplicate_marker`, `invalid_wrong_value`,
+`partial_missing_program`, `partial_no_encoding_evidence`, `invalid_register_encoding`,
+`invalid_category_encoding`, `invalid_no_bbox`, `partial_no_histogram`, `gpu_no_capture`,
+`gpu_no_retire`, `partial_no_band`, `gpu_band_refused`, `gpu_geometry_regressed`,
+`invalid_wrong_image`, `invalid_no_log`).
+
+**Harness.** `tools/ir3.py` gains `fo15` (`const_b 0.5`, marker `0xd0`), `fo16` (`swap 3`, marker
+`0xe0`) and build `b697`; `tools/b697-verdict.sh`; `tools/b697-fixtures.py`;
+`tools/b697-run.sh`. `ir3.py check` verifies the ten dwords of `kIr3ConstB`/`kIr3ColorSwap` and
+that markers `0xd0`/`0xe0` are in `kOp2DiagMarkers` (8 of 8).
+
+---
+
+## §7.267 b697 RESULT — `partial_reference_changed`: the boot read the FRAGCOORD input in its 0x80 state, the probes' boxes are well-formed but the absolute reference criterion refused the boot
+
+**Boot.** `out/b697-b1.img` `aa067dcf…`, `b2` `0a4c5e8e…`, cmdline from `out/cmdline-good.txt`
+(`op2gt=1`, `op2_deadline=280 op2_maxboot=300`), 90 s per boot, cycle exit 0, `out/b697-cycle.log`
+995,613 B, `=== captured 995613 bytes` in `out/b697-run.log`. 13 histograms; every judged box
+`fences 4/4`, `changed 4096/4096`; witnesses all parse: fo6/fo7/fo15 `hlsq1 0x02040100 XY
+4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`, fo16 `swap 3
+mrt0 0`; heights fo6/fo15 512, fo7/fo16 256 (same-height pairs hold). `b697 CONSTB 1242x512 prog
+ca_uber_fragment_lp0_cp0_fo15 B imm 0x3f000000 word 0x20444000 G r2.x R r3.x`. The 53-fixture
+suite passed before the flash.
+
+**The verdict of record: `partial_reference_changed`** (exit 1) — fo6/277 and fo6/285 majority
+`0x40404080`, fo7/279 and fo7/287 majority `0x60404080`. b697's pre-registered reference
+criterion was b696's literal (`0x40404040` / `0x60404040`), so the verdict refuses and the
+capture is not a pass. **The criterion is not amended here** (RULES: a criterion is not amended
+after seeing the numbers to flip the verdict those numbers produced); the corrected criterion is
+b698's, written below before that boot.
+
+**What the capture measured** (observations, not a verdict):
+
+| box | surface histogram | control (driver page) |
+|---|---|---|
+| fo6 (277, 285) | `0x40404080` ×3840, `0x40404000` ×112, `0x404040ff` ×144 | `0x40404080` ×3808, `…00` ×126, `…ff` ×162 |
+| fo7 (279, 287) | `0x60404080` ×3824, `0x60404000` ×119, `0x604040ff` ×153 | `0x60404080` ×3808, `…00` ×126, `…ff` ×162 |
+| fo15 (281, 289) | `0xd0404080` ×4096 — **1 distinct, flat** | 1 distinct |
+| fo16 (283, 291) | `0x804040e0` ×3824, `0x004040e0` ×119, `0xff4040e0` ×153 | `0x804040e0` ×3880, ×108, ×108 |
+
+- **fo15 (constant B = 0.5):** flat, no minority. B = `0x80` = the immediate; G = R = `0x40` =
+  fo6's G/R in the same boot.
+- **fo16 (COLOR_SWAP = 3, XYZW):** the swap is applied — the marker `0xe0` (w) is in byte 0 and
+  the shader's x is in byte 3. The minority rails are in **byte 3** (`0x00`/`0xff`), 119/153, and
+  its `rows`/`cols`/`par` strings are byte-identical to fo7's. Byte 3 of the majority is `0x80` =
+  fo7's B byte (r4.x/1242) in this boot. So the rail followed the shader's x component through
+  the channel swap.
+- **The arm sweep (seq 259/261) is unchanged**: `0x40800000` ×3952 + `0x408000ff` ×144,
+  `0x60800000` ×3943 + `0x608000ff` ×153 (slot 2 = `0x80`, slots 0/1 = `0x00`); the client quad
+  seq 263 is `0x40404040` ×4096. The boot-start draws (seq 1/3: `0xffbf8040`, `0xff800000`) are
+  unchanged too.
+
+**The reference shift, and why it is the documented flip and not the probes.** The shift is in
+**one input byte only**: the slot-0 read (r1.x in fo6, r4.x in fo7/fo16 — the register
+`HLSQ_CONTROL_1` names as `FRAGCOORDXYREGID` = 4) reads `0x80` (623) instead of b696's `0x40`
+(311). G and R stay `0x40`; the minority counts (112/144 at 512, 119/153 at 256) and the
+per-row/col/parity maps are byte-identical to b696's (seq 277 and 279 hashes equal). The value
+is the per-primitive "target centre" of §7.226, recorded in §7.235/b680 as flipping between
+≈621 (`0x80`) and ≈311 (`0x40`) **between draws**: b674 read `0x80` in the band; b680's band
+draws read `0x40` while its arm draws read `0x80`; b695/b696's band draws read `0x40` while
+their arm-sweep draws read `0x40800000` (`0x80` in slot 2) **in the same boot, with no probe in
+the image**. In b697 the first band draw of the boot (seq 276/277, the reference itself) already
+reads `0x80`, before fo15 or fo16 has run in that boot; the probes' own readings track the
+same-boot reference exactly (fo15 G/R = fo6 G/R; fo16 byte 3 = fo7 B; fo16 map = fo7 map). So the
+shift is the input register's documented per-draw state, not an effect of the probes — but the
+pre-registered criterion could not know that, and a refusal is not a result.
+
+**What b697 leaves open.** In the `0x80` state fo15's B byte (`0x80` = 0.5) equals the register's
+own value, so the majority `0xd0404080` cannot separate "the immediate was written" from "the B
+slot read r1.x and the rail is absent for another reason"; only the flatness argues for the
+immediate, and flatness is the thing under test. b698 removes that ambiguity by moving the
+constant to 0.75 (`0xbf`) and judging the references relative to the same boot.
+
+---
+
+## §7.268 b698 PRE-REGISTERED — the constant-B probe with an unimpeachable constant (fo17, 0.75 → 0xbf) and the reference judged relative to the same boot
+
+**One device variable against b697:** the constant-B probe's constant, in a new program **fo17**
+(index 17, marker `0xf0`) so fo15 keeps its b697 meaning (unselected):
+
+| slot | instruction | words |
+|---|---|---|
+| 0 | B ← 0.75 (immediate, dst r0.x) | `0x3f400000 0x20444000` |
+| 1 | G ← r2.x, c0.x | `0x10100008 0x40C00001` |
+| 2 | R ← r3.x, c0.x | `0x1010000c 0x40C00002` |
+| 3 | A ← 0xf0 | `0x3f70f0f1 0x20444003` |
+| 4 | end | `0x00000000 0x03000000` |
+
+0.75 quantises to `0xbf` (measured, b387/b542): neither `0x40` nor `0x80`, neither rail. A
+majority of `0xf04040bf` (WZYX: marker `0xf0` in byte 3, R/G `0x40`, B `0xbf`) therefore says the
+immediate was written in either reference state.
+
+**Everything else is b697's stream:** cycle `fo6/fo7/fo17/fo16` (slot 2 fo17 @512, slot 3 fo16
+@256), `hlsq1 0x02040100`, `clip 0x018b0000`, `hlsq3 0x3f3f3f3f`, `fsfp 4`, `vsfp 2`,
+`COLOR_SWAP = 3` only for fo16. Identity `b698 CONSTB75 -- …`; per-draw witness `b698 CONSTB75
+band WxH prog <name> hlsq1 … swap S mrt0 0`; decode `b698 CONSTB WxH prog
+ca_uber_fragment_lp0_cp0_fo17 B imm 0x3f400000 word 0x20444000 G r2.x R r3.x -- constant-B probe:
+B is mov.f32f32 r0.x, 0.75 (0xbf), not a register read`.
+
+**The corrected criterion, written before the flash.** A reference is accepted in **either**
+measured state: fo6 majority `0x40404040` or `0x40404080`, fo7 `0x60404040` or `0x60404080`
+(R/G `0x40`, marker in byte 3, minority a byte-0 rail `0x00`/`0xff` with R/G at the majority;
+the arm-sweep forms stay accepted as in b697). Every probe is then judged by an **equality
+against the same boot's reference**:
+- **fo17** majority must be `0xf04040bf`, G/R `0x40` (= fo6's G/R), class `rail0_kind`:
+  flat → `constb_flat`; byte-0 rail → `constb_rail`; anything else → `partial_constb_unexpected`.
+- **fo16** majority must be XYZW of the same boot's fo7 majority, `(fo7.B << 24) | 0x4040e0`
+  (`0x804040e0` in the 0x80 state, `0x404040e0` in the 0x40 state); minority byte 3 → `swap_xrail`,
+  byte 0 → `swap_b0rail`, none → `swap_flat`, inert `0xe0404040` + byte-0 rail → `swap_inert`;
+  anything else → `partial_swap_unexpected`.
+- **Map:** fo16's minority `rows`/`cols`/`par` must equal fo7's literally → `map_same`.
+- **Token** (unchanged from b697 so the two boots compare directly):
+  `pass_constb_<flat|rail>_swap_<xrail|b0rail|flat|inert>_map_<same|differs|na>`.
+
+**Prediction: `pass_constb_flat_swap_xrail_map_same`** — fo17 flat at `0xf04040bf` (b697's fo15
+was flat, and the constant is now distinct from both reference states), fo16 with the rail in
+byte 3 under XYZW and the same 256-row quads as fo7; the token must be the same in either
+reference state. If fo17 rails, the immediate is overridden too and the anomaly is after the FS
+write (`pass_constb_rail_swap_xrail_map_same`).
+
+**Refusals.** `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_not_same_height`, `partial_constb_unexpected`,
+`partial_swap_unexpected`, `partial_reference_changed` (now only when a reference is in neither
+measured state, or no band fo6/fo7 majority is joined), plus b696/b697's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains `fo17` (`const_b 0.75`, marker `0xf0`) and build `b698`;
+`tools/b698-verdict.sh` (prints a `REFS:` line naming the boot's reference state);
+`tools/b698-fixtures.py` (56 fixtures, 32 distinct verdicts, 27 deliberate duplicates, PASS —
+including `ref80` and `ref80_rail` for the 0x80 state, `swap_wrongstate` for a probe whose state
+does not match its own fo7, and `constb_regstate` for the register state written instead of the
+immediate); `tools/b698-run.sh`. `ir3.py check` verifies `kIr3ConstB75` and marker `0xf0`.
+
+---
+
+## §7.269 b698 RESULT — the probes are well-formed, but the references read `0xbf` (fo17's own immediate), and the verdict of record is `invalid_no_rowhist` from a garbled console line
+
+**Boot.** `out/b698-b1.img` `0e35f44c…`, `b2` `28989b85…`, cmdline from `out/cmdline-good.txt`
+(`op2gt=1`, `op2_deadline=280 op2_maxboot=300`), 90 s per boot, cycle exit 0, `out/b698-cycle.log`
+997,661 B, `=== captured 997661 bytes` in `out/b698-run.log`. The first cycle attempt captured 0
+bytes (the 90 s window closed before the ring was replayed); the capture of record is the re-run.
+8 band draws (`b587 M3 surface 2 box 64`), all `landed 4 changed 4096/4096`, `fences 4/4` on the
+control draws, 19 witness lines all parsing (21 fields), heights fo6/fo17 512, fo7/fo16 256,
+`swap 3` only for fo16, `mrt0 0`; decode `b698 CONSTB 1242x512 prog ca_uber_fragment_lp0_cp0_fo17
+B imm 0x3f400000 word 0x20444000 G r2.x R r3.x`. The 56-fixture suite passed before the flash.
+
+**The verdict of record: `invalid_no_rowhist`** (exit 1) — `fo6 seq 285 slot 0x404040ff carries a
+histogram count of 144 but the per-row/col/parity lines are missing (rows='yes', cols='', par='')`.
+Cause: the console interleaved `PROC_EXIT: pid=368[lsd] … USER_FATAL_ABORT` text into the
+`surface cols seq 285 slot 0x404040ff` line, truncating it mid-hex, and the `surface par seq 285`
+line was lost. The second pass of fo6 (seq 285) is the same box as the first (seq 277); the
+harness refuses because the map is incomplete, and the refusal is not amended here. Section 12
+(the reference criterion) is never reached in a refused boot, so b698 has **no** `pass_*` token.
+
+**What the capture measured** (observations, not a verdict):
+
+| box | surface histogram | control (driver page) |
+|---|---|---|
+| fo6 (277, 285) | `0x404040bf` ×3840, `0x40404000` ×112, `0x404040ff` ×144 | `0x404040bf` |
+| fo7 (279, 287) | `0x604040bf` ×3824, `0x60404000` ×119, `0x604040ff` ×153 | `0x604040bf` |
+| fo17 (281, 289) | `0xf04040bf` ×4096 — **1 distinct, flat** | `0xf04040bf` |
+| fo16 (283, 291) | `0xbf4040e0` ×3824, `0x004040e0` ×119, `0xff4040e0` ×153 | `0xbf4040e0` |
+
+- **fo17 (constant B = 0.75):** flat at `0xf04040bf` — the immediate `0xbf` was written in all
+  4096 fragments and the rail is absent. G/R `0x40` = fo6's G/R in the same boot.
+- **fo16 (COLOR_SWAP = 3, XYZW):** majority `0xbf4040e0` — the swap is applied (marker `0xe0` in
+  byte 0, the shader's x in byte 3), the minority rails are in **byte 3** on 119/153 quads, and
+  the `rows`/`cols`/`par` strings are byte-identical to fo7's (checked for both rails).
+- **The arm sweep and boot draws are unchanged:** seq 259 `0x40800000` ×3952 + `0x408000ff` ×144,
+  seq 261 `0x60800000` ×3943 + `0x608000ff` ×153, seq 263 `0x40404040` ×4096; boot draws seq 1
+  `0xffbf8040`, seq 3 `0xff800000`.
+
+**The anomaly: the reference's slot-0 byte is `0xbf`.** fo6's majority `0x404040bf` and fo7's
+`0x604040bf` carry `0xbf` in byte 0 — the B byte, which the references read from the slot-0
+input register (r1.x for fo6, r4.x for fo7), and which has been `0x40` (b696) or `0x80` (b697)
+before. `0xbf` is exactly fo17's immediate (0.75). In b698's stream the references precede fo17 in
+each pass, so the byte is not from fo17 of the same pass (the ring is circular, so an earlier
+pass's fo17 cannot be excluded as its source); and the b698 reference criterion named only
+`0x40`/`0x80`, so even a clean capture would have refused `partial_reference_changed`. The probes
+themselves read exactly as b698 predicted (fo17 flat, fo16 xrail, map same) but that was never
+adjudicated.
+
+**What b698 leaves open.** Is the reference's slot-0 byte the band's own immediate (the register
+the reference reads is left holding the previous constant-B probe's immediate), or is `0xbf` an
+independent third state that merely equals fo17's constant? b699 moves the constant to 0.6
+(`0x99`), equal to none of `0x40`, `0x80`, `0xbf`.
+
+---
+
+## §7.270 b699 PRE-REGISTERED — the constant-B probe with the third constant (fo18, 0.6 → 0x99): does the reference's slot-0 byte follow the band's immediate?
+
+**One device variable against b698:** the constant-B probe's constant, in a new program **fo18**
+(index 18, marker `0x50`) so fo17 keeps its b698 meaning (unselected):
+
+| slot | instruction | words |
+|---|---|---|
+| 0 | B ← 0.6 (immediate, dst r0.x) | `0x3f19999a 0x20444000` |
+| 1 | G ← r2.x, c0.x | `0x10100008 0x40C00001` |
+| 2 | R ← r3.x, c0.x | `0x1010000c 0x40C00002` |
+| 3 | A ← 0x50 | `0x3ea0a0a1 0x20444003` |
+| 4 | end | `0x00000000 0x03000000` |
+
+0.6 quantises to `0x99` (153/255 exactly): equal to none of the states the reference byte has
+been seen in (`0x40`, `0x80`, `0xbf`), neither rail. A majority of `0x50404099` (WZYX: marker
+`0x50` in byte 3, R/G `0x40`, B `0x99`) therefore says the immediate was written.
+
+**Everything else is b698's stream:** cycle `fo6/fo7/fo18/fo16` (slot 2 fo18 @512, slot 3 fo16
+@256), `hlsq1 0x02040100`, `clip 0x018b0000`, `hlsq3 0x3f3f3f3f`, `fsfp 4`, `vsfp 2`,
+`COLOR_SWAP = 3` only for fo16. Identity `b699 CONSTB60 -- …`; per-draw witness `b699 CONSTB60
+band WxH prog <name> hlsq1 … swap S mrt0 0`; decode `b699 CONSTB WxH prog
+ca_uber_fragment_lp0_cp0_fo18 B imm 0x3f19999a word 0x20444000 G r2.x R r3.x -- constant-B probe:
+B is mov.f32f32 r0.x, 0.6 (0x99), not a register read`.
+
+**The criterion, written before the flash.** The reference's slot-0 byte is accepted in the
+**four named states** — `0x40` (b696), `0x80` (b697), `0xbf` (b698), `0x99` (fo18's own
+immediate) — with R/G `0x40`, marker in byte 3, minority a byte-0 rail `0x00`/`0xff` with R/G at
+the majority (arm-sweep forms `0x40800000`/`0x60800000` stay accepted for a joined sweep box);
+both references must agree on the byte. The measured state is **part of the token** (it is the
+question, not a refusal): `0x99` → `ref_follows`, `0xbf` → `ref_bf`, `0x80` → `ref_80`, `0x40` →
+`ref_40`; a disagreement or a fifth state → `partial_reference_changed`.
+- **fo18** majority must be `0x50404099`, G/R `0x40`, class `rail0_kind`: flat → `constb_flat`;
+  byte-0 rail → `constb_rail`; anything else → `partial_constb_unexpected`.
+- **fo16** majority must be XYZW of the same boot's fo7 majority, `(fo7.B << 24) | 0x4040e0`
+  (`0x994040e0` if fo7 reads `0x99`, `0xbf4040e0` if `0xbf`, `0x804040e0` if `0x80`,
+  `0x404040e0` if `0x40`); minority byte 3 → `swap_xrail`, byte 0 → `swap_b0rail`, none →
+  `swap_flat`, inert `0xe0404040` + byte-0 rail → `swap_inert`; else `partial_swap_unexpected`.
+- **Map:** fo18's minority `rows`/`cols`/`par` must equal fo6's literally (when it rails),
+  fo16's must equal fo7's → `map_same`.
+- **Token:** `pass_constb_<flat|rail>_ref_<follows|bf|80|40>_swap_<xrail|b0rail|flat|inert>_map_<same|differs|na>`.
+
+**Prediction: `pass_constb_flat_ref_follows_swap_xrail_map_same`** — the references read
+`0x40404099`/`0x60404099` (the slot-0 byte follows the band's own immediate), fo18 flat at
+`0x50404099`, fo16 `0x994040e0` with the rail in byte 3 and fo7's quads. If the references read
+`0xbf` again the token is `…_ref_bf_…` and the b698 value was not the probe's constant; `0x40` or
+`0x80` means the byte is an independent state (`…_ref_40_…` / `…_ref_80_…`).
+
+**Refusals.** `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_not_same_height`, `partial_constb_unexpected`,
+`partial_swap_unexpected`, `partial_reference_changed` (now only when a reference is outside the
+four named states or the two references disagree), plus b698's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains `fo18` (`const_b 0.6`, marker `0x50`) and build `b699`
+(`DEFAULT_BUILD = "b699"`); `tools/b699-verdict.sh` (prints `REFS: … -- reference state <r>`);
+`tools/b699-fixtures.py` (59 fixtures, 36 distinct verdicts, 30 deliberate duplicates, PASS —
+including `ref_bf`/`ref_80`/`ref_40` for the three other named states, `refdisagree` for a
+reference split, `constb_regstate` for the register state written instead of the immediate);
+`tools/b699-run.sh` (blocklist extended with the b698 pair). `ir3.py check` verifies
+`kIr3ConstB60` and marker `0x50`. Images: `out/b699-b1.img` `2293edc3…`, `out/b699-b2.img`
+`6f13985b…`.
+
+---
+
+## §7.271 b699 RESULT — `pass_constb_flat_ref_follows_swap_xrail_map_same`: the reference's slot-0 byte follows the band's own constant-B immediate
+
+**Boot.** `out/b699-b1.img` `2293edc3…`, `b2` `6f13985b…`, cmdline from `out/cmdline-good.txt`
+(`op2gt=1`, `op2_deadline=280 op2_maxboot=300`), 90 s per boot, cycle exit 0, `out/b699-cycle.log`
+995,741 B, `=== captured 995741 bytes`. 10 band draws (`landed 4 changed 4096/4096`), `fences
+4/4`, 20 witness lines all parsing (21 fields): fo6/fo18 `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z
+clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0` @512, fo7/fo16 @256 with fo16
+`swap 3`; decode `b699 CONSTB 1242x512 prog ca_uber_fragment_lp0_cp0_fo18 B imm 0x3f19999a word
+0x20444000 G r2.x R r3.x`. 59-fixture suite PASS before the flash.
+
+**The verdict of record: `pass_constb_flat_ref_follows_swap_xrail_map_same`** (exit 0) — the
+pre-registered prediction of §7.270, first try.
+
+| box | surface histogram | control (driver page) |
+|---|---|---|
+| fo6 (277, 285) | `0x40404099` ×3840, `0x40404000` ×112, `0x404040ff` ×144 | `0x40404099` |
+| fo7 (279, 287) | `0x60404099` ×3824, `0x60404000` ×119, `0x604040ff` ×153 | `0x60404099` |
+| fo18 (281, 289) | `0x50404099` ×4096 — **1 distinct, flat** | `0x50404099` |
+| fo16 (283, 291) | `0x994040e0` ×3824, `0x004040e0` ×119, `0xff4040e0` ×153 | `0x994040e0` |
+
+- **The reference's slot-0 byte is `0x99`** — fo6 `0x40404099`, fo7 `0x60404099`: the byte that
+  read `0x40` (b696), `0x80` (b697) and `0xbf` (b698) now equals fo18's immediate `0x99` (0.6).
+  It follows the band's constant-B immediate, so it is **not** an independent per-draw state:
+  the register the references read (r1.x for fo6, r4.x for fo7) is left holding the band's own
+  constant. b698's `0xbf` was the probe's constant, not a third state.
+- **fo18** is flat at `0x50404099`: the immediate `0x99` was written in all 4096 fragments, the
+  rail is absent (as in b698's fo17), G/R `0x40` = fo6's G/R in the same boot.
+- **fo16** (COLOR_SWAP = 3) majority `0x994040e0`, rail in byte 3 on 119/153 quads, `par`
+  `ee 17 eo 34 oe 34 oo 34` / `ee 51 eo 34 oe 34 oo 34` = fo7's, `rows`/`cols`/`par` identical
+  to fo7's → `map_same`.
+- **Unchanged:** arm sweep seq 259 `0x40800000` ×3952 + `0x408000ff` ×144, seq 261 `0x60800000`
+  ×3943 + `0x608000ff` ×153, seq 263 `0x40404040` ×4096; boot draws seq 1 `0xffbf8040`, seq 3
+  `0xff800000`.
+
+**What this establishes.** The slot-0 read (the B input of fo6 and fo7) is not a stable
+FRAGCOORD value of its own: it takes the value of the band's last constant-B immediate. Every
+reference box in the band therefore carries the probe's constant in its B byte whenever a
+constant-B probe has run in that stream — which is why b698's references read `0xbf`. The
+pre-registered reading of the rail is confirmed: the rail appears only when B is a register read
+(fo6/fo7/fo16 rail in the B channel; fo17/fo18 flat), so the railing is a property of the shader's
+register read of that slot, and the color-swap rail follows the shader's x into byte 3 under
+XYZW. What remains open is the mechanism: which state the constant-B immediate is written into (the
+constant store of the band's page, or the SP's input state) that the reference draws then read as
+their slot-0 input.
+
+---
+
+## §7.272 b700 PRE-REGISTERED — the constant reset (fo19: B,G,R ← c0.x = 1/1242 → 0x00): does the reference's slot-0 byte follow the last draw's B output?
+
+**The question.** b699 (§7.271) measured the reference slot-0 byte at `0x99` — the band's own
+constant-B immediate (history: `0x40` b696, `0x80` b697, `0xbf` b698, `0x99` b699). Two
+mechanisms fit:
+
+- **A. the previous draw's B output** — the register file persists across draws, the slot read
+  returns the last draw's `r0.x` (the instruction's regid is ignored, b678), and the constant-B
+  probe was visible only because its immediate IS its B output;
+- **B. a state the constant-B immediate writes** — the immediate reaches slot 0 without passing
+  through the B output channel.
+
+**One device variable against b699:** slot 3 (fo16, the color-swap probe) is replaced by **fo19**,
+the constant reset (index 19, marker `0x78`, `cat 1`, no immediate):
+
+| slot | instruction | words |
+|---|---|---|
+| 0 | B ← c0.x (`mov.f32f32 r0.x, c0.x`) | `0x00000000 0x20244000` |
+| 1 | G ← c0.x (`mov.f32f32 r0.y, c0.x`) | `0x00000000 0x20244001` |
+| 2 | R ← c0.x (`mov.f32f32 r0.z, c0.x`) | `0x00000000 0x20244002` |
+| 3 | A ← 0x78 | `0x3ef0f0f1 0x20444003` |
+| 4 | end | `0x00000000 0x03000000` |
+
+The constant is the band's own FS constant page `kFsConst`: `c0.x = kFsConst[0] = 0x3a5310e7 =
+1/1242`, which quantises to UNORM8 `0x00`. (The cat1 constant-source form is bits 53:54 = `01`;
+`kIr3CopyConst` measures `0x20244000`.) fo19 is the last draw before the next pass's fo6, so the
+next references read its output. The cycle is `fo6/fo7/fo18/fo19` (slot 2 fo18 @512 unchanged
+from b699: B ← immediate 0.6 → `0x99`; slot 3 fo19 @256). Everything else is b699's stream:
+`hlsq1 0x02040100`, `clip 0x018b0000`, `hlsq3 0x3f3f3f3f`, `fsfp 4`, `vsfp 2`, `COLOR_SWAP = 0`
+for every program in the cycle (fo16 is unselected). Identity `b700 CONSTC -- the band runs
+fo6/fo7/fo18/fo19 …`; per-draw witness `b700 CONSTC band WxH prog <name> hlsq1 … swap S mrt0 0`;
+decode `b700 CONSTC WxH prog ca_uber_fragment_lp0_cp0_fo19 B 0x00000000/0x20244000 G
+0x00000000/0x20244001 R 0x00000000/0x20244002 -- constant reset: B,G,R are mov.f32f32
+r0.{x,y,z}, c0.x (1/1242 -> 0x00), no immediate` (fo18's decode is unchanged: `b699 CONSTB …`).
+
+**The criterion, written before the flash.** The reference's slot-0 byte is accepted in the
+**five named states** — `0x40`, `0x80`, `0xbf`, `0x99`, and `0x00` (fo19's B output); when the
+byte is `0x00` the 0x00-rail fragments merge into the majority, so the box is
+`0x40404000`/`0x60404000` ×3952/×3943 with a `0xff` rail ×144/×153 — the shape of the arm
+sweep's `0x40800000`/`0x60800000` boxes (arm-sweep forms stay accepted for a joined sweep box);
+both references must agree. The measured state is the answer, not a refusal: `0x00` == fo19's B
+byte → `ref_prevb` (mechanism A), `0x99` → `ref_imm` (mechanism B), `0xbf` → `ref_bf`, `0x80` →
+`ref_80`, `0x40` → `ref_40`; a disagreement or another state → `partial_reference_changed`.
+- **fo19** majority must be `0x78bbbbbb` with B = G = R (the pre-registered value `0x78000000`),
+  `fo19_kind`: flat → `constc_flat`; a single-channel rail minority (one of B/G/R replaced by
+  `0x00`/`0xff`, A at the marker) → `constc_rail`; anything else → `partial_constc_unexpected`.
+- **fo18** unchanged from b699: majority `0x50404099`, G/R `0x40`; flat → `constb_flat`, byte-0
+  rail → `constb_rail`; else `partial_constb_unexpected`.
+- **Map:** fo18's minority rows/cols/par must equal fo6's, fo19's must equal fo7's → `map_same`.
+- **Token:** `pass_constc_<flat|rail>_ref_<prevb|imm|bf|80|40>_map_<same|differs|na>`.
+
+**Prediction.** Mechanism A → **`pass_constc_flat_ref_prevb_map_na`**: fo19 flat at `0x78000000`
+(B=G=R=0x00), fo18 flat at `0x50404099`, the references `0x40404000`/`0x60404000` with the 0xff
+rail (3952+144 / 3943+153). Mechanism B → **`pass_constc_flat_ref_imm_map_na`**: the references
+stay `0x40404099`/`0x60404099` (with their 0x00/0xff rails, b699's boxes) although fo19 output
+B = 0x00. `ref_bf`/`ref_80`/`ref_40` mean neither fo19's output nor fo18's immediate reached the
+references.
+
+**Refusals.** `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_not_same_height`, `partial_constc_unexpected`,
+`partial_constb_unexpected`, `partial_reference_changed`, plus b699's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains `fo19` (`reads [None,None,None]`, `const_c 0`, marker `0x78`,
+`MOV_CONST_CTRL = 0x20244000`), `mov_const()`, `verify-cat1` for the constant-source form, and
+build `b700` (`DEFAULT_BUILD = "b700"`); `tools/b700-verdict.sh` (prints `REFS: … -- reference
+state <r>`, `CONSTC: …`, `CONSTB: …`, `MAP: …`); `tools/b700-fixtures.py` (57 fixtures, 36
+distinct verdicts, 22 deliberate duplicates, PASS — baseline `predicted` mechanism A, `mech_b`
+mechanism B, `ref_bf`/`ref_80`/`ref_40`, `constc_rail_same`/`diff`/`imm`, `constb_rail_*`,
+refusals); `tools/b700-run.sh` (blocklist extended with the b699 pair `2293edc3`/`6f13985b`).
+Images: `out/b700-b1.img` `55fb687f…`, `out/b700-b2.img` `0ad3a9be…`.
+
+---
+
+## §7.273 b700 RESULT — verdict of record `partial_reference_changed`; the measurement answers the question: mechanism A (the slot-0 byte is the previous draw's B output) and the G/R reads follow the previous draw's G/R output too
+
+**Boot.** `out/b700-b1.img` `55fb687f…`, `b2` `0ad3a9be…`, cmdline from `out/cmdline-good.txt`
+(`op2gt=1`, `op2_deadline=280 op2_maxboot=300`), 90 s per boot, cycle exit 0, `out/b700-cycle.log`
+992,285 B, `=== captured 992285 bytes`. 10 band draws all `landed 4 changed 4096/4096`, 20 witness
+lines all parsing (fo6/fo18 @512, fo7/fo19 @256, `swap 0 mrt0 0`), `fences 4/4`, decode lines
+matching ir3's words (fo19 `B 0x00000000/0x20244000 G 0x00000000/0x20244001 R
+0x00000000/0x20244002`; fo18 `B imm 0x3f19999a word 0x20444000 G r2.x R r3.x`). 57-fixture suite
+PASS before the flash. Every precondition passed (closure, identity, fences, band, geometry,
+witness, encoding, bbox, markers, coverage, row sums); the verdict stopped at the reference state.
+
+**The verdict of record: `partial_reference_changed`** (exit 1): the pre-registered reference
+state for slot-0 byte `0x00` named the box `0x40404000`/`0x60404000` (R/G `0x40`); the boot's
+references read `0x40000000`/`0x60000000` (R/G `0x00`). The refusal stands as the record: the
+pre-registration's assumption that R/G stay `0x40` failed.
+
+| box | surface histogram |
+|---|---|
+| fo6 (277, 285) | `0x40000000` ×3952, `0x400000ff` ×144 |
+| fo7 (279, 287) | `0x60000000` ×3943, `0x600000ff` ×153 |
+| fo18 (281, 289) | `0x50000099` ×4096 — **1 distinct, flat** |
+| fo19 (283, 291) | `0x78000000` ×4096 — **1 distinct, flat** |
+
+- **fo19 = the constant reset, exactly as pre-registered**: `0x78000000` flat (B=G=R=`0x00`, A
+  the `0x78` marker), `c0.x = kFsConst[0] = 1/1242 = 0x3a5310e7` quantised to `0x00`; no rail,
+  no immediate.
+- **The reference slot-0 byte is `0x00` = fo19's B output, not fo18's immediate `0x99`**:
+  mechanism A — the slot read returns the previous draw's B output. b699's `0x99` was fo18's
+  own B output read back by the next draw; b696–b698's `0x40`/`0x80`/`0xbf` likewise the
+  constant-B probe's own B output.
+- **The G/R reads moved too**: fo18 is `0x50000099` (B=`0x99` its immediate, G/R `0x00` =
+  fo7's G/R output); the references are `0x40000000`/`0x60000000` (R=G=`0x00`). So the `0x40`
+  in G/R in b696–b699 was not a fixed register value: it was the previous draw's G/R output in
+  a cycle closed at `0x40` (every draw read r2/r3/r5/r6, each returning the previous draw's
+  G/R output). With fo19 writing G/R=`0x00` the whole cycle moved to `0x00`.
+- **The rail is unchanged**: the `0xff` rail is 144 quads @512 / 153 @256 with rows/cols/par
+  byte-identical to b699's fo6/fo7 `0xff` rails (fo6 par `ee 48 eo 32 oe 32 oo 32`; fo7 par
+  `ee 51 eo 34 oe 34 oo 34`). The `0x00`-rail fragments (112 @512 / 119 @256) merged into the
+  majority: 3840+112=3952, 3824+119=3943 — the merge counts pre-registered in §7.272.
+- **Unchanged**: arm sweep seq 259 `0x40800000` ×3952 + `0x408000ff` ×144, seq 261 `0x60800000`
+  ×3943 + `0x608000ff` ×153, seq 263 `0x40404040` ×4096; boot draws seq 1 `0xffbf8040`, seq 3
+  `0xff800000`. Control boxes seq 276/278/280/282 mirror the surface majority with their own
+  minority counts (108/162).
+
+**What this establishes / leaves open.** Mechanism A: the read of a slot returns the previous
+draw's same-channel output (the regid is ignored, b678) for B, G and R alike — B followed
+fo19's B (`0x00`) and G/R followed fo19's G/R (`0x00`). Because all three channels are `0x00`
+in b700, this boot does not separate "G/R follow prev G/R" from "G/R follow prev B"; a probe
+writing distinct B/G/R (e.g. B ← c0.x = `0x00`, G ← 0.5 = `0x80`, R ← 0.75 = `0xbf`) would
+separate them, and the mechanism-A token would fire if the criterion accepts R/G = the previous
+draw's G/R. The pre-registered prediction `pass_constc_flat_ref_prevb_map_na` was right about
+the mechanism, the B byte, fo19's flatness and the merge counts; it was wrong only about R/G
+(predicted `0x40`, measured `0x00`) — a criterion assumption, not a harness defect (57
+fixtures PASS).

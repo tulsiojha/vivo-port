@@ -103,6 +103,9 @@ MOV_IMM_CTRL = 0x20444000      # measured template (cat1, source form 53:54=10)
 # not measured -- see the header.  The immediate word is the same instruction,
 # so clearing those two bits changes the source form and nothing else.
 MOV_GPR_CTRL = MOV_IMM_CTRL & ~(0x3 << 21)
+# b700 -- the CONSTANT source form is 01 in the same bits (ir3-cat1.xml
+# mov-const: pattern low=53 high=54 -> 01; kIr3CopyConst measures 0x20244000).
+MOV_CONST_CTRL = (MOV_IMM_CTRL & ~(0x3 << 21)) | (0x1 << 21)
 END = (0x00000000, 0x03000000)  # measured; the terminator every program uses
 
 CONST_MARKER = 0x1000          # #multisrc-const: bits 11:13 = "x10"
@@ -149,6 +152,18 @@ def mov_gpr(dst_reg, dst_comp, s_reg, s_comp):
     """
     lo = regid(s_reg, s_comp)
     hi = MOV_GPR_CTRL | regid(dst_reg, dst_comp)
+    return lo, hi
+
+
+def mov_const(dst_reg, dst_comp, cidx, ccomp):
+    """`mov.f32f32 rD.c, cN.c` -- cat1 with a constant source (fo13/fo19).
+
+    ir3-cat1.xml `mov-const`: bits 0:10 are the #reg-const (swiz 0:1, const
+    2:10), bits 11:31 are zero, bits 53:54 are 01.  kIr3CopyConst's measured
+    words 0x00000000 0x20244000 .. 0x00000003 0x20244003 are c0.{x,y,z,w}.
+    """
+    lo = regid(cidx, ccomp)
+    hi = MOV_CONST_CTRL | regid(dst_reg, dst_comp)
     return lo, hi
 
 
@@ -247,6 +262,56 @@ PROGS = [
          order=[2, 1, 0],
          why="b696 THE READ-ORDER PROBE: fo11's two r1.x reads in swapped "
              "slots (R first, B last)"),
+    # b697 -- THE CONSTANT-B PROBE.  fo6 with its B slot replaced by a cat1
+    # `mov.f32f32 r0.x, <immediate>` (the instruction class fo2/kIr3MovQuarter
+    # already uses for r0.x: 0x3e800000 0x20444000).  G and R stay fo6's
+    # `mul r0.{y,z}, r{2,3}.x, c4.x`.  `reads` is (B, G, R): B has no register
+    # source, so reads[0] is None and `const_b` carries the immediate.
+    dict(name="fo15", index=15, marker=0xD0, cat=2,
+         reads=[None, (2, 0), (3, 0)], const_b=0.5,
+         why="b697 THE CONSTANT-B PROBE: fo6 with B <- mov.f32f32 r0.x, 0.5 "
+             "(immediate) instead of mul r0.x, r1.x, c4.x"),
+    # b697 -- THE COLOR-SWAP PROBE.  fo7's three reads (r4,r5,r6 -> B,G,R) with
+    # its own marker; the draw's RB_MRT[0].BUF_INFO.COLOR_SWAP is 3 (XYZW)
+    # instead of 0 (WZYX), so the shader's x component lands in byte 3 of the
+    # dword instead of byte 0.  The swap is a property of the DRAW, not the
+    # program, so `swap` is carried here for the witness expectation only.
+    dict(name="fo16", index=16, marker=0xE0, cat=2, reads=[(4, 0), (5, 0), (6, 0)],
+         swap=3,
+         why="b697 THE COLOR-SWAP PROBE: fo7's instructions with the draw's "
+             "RB_MRT[0].BUF_INFO.COLOR_SWAP=3 (XYZW) instead of 0 (WZYX)"),
+    # b698 -- THE CONSTANT-B PROBE WITH AN UNIMPEACHABLE CONSTANT.  fo15's
+    # shape (fo6's G and R reads, B from a cat1 immediate) with the immediate
+    # 0.75 instead of 0.5: 0.75 quantises to 0xbf, which is neither of the two
+    # states the FRAGCOORD input register has been measured in (0x40 = 311,
+    # 0x80 = 621) and neither rail (0x00/0xff).  b697's fo15 read 0xd0404080
+    # in a boot whose reference read 0x80, so the B byte alone could not say
+    # whether the immediate or the register was written.  0xbf can.
+    dict(name="fo17", index=17, marker=0xF0, cat=2,
+         reads=[None, (2, 0), (3, 0)], const_b=0.75,
+         why="b698 THE CONSTANT-B PROBE, DISTINCT CONSTANT: fo6 with "
+             "B <- mov.f32f32 r0.x, 0.75 (0xbf) instead of mul r0.x, r1.x, c4.x"),
+    # b699 -- THE CONSTANT-B PROBE WITH THE CONSTANT 0.6 (0x99).  b698's fo17
+    # wrote 0.75 and its references read 0x404040bf / 0x604040bf: the input
+    # register's B byte equalled the probe's own constant (0.75), exactly as
+    # b697's 0.5 did.  The reference B byte has been 0x40 (b696), 0x80
+    # (b697), 0xbf (b698).  fo18 writes 0.6 -> 0x99 (153/255 exactly), which
+    # is none of those and neither rail; the boot says whether the reference
+    # follows the constant (0x99) or not.
+    dict(name="fo18", index=18, marker=0x50, cat=2,
+         reads=[None, (2, 0), (3, 0)], const_b=0.6,
+         why="b699 THE CONSTANT-B PROBE, THIRD CONSTANT: fo6 with "
+             "B <- mov.f32f32 r0.x, 0.6 (0x99) instead of mul r0.x, r1.x, c4.x"),
+    # b700 -- THE CONSTANT RESET.  fo19's B, G and R are all cat1
+    # `mov.f32f32 r0.{x,y,z}, c0.x` -- the band's FS constant c0.x is
+    # kFsConst[0] = 1/1242 = 0x3a5310e7, which quantises to 0x00, so the
+    # box is 0x78000000 (A the 0x78 marker) with no immediate in the B
+    # slot.  `reads` is (B, G, R) and each channel is None (no register);
+    # `const_c` names the constant component all three read (c0.x = 0).
+    dict(name="fo19", index=19, marker=0x78, cat=1,
+         reads=[None, None, None], const_c=0,
+         why="b700 THE CONSTANT RESET: B,G,R <- mov.f32f32 r0.{x,y,z}, c0.x "
+             "(1/1242 -> 0x00), no immediate, marker 0x78"),
 ]
 
 CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
@@ -492,8 +557,62 @@ BUILDS = {
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                  fsfp=4, vsfp=2),
+    # b697 -- THE FRAGMENT-OUTPUT ISOLATION (docs/11 7.266).  Two probes, each
+    # against a same-height reference in one 4-slot cycle (the band alternates
+    # 512/256 per slot, so even slots are 1242x512 and odd slots 1242x256):
+    #   slot 0  fo6  @512  reference (b696's 0x40404040, 112/144)
+    #   slot 1  fo7  @256  reference (b696's 0x60404040, 119/153)
+    #   slot 2  fo15 @512  constant-B: B <- mov.f32f32 r0.x, 0.5 (immediate)
+    #   slot 3  fo16 @256  swap: fo7's reads with COLOR_SWAP=3 (XYZW)
+    # Everything else is b696's stream: hlsq1 0x02040100, clip 0x018b0000,
+    # hlsq3 0x3f3f3f3f, fsfp 4 vsfp 2.
+    "b697": dict(ident="b697 ISOLATE",
+                 cycle=["fo6", "fo7", "fo15", "fo16"], disc="fo16",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
+    # b698 -- THE CONSTANT-B PROBE WITH AN UNIMPEACHABLE CONSTANT (docs/11
+    # 7.267).  b697's capture refused on its references: the slot-0 input
+    # byte read 0x80 (621) instead of 0x40 (311) in every band draw of the
+    # boot, the documented 621<->311 flip of the FRAGCOORD register.  The
+    # b698 verdict judges the references in either state and the probes
+    # against the same boot's references; the device variable is one word:
+    # fo15's immediate 0.5 (0x80, equal to the 0x80 reference state) becomes
+    # fo17's 0.75 (0xbf, equal to neither state and neither rail).  Cycle:
+    #   slot 0  fo6  @512  reference
+    #   slot 1  fo7  @256  reference
+    #   slot 2  fo17 @512  constant-B: B <- mov.f32f32 r0.x, 0.75 (immediate)
+    #   slot 3  fo16 @256  swap: fo7's reads with COLOR_SWAP=3 (XYZW)
+    "b698": dict(ident="b698 CONSTB75",
+                 cycle=["fo6", "fo7", "fo17", "fo16"], disc="fo16",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
+    # b699 -- b698's stream entry for entry; the ONE device variable is the
+    # constant-B probe's constant: fo17 (0.75 -> 0xbf, equal to the reference
+    # state b698 measured) becomes fo18 (0.6 -> 0x99, equal to none of the
+    # reference states measured so far: 0x40, 0x80, 0xbf).
+    "b699": dict(ident="b699 CONSTB60",
+                 cycle=["fo6", "fo7", "fo18", "fo16"], disc="fo16",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
+    # b700 -- b699's stream with fo16's slot given to fo19: the constant
+    # reset (B,G,R <- c0.x = 1/1242 -> 0x00, no immediate).  fo19 is the
+    # last draw before the next pass's fo6, so if the references' slot-0
+    # read is the previous draw's B output they read 0x00; if it is a
+    # state the constant-B immediate writes they stay at fo18's 0x99.
+    "b700": dict(ident="b700 CONSTC",
+                 cycle=["fo6", "fo7", "fo18", "fo19"], disc="fo19",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b696"
+DEFAULT_BUILD = "b700"
 
 
 def build(tag=None):
@@ -527,6 +646,16 @@ def program(p):
     src = {0: b, 1: g, 2: r}
     out = []
     for comp in order:
+        # b697: a channel can be an immediate instead of a register read
+        # (fo15's B slot).  The instruction is the cat1 mov-imm form fo2 uses.
+        if comp == 0 and "const_b" in p:
+            out += list(mov_imm(0, 0, p["const_b"]))
+            continue
+        # b700: a channel can be a constant source instead of a register
+        # (fo19's three channels, all mov.f32f32 r0.{x,y,z}, c0.x).
+        if src[comp] is None:
+            out += list(mov_const(0, comp, p.get("const_c", 0), 0))
+            continue
         reg, scomp = src[comp]
         out += list(read_instr(cat, comp, reg, scomp))
     out += list(mov_imm(0, 3, p.get("alpha_imm", p["marker"] / 255.0)))
@@ -566,12 +695,36 @@ def main(argv):
         return 0
     if cmd == "progs":
         for p in PROGS:
-            print("/* %s: marker 0x%02x, cat %d, B<-r%d G<-r%d R<-r%d */" % (
-                p["name"], p["marker"], p.get("cat", 2),
-                p["reads"][0][0], p["reads"][1][0], p["reads"][2][0]))
+            bsrc = ("imm %g" % p["const_b"]) if "const_b" in p else \
+                ("r%d" % p["reads"][0][0] if p["reads"][0] is not None else
+                 "c%d" % p.get("const_c", 0))
+            gsrc = "r%d" % p["reads"][1][0] if p["reads"][1] is not None \
+                else "c%d" % p.get("const_c", 0)
+            rsrc = "r%d" % p["reads"][2][0] if p["reads"][2] is not None \
+                else "c%d" % p.get("const_c", 0)
+            print("/* %s: marker 0x%02x, cat %d, B<-%s G<-%s R<-%s */" % (
+                p["name"], p["marker"], p.get("cat", 2), bsrc, gsrc, rsrc))
             w = program(p)
             for i in range(0, 10, 2):
                 print("\t0x%08xU, 0x%08xU," % (w[i], w[i + 1]))
+        return 0
+    if cmd == "words":
+        # b697: the ten dwords of one program, so a verdict can check the
+        # driver's log against the rules' output instead of a second literal.
+        for p in PROGS:
+            if p["name"] == argv[2]:
+                print(" ".join("0x%08x" % x for x in program(p)))
+                return 0
+        print("unknown program %r" % argv[2])
+        return 2
+    if cmd == "swap":
+        # b697: the cycle programs whose draw carries a non-zero
+        # RB_MRT[0].BUF_INFO.COLOR_SWAP, as "name value" lines.
+        b = build(argv[2] if len(argv) > 2 else None)
+        for name in b["cycle"]:
+            q = prog_named(name)
+            if "swap" in q:
+                print("%s %u" % (name, q["swap"]))
         return 0
     if cmd == "cat":
         for p in PROGS:
@@ -609,10 +762,15 @@ def main(argv):
         return 0
     if cmd == "reads":
         # name marker B G R -- the registers each program must be decoded to
+        # (b697: a channel written from an immediate has no register, printed
+        # as `-`).
         for p in PROGS:
             b, g, r = p["reads"]
-            print("%s 0x%02x %d %d %d" % (p["name"], p["marker"],
-                                          b[0], g[0], r[0]))
+            print("%s 0x%02x %s %s %s" % (
+                p["name"], p["marker"],
+                "-" if b is None else b[0],
+                "-" if g is None else g[0],
+                "-" if r is None else r[0]))
         return 0
     if cmd == "subjects":
         # name marker excl[,excl]  -- what the verdict may treat as a subject.
@@ -766,6 +924,62 @@ def verify_cat1():
         if p.get("cat", 2) != 1:
             continue
         w = program(p)
+        if "const_c" in p:
+            # b700 -- fo19: the cat1 mov with a CONSTANT source.  Its three
+            # channel instructions have source form 01 (bits 53:54), the
+            # #reg-const c0.x in bits 0:10, bits 11:31 zero, dst r0.{x,y,z},
+            # types f32/f32; it differs from the measured immediate form in
+            # bits 53:54 and nothing else; and it obeys mov-const's XML bits.
+            pat_const = xml_patterns("mov-const")
+            if pat_const is None:
+                print("!! cannot read mov-const from ir3-cat1.xml")
+                return 2
+            for i in range(3):
+                lo, hi = w[2 * i], w[2 * i + 1]
+                where = "%s instr %d (B,G,R)" % (p["name"], i)
+                cat = (hi >> 29) & 0x7
+                opc = (hi >> 25) & 0x3
+                form = (hi >> 21) & 0x3
+                dst_type = (hi >> 14) & 0x7
+                src_type = (hi >> 18) & 0x7
+                dst = hi & 0xFF
+                if cat != 1:
+                    print("!! %-18s cat %d, not 1" % (where, cat)); bad += 1
+                if opc != 0:
+                    print("!! %-18s OPC %02b, not 00 (mov)" % (where, opc)); bad += 1
+                if form != 1:
+                    print("!! %-18s source form %02b, not 01 (const)" %
+                          (where, form)); bad += 1
+                if lo != regid(p.get("const_c", 0), 0):
+                    print("!! %-18s source 0x%08x, not #reg-const c%d.x" %
+                          (where, lo, p.get("const_c", 0))); bad += 1
+                if dst != ((0 << 2) | i):
+                    print("!! %-18s DST 0x%02x, not r0.%s" %
+                          (where, dst, "xyzw"[i])); bad += 1
+                if dst_type != 1 or src_type != 1:
+                    print("!! %-18s types dst %d src %d, not f32/f32" %
+                          (where, dst_type, src_type)); bad += 1
+                _, imm_hi = mov_imm(0, i, 0.0)
+                diff = hi ^ imm_hi
+                if diff & ~(0x3 << 21):
+                    print("!! %-18s differs from the measured immediate form "
+                          "outside bits 53:54: 0x%08x" % (where, diff)); bad += 1
+                w64 = (hi << 32) | lo
+                for f in xml_conforms(w64, pat_const):
+                    print("!! %-18s violates mov-const: %s" % (where, f))
+                    bad += 1
+            alpha = w[6]
+            got = int(round(struct.unpack("<f", struct.pack("<I", alpha))[0] * 255.0))
+            if got != p["marker"]:
+                print("!! %-18s alpha immediate 0x%08x quantises to 0x%02x, not "
+                      "the marker 0x%02x" % (p["name"], alpha, got, p["marker"]))
+                bad += 1
+            if not bad:
+                print("ok %-12s cat1 CONST source verified: bits 53:54=01, "
+                      "OPC=00, src = #reg-const c%d.x, dst r0.xyz, f32/f32, "
+                      "one field away from the measured immediate word"
+                      % (p["name"], p.get("const_c", 0)))
+            continue
         for i, (reg, comp) in enumerate(p["reads"]):
             lo, hi = w[2 * i], w[2 * i + 1]
             where = "%s instr %d (B,G,R)" % (p["name"], i)
@@ -1129,6 +1343,113 @@ def verify_ij(src="xnu/iokit/Kernel/arm/OP2GPU8916.cpp",
     else:
         print("ok BUILDS['b696'] cycle %s ends in its disc program fo14"
               % " ".join(cyc7))
+    # b697 -- b696's stream entry for entry (same clip/hlsq3/hlsq1/fp); the
+    # cycle carries two probes against same-height references: fo15 (B from
+    # an immediate) at the 512 slot and fo16 (fo7's reads, draw swap 3) at
+    # the 256 slot.
+    b8 = BUILDS.get("b697", {})
+    if (b8.get("clip") != b7.get("clip") or b8.get("hlsq3") != b7.get("hlsq3") or
+            b8.get("hlsq1") != b7.get("hlsq1") or b8.get("fsfp") != b7.get("fsfp") or
+            b8.get("vsfp") != b7.get("vsfp")):
+        print("!! BUILDS['b697'] does not carry b696's clip/hlsq3/hlsq1/fp")
+        bad += 1
+    else:
+        print("ok BUILDS['b697'] clip/hlsq3/hlsq1/fp equal b696's (one "
+              "variable per probe: the B instruction / the draw's swap)")
+    cyc8 = b8.get("cycle") or []
+    p15 = PROGS[[p["name"] for p in PROGS].index("fo15")] \
+        if any(p["name"] == "fo15" for p in PROGS) else {}
+    p16 = PROGS[[p["name"] for p in PROGS].index("fo16")] \
+        if any(p["name"] == "fo16" for p in PROGS) else {}
+    if (cyc8 != ["fo6", "fo7", "fo15", "fo16"] or
+            p15.get("const_b") != 0.5 or p15.get("reads") != [None, (2, 0), (3, 0)] or
+            p16.get("swap") != 3 or p16.get("reads") != [(4, 0), (5, 0), (6, 0)]):
+        print("!! BUILDS['b697'] cycle %s / fo15 %r / fo16 %r is not "
+              "fo6/fo7/fo15(const B 0.5)/fo16(fo7 reads, swap 3)"
+              % (" ".join(cyc8), p15.get("const_b"), p16.get("swap")))
+        bad += 1
+    else:
+        print("ok BUILDS['b697'] cycle %s -- fo15 const_b %g, fo16 swap %d"
+              % (" ".join(cyc8), p15["const_b"], p16["swap"]))
+    # b698 -- b697's stream entry for entry; the ONE device variable is the
+    # constant-B probe's constant: fo15 (0.5 -> 0x80, equal to the 0x80
+    # reference state) becomes fo17 (0.75 -> 0xbf, equal to neither reference
+    # state and neither rail).  The reference criterion is relative now; that
+    # is harness, not device.
+    b9 = BUILDS.get("b698", {})
+    if (b9.get("clip") != b8.get("clip") or b9.get("hlsq3") != b8.get("hlsq3") or
+            b9.get("hlsq1") != b8.get("hlsq1") or b9.get("fsfp") != b8.get("fsfp") or
+            b9.get("vsfp") != b8.get("vsfp")):
+        print("!! BUILDS['b698'] does not carry b697's clip/hlsq3/hlsq1/fp")
+        bad += 1
+    else:
+        print("ok BUILDS['b698'] clip/hlsq3/hlsq1/fp equal b697's (one "
+              "variable: fo15's immediate 0.5 -> fo17's 0.75)")
+    cyc9 = b9.get("cycle") or []
+    p17 = PROGS[[p["name"] for p in PROGS].index("fo17")] \
+        if any(p["name"] == "fo17" for p in PROGS) else {}
+    if (cyc9 != ["fo6", "fo7", "fo17", "fo16"] or
+            p17.get("const_b") != 0.75 or p17.get("reads") != [None, (2, 0), (3, 0)] or
+            p17.get("marker") != 0xF0 or p16.get("swap") != 3):
+        print("!! BUILDS['b698'] cycle %s / fo17 %r is not "
+              "fo6/fo7/fo17(const B 0.75, marker 0xf0)/fo16(fo7 reads, swap 3)"
+              % (" ".join(cyc9), p17.get("const_b")))
+        bad += 1
+    else:
+        print("ok BUILDS['b698'] cycle %s -- fo17 const_b %g (0x%02x), fo16 swap %d"
+              % (" ".join(cyc9), p17["const_b"],
+                 int(round(p17["const_b"] * 255.0)), p16["swap"]))
+    # b699 -- b698's stream with the constant-B probe's constant moved again:
+    # fo17 (0.75 -> 0xbf) becomes fo18 (0.6 -> 0x99).
+    ba = BUILDS.get("b699", {})
+    if (ba.get("clip") != b9.get("clip") or ba.get("hlsq3") != b9.get("hlsq3") or
+            ba.get("hlsq1") != b9.get("hlsq1") or ba.get("fsfp") != b9.get("fsfp") or
+            ba.get("vsfp") != b9.get("vsfp")):
+        print("!! BUILDS['b699'] does not carry b698's clip/hlsq3/hlsq1/fp")
+        bad += 1
+    else:
+        print("ok BUILDS['b699'] clip/hlsq3/hlsq1/fp equal b698's (one "
+              "variable: fo17's constant 0.75 -> fo18's 0.6)")
+    cyca = ba.get("cycle") or []
+    p18 = PROGS[[p["name"] for p in PROGS].index("fo18")] \
+        if any(p["name"] == "fo18" for p in PROGS) else {}
+    if (cyca != ["fo6", "fo7", "fo18", "fo16"] or
+            p18.get("const_b") != 0.6 or p18.get("reads") != [None, (2, 0), (3, 0)] or
+            p18.get("marker") != 0x50 or p16.get("swap") != 3):
+        print("!! BUILDS['b699'] cycle %s / fo18 %r is not "
+              "fo6/fo7/fo18(const B 0.6, marker 0x50)/fo16(fo7 reads, swap 3)"
+              % (" ".join(cyca), p18.get("const_b")))
+        bad += 1
+    else:
+        print("ok BUILDS['b699'] cycle %s -- fo18 const_b %g (0x%02x), fo16 swap %d"
+              % (" ".join(cyca), p18["const_b"],
+                 int(round(p18["const_b"] * 255.0)), p16["swap"]))
+    # b700 -- b699's stream with the fourth slot's program replaced: fo16
+    # (swap probe) becomes fo19 (the constant reset, B,G,R <- c0.x, marker
+    # 0x78, no immediate).  The other three slots and the stream constants
+    # are unchanged.
+    bb = BUILDS.get("b700", {})
+    if (bb.get("clip") != ba.get("clip") or bb.get("hlsq3") != ba.get("hlsq3") or
+            bb.get("hlsq1") != ba.get("hlsq1") or bb.get("fsfp") != ba.get("fsfp") or
+            bb.get("vsfp") != ba.get("vsfp")):
+        print("!! BUILDS['b700'] does not carry b699's clip/hlsq3/hlsq1/fp")
+        bad += 1
+    else:
+        print("ok BUILDS['b700'] clip/hlsq3/hlsq1/fp equal b699's (one "
+              "variable: fo16's slot -> fo19, the constant reset)")
+    cycb = bb.get("cycle") or []
+    p19 = PROGS[[p["name"] for p in PROGS].index("fo19")] \
+        if any(p["name"] == "fo19" for p in PROGS) else {}
+    if (cycb != ["fo6", "fo7", "fo18", "fo19"] or
+            p19.get("const_c") != 0 or p19.get("reads") != [None, None, None] or
+            p19.get("marker") != 0x78 or "const_b" in p19):
+        print("!! BUILDS['b700'] cycle %s / fo19 %r is not "
+              "fo6/fo7/fo18/fo19(const c0.x, marker 0x78, no immediate)"
+              % (" ".join(cycb), p19.get("const_c")))
+        bad += 1
+    else:
+        print("ok BUILDS['b700'] cycle %s -- fo19 const_c c%d.x (marker 0x%02x, "
+              "no immediate)" % (" ".join(cycb), p19["const_c"], p19["marker"]))
     return 1 if bad else 0
 
 
@@ -1298,7 +1619,10 @@ def check(path):
         # the array name the driver uses for this program
         name = {"fo6": "kIr3RegScanA", "fo7": "kIr3Scan456",
                 "fo8": "kIr3Scan789", "fo11": "kIr3Disc",
-                "fo12": "kIr3Cat1", "fo14": "kIr3DiscOrder"}[p["name"]]
+                "fo12": "kIr3Cat1", "fo14": "kIr3DiscOrder",
+                "fo15": "kIr3ConstB", "fo16": "kIr3ColorSwap",
+                "fo17": "kIr3ConstB75", "fo18": "kIr3ConstB60",
+                "fo19": "kIr3ConstC"}[p["name"]]
         at = src.find("static const uint32_t %s[" % name)
         if at < 0:
             print("!! %-12s MISSING -- no `static const uint32_t %s[`" %
