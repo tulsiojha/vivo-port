@@ -674,8 +674,22 @@ BUILDS = {
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                  fsfp=4, vsfp=2),
+    # b703b -- THE PROGRAM RE-DECLARATION EXPERIMENT (docs/11 7.280).
+    # b703a's stream with ONE change: the in-stream FS declaration
+    # (SP_FS_OBJ_START write + CP_LOAD_STATE FS SHADER + FS CONSTANTS,
+    # 34 dwords) is emitted a SECOND time per band draw.  The cycle
+    # fo21/fo7/fo18/fo20, the fo20 -> surface 1 redirect, the constants,
+    # the geometry and the witnesses are b703a's.  STATE_PERSISTED if the
+    # slot read survives the extra declaration; PROGRAM_REDECL_RESET if
+    # the declaration clears it.
+    "b703b": dict(ident="b703b DECL2",
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703"
+DEFAULT_BUILD = "b703b"
 
 
 def build(tag=None):

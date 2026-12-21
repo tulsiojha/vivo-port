@@ -20704,3 +20704,90 @@ Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo2
 not 0xbf. This is the same boot-2 state difference seen in b685 (post-handoff pair all-zero) and
 b694 (boot-2 strip 0 read 0): a fresh boot's arm state differs from the ring boot's. It is excluded
 from the verdict by the run grouping; isolating it is a separate question.
+
+---
+
+## §7.280 b703b PRE-REGISTERED — the fragment program re-declaration: does emitting the band's in-stream FS declaration a second time clear the persistent slot read?
+
+**The question.** b703a (§7.279) measured that a fragment program **switch** does not clear the
+persistent slot read (SRC1 of the FS `mul` returns the previous draw's RGB, per channel, regardless
+of target). The next candidate mechanism in the b703 brief is **fragment program re-declaration**:
+the band's own stream already declares its FS program once per draw, so b703b emits that same
+declaration a **second** time and changes nothing else.
+
+**What the existing stream already does.** In `op2_c3_sysmem_stream_d()` (OP2GPU8916.cpp:14777,
+gate `gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys != 0`) every band submission emits
+the declaration block: `op2_c3_type0(A3XX_SP_FS_OBJ_OFFSET_REG + 1, &bandObjStart, 1)` (the
+`SP_FS_OBJ_START` write naming the band's own page), then `op2_c3_load_state(CP_STATE_BLOCK_FS,
+CP_STATE_TYPE_SHADER, 0, A306_INSTRLEN, prog, 10)` (the 10-dword program) and
+`op2_c3_load_state(CP_STATE_BLOCK_FS, CP_STATE_TYPE_CONSTANTS, A306_FS_CONST_DSTOFF, 8, kFsConst,
+16)` (the 16-dword constant block). Packet arithmetic: type0 with n=1 is 2 dwords; a load_state
+with d dwords is 3+d (header + 2 control + payload), so 13 + 19. **Block = 2 + 13 + 19 = 34
+dwords.** The witness prints the dword count of the first block (`w1 - w0`) and of the second
+(`w - w1`) so the verdict can prove both declarations are in the stream at that size.
+
+**One variable.** Against b703a's stream, exactly one thing changes: the declaration block is
+emitted **twice** per band submission, back to back (`#define A306_B703B_DECL2 1U`). Same cycle
+fo21/fo7/fo18/fo20, same fo20 → surface 1 redirect, same programs, constants, hlsq1/clip/hlsq3,
+geometry, viewport, scissor, blend, depth/stencil, fences and readback. The per-submission
+witnesses are renamed `b703b DECL2 band …` (identity `b703b DECL2 -- the …`, fo20 decode
+`b703b DECL2 WxH prog …`) and the driver prints a new line per band submission:
+`b703b DECL2 prog <name> dw <d1> <d2> addr 0x<band page> -- second FS declaration in the band
+stream`.
+
+**Upstream note (Phase B, unchanged from §7.278).** fd3 emits the program load when the program
+changes (`fd3_program.c` / `fd3_emit.c`), not on every draw; the band's stream already emits it
+per draw, so b703b is a strict superset of the upstream sequence. The other pre-planned levers
+remain b703c (HLSQ re-emit / `FS_CTRL1 CONSTFOOTPRINT` `constlen+1`), b703d (shader-stage
+transition) and b703e (`CP_INVALIDATE_STATE 0x7fff`).
+
+### b703b — the criterion, written before the flash
+
+Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure (`=== captured`) before identity; build identity `b703b`
+  only (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw
+  (`partial_no_band`); redirect preserved (`invalid_no_redirect`); no refused draw
+  (`gpu_band_refused`); every landed band draw `changed 4096/4096`
+  (`gpu_geometry_regressed`, `partial_readback_incomplete`); a `b703b DECL2 band` witness for each
+  of fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and
+  the same heights (`invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+  `invalid_swap_not_carried`, `invalid_duplicate_witness`, `invalid_not_same_height`); **the
+  second declaration**: at least one `b703b DECL2 prog …` line (`invalid_no_decl2_witness`),
+  every such line parses, names a program in the cycle, reports `dw 34 34` (`invalid_decl2_size`)
+  and one address across the boot (`invalid_decl2_addr`), and every judged program has one
+  (`invalid_no_decl2_witness`); the register/category decode (`invalid_register_encoding`,
+  `invalid_category_encoding`, `partial_no_encoding_evidence`); the histogram join, attribution,
+  marker, row-map sums and the one-boot run grouping of §7.279 (`invalid_no_bbox`,
+  `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+  `invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`,
+  `invalid_no_rowhist`, `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [decl2_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **PROGRAM_REDECL_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18
+  `0x50000099`, fo20 `0x58bf8000` on surface 1.
+- Any other combination → `INCONCLUSIVE [decl2_other]`. Minority map appended as
+  `decl2_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** b703a's stream already emitted the declaration once per band submission *after*
+the previous draw had retired (`fences 4/4`) and the state persisted, so the declaration is not
+what clears it; a second identical declaration is predicted inert:
+**`STATE_PERSISTED [decl2_persist_map_na]`** — fo21 `0x69bf8000` (×3952 + `0x69bf80ff` ×144), fo7
+`0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20 `0x58bf8000`. The reset reading
+would be **`PROGRAM_REDECL_RESET [decl2_reset_map_na]`**: fo21 `0x69000000` (×3952 + `0x690000ff`
+×144), fo7 `0x60000000` (×3943 + `0x600000ff` ×153), fo18 `0x50000099`.
+
+**Harness.** `tools/ir3.py`: build `b703b` (`ident="b703b DECL2"`, cycle fo21/fo7/fo18/fo20,
+disc fo20, `DEFAULT_BUILD="b703b"`). `tools/b703b-verdict.sh` (categories + details above; the
+§7.279 run grouping kept; section 6b is the DECL2 witness). `tools/b703b-fixtures.py`: **59
+fixtures / 38 distinct verdicts / 26 deliberate duplicates, PASS** (new: `decl2none`,
+`decl2partial`, `decl2size`, `decl2addr`, `decl2reset`, `decl2reset_twoboot`).
+`tools/b703b-run.sh` (blocklist extended with the b703 pair `144427c4`/`2566ac97`; image checks
+for the identity, the band witness, the fo20 decode, the DECL2 witness format, `op2gt=1`, the
+bbox/rows formats, and that the previous build's `b703 SWITCH` strings are ABSENT).
+Driver (xnu): `A306_B703B_DECL2`, the second declaration block, the DECL2 witness, identity and
+witness strings renamed `b703b DECL2`.
+
+**Build-only status (no flash).** The kernel built clean (`tools/build-xnu-msm8916.sh` exit 0); the image carries the `b703b DECL2` identity, the band witness format, the fo20 decode format, the `b703b DECL2 prog %s dw %u %u addr 0x%08x` witness format and `op2gt=1`, and carries 0 `b703 SWITCH` strings. Images: `out/b703b-b1.img` `1dddddf3eb0957f921f9dc017737c7806bc79fb9bdda516b55eae7ffa1f75404`, `out/b703b-b2.img` `c7fed3ae8dae4011e6788ad3666140249ec75f2e44a8ffc1e2f85a1f73aa9243`. **No flash has been performed** yet; the result section will be appended as §7.281 once a capture exists.
