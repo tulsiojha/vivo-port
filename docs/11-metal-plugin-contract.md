@@ -20631,6 +20631,13 @@ b703b/b703c); `tools/b703-run.sh` (blocklist extended with the b702 pair `a682b4
 Driver (xnu): `kIr3Ref21`, fo21's table entry, marker `0x69`, `A306_BAND_PROG_REF21`,
 `scanProg[0] = REF21`, identity/witness/redirect/decode strings renamed `b703 SWITCH`.
 
-**Build-only status.** The kernel is built and the image strings verified; **no flash has been
-performed** (the b703 brief requires explicit authorisation before device-level operations). The
-result section will be appended as §7.279 once a capture exists.
+**Build-only status (no flash).** The kernel built clean (`tools/build-xnu-msm8916.sh` exit 0);
+the image carries the `b703 SWITCH` identity, the witness format, the fo20 decode format, the rows
+format, the bbox format and `op2gt=1`, and the 10 dwords of `kIr3Ref21` are at `0x257a8` in the
+kernel and `0x661f0` in `out/b703-b1.img`. Source commits: xnu `9257d72` (driver; README-only follow-up `b0367d6`), vivo-port `7369d55` (harness + this section).
+Images: `out/b703-b1.img`
+`144427c4677b32da63cb45d912bd582cfcbfa3faa07ba9f878e50a9d89c02844`, `out/b703-b2.img`
+`2566ac975c7ed87ec511efab440fd0f9333359e90af64d40f26222e926c10b5d`. **No flash has been
+performed** (the b703 brief requires explicit authorisation before device-level operations); the
+previous known-working kernel (b702, `a682b4ce…`/`2d152e33…`) is untouched. The result section
+will be appended as §7.279 once a capture exists.
