@@ -688,8 +688,21 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703c -- THE HLSQ CONTROL-STATE RELOAD EXPERIMENT (docs/11 7.282).
+    # b703a's stream with ONE change: the band's own draw stream re-emits
+    # the HLSQ control state (HLSQ_CONTROL_0..3 with the stream's existing
+    # values, HLSQ_VS/FS_CONTROL with the bind's values, HLSQ_FLUSH;
+    # 10 dwords) immediately after the existing HLSQ_CONTROL_0..3 write.
+    # The b703b extra declaration is off, so the cycle fo21/fo7/fo18/fo20,
+    # the redirect, the constants and the geometry are b703a's.
+    "b703c": dict(ident="b703c HLSQ",
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703b"
+DEFAULT_BUILD = "b703c"
 
 
 def build(tag=None):
@@ -888,6 +901,23 @@ def main(argv):
         b = build(argv[2] if len(argv) > 2 else None)
         if "hlsq1" in b:
             print("0x%08x" % b["hlsq1"])
+            return 0
+        return 1
+    if cmd == "hlsqreload":
+        # b703c: the six HLSQ control-state values the extra in-stream reload
+        # must carry, derived from the build's own hlsq1/hlsq3 and the
+        # driver's constants (A306_HLSQ0, A306_HLSQ2, A306_CONSTLEN 4,
+        # A306_INSTRLEN 5, A306_FS_CONST_BASE_VEC4 128).  Absent -> exit 1,
+        # so a verdict cannot read an absent expectation as a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if "hlsq1" in b and "hlsq3" in b:
+            h0 = (1 << 4) | (1 << 6) | (1 << 9) | (1 << 29)
+            h2 = (63 << 2) | (31 << 26)
+            cl, il = 4, 5
+            vs = (cl & 0x3ff) | (0 << 12) | ((il & 0xff) << 24)
+            fs = (cl & 0x3ff) | (128 << 12) | ((il & 0xff) << 24)
+            print("0x%08x 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x" % (
+                h0, b["hlsq1"], h2, b["hlsq3"], vs, fs))
             return 0
         return 1
     if cmd == "verify-ij":

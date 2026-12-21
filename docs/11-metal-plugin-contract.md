@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703b result, 2026-12-21)
+> ## Latest status (through b703c result, 2026-12-21)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **neither a program switch nor a second program declaration** | §7.278–§7.281, b703a / b703b |
+> | what clears the persistent state | **not a program switch, a second program declaration, or an extra HLSQ control-state reload** | §7.278–§7.283, b703a / b703b / b703c |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -72,6 +72,15 @@
 > capture-wide and each boot allocates its own band page — fixed by attaching
 > each DECL2 witness to its band draw and checking the address within the
 > judged run only (60 fixtures / 38 distinct / PASS).
+>
+> **b703c (§7.283) answered its own question.** One variable against b703a —
+> an extra in-stream HLSQ control-state reload (HLSQ_CONTROL_0..3 + VS/FS_CONTROL
+> + HLSQ_FLUSH, 10 dwords) in the band's own draw stream — booted
+> `STATE_PERSISTED [hlsq_persist_map_na]`: fo21 `0x69bf8000`, fo7 `0x60bf8000`,
+> fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1. All 20 reload witnesses
+> report `dw 10` and the six values derived by `ir3.py hlsqreload`. The capture
+> again held two boots; the complete ring run was judged and the live arm's
+> incomplete run named in `Not judged:` (60 fixtures / 37 distinct / PASS).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -20879,3 +20888,160 @@ declaration (§7.281). Pre-planned next levers: **b703c** (an extra in-stream re
 existing HLSQ state; fd3's `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the driver's 5), **b703d**
 (shader-stage transition), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch
 invalidate; neutral in b395 on the then-path).
+
+---
+
+## §7.282 b703c PRE-REGISTERED — the HLSQ control-state reload: does an extra in-stream re-emission of the HLSQ control state clear the persistent slot read?
+
+**The question.** b703a (§7.279) and b703b (§7.281) measured that neither a fragment program switch
+nor a second in-stream program declaration clears the persistent slot read (SRC1 of the FS `mul`
+returns the previous draw's RGB, per channel, regardless of target). The next candidate mechanism
+in the b703 brief is an **HLSQ control-state reload**: re-emitting the HLSQ control registers —
+`HLSQ_CONTROL_0..3` and `HLSQ_VS_CONTROL` / `HLSQ_FS_CONTROL` — in the band's own draw stream.
+
+**What the existing stream already does.** `op2_c3_sysmem_stream_d()` writes `HLSQ_CONTROL_0..3`
+(0x2200, 4 dwords) once per draw with `{A306_HLSQ0, op2_b685_hlsq1(), A306_HLSQ2,
+op2_b685_hlsq3()}` (OP2GPU8916.cpp:16688) and then `CP_EVENT_WRITE(HLSQ_FLUSH)` + `CP_WAIT_FOR_IDLE`
+before the draw. The per-draw bind submission (`op2_c3_shader_bind`, :13850) also writes
+`HLSQ_CONTROL_0..3` with `A306_HLSQ0_KICK` and `HLSQ_VS_CONTROL`/`HLSQ_FS_CONTROL` (0x2204, 2
+dwords) with the VS/FS constant-window values `(A306_CONSTLEN | (0<<12) | (A306_INSTRLEN<<24))`
+and `(A306_CONSTLEN | (128<<12) | (A306_INSTRLEN<<24))`. What the draw stream itself has never
+written is `HLSQ_VS_CONTROL`/`HLSQ_FS_CONTROL`.
+
+**One variable.** Against b703a's stream (`A306_B703B_DECL2` back to **0**, so b703b's extra
+declaration is not present), exactly one thing is added: `A306_B703C_HLSQ` emits the HLSQ
+control-state reload **in the band's own draw stream**, immediately after the existing
+`HLSQ_CONTROL_0..3` write and before the stream's `HLSQ_FLUSH`:
+
+- `type0(0x2200, 4)`: `A306_HLSQ0`, `op2_b685_hlsq1()`, `A306_HLSQ2`, `op2_b685_hlsq3()` — the
+  stream's own existing values (`0x20000250 0x02040100 0x7c0000fc 0x3f3f3f3f`);
+- `type0(0x2204, 2)`: the bind's VS/FS control values (`0x05000004 0x05080004`);
+- `CP_EVENT_WRITE(HLSQ_FLUSH)`.
+
+Packet arithmetic: type0(4 values) 5 + type0(2 values) 3 + event write 2 = **10 dwords**. Gated on
+`gOP2BandProg != 0 && gOP2M3BandW != 0`, so only the band's submissions carry it; every other
+draw, the cycle fo21/fo7/fo18/fo20, the fo20 → surface 1 redirect, the constants, geometry,
+viewport, scissor, blend, depth/stencil, fences and readback are b703a's. The witnesses are
+renamed `b703c HLSQ band …` / `b703c HLSQ WxH prog …` (identity `b703c HLSQ -- the …`) and the new
+per-band-submission line is
+`b703c HLSQ prog <name> dw <n> h0 0x… h1 0x… h2 0x… h3 0x… vs 0x… fs 0x… -- extra HLSQ reload`.
+`tools/ir3.py hlsqreload b703c` prints the six expected values from the build's own hlsq1/hlsq3
+and the driver's constants.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure before identity; build identity `b703c` only
+  (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw (`partial_no_band`);
+  redirect preserved (`invalid_no_redirect`); no refused draw (`gpu_band_refused`); every landed
+  band draw `changed 4096/4096` (`gpu_geometry_regressed`, `partial_readback_incomplete`); a
+  `b703c HLSQ band` witness for each of fo21/fo7/fo18/fo20 carrying the image's own
+  hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same heights (`invalid_no_isolate_witness`,
+  `invalid_isolate_not_carried`, `invalid_swap_not_carried`, `invalid_duplicate_witness`,
+  `invalid_not_same_height`); **the reload**: at least one `b703c HLSQ prog …` line
+  (`invalid_no_hlsq_witness`), every line parses, names a program in the cycle, reports `dw 10`
+  and the six values `ir3.py hlsqreload` derives (`invalid_hlsq_reload`), and every judged program
+  has one within the judged run (`invalid_no_hlsq_witness`); the register/category decode
+  (`invalid_register_encoding`, `invalid_category_encoding`, `partial_no_encoding_evidence`); the
+  histogram join, attribution, marker, row-map sums and the one-boot run grouping of §7.279
+  (`invalid_no_bbox`, `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+  `invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [hlsq_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **HLSQ_RELOAD_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18
+  `0x50000099`, fo20 `0x58bf8000` on surface 1.
+- Any other combination → `INCONCLUSIVE [hlsq_other]`. Minority map appended as
+  `hlsq_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** The stream already wrote `HLSQ_CONTROL_0..3` per draw and the bind wrote the full
+HLSQ block per draw (with `HLSQ_FLUSH`), and the state persisted; an extra re-emission of the same
+values is predicted inert: **`STATE_PERSISTED [hlsq_persist_map_na]`** — fo21 `0x69bf8000`
+(×3952 + `0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20
+`0x58bf8000`. The reset reading would be **`HLSQ_RELOAD_RESET [hlsq_reset_map_na]`**: fo21
+`0x69000000` (×3952 + `0x690000ff` ×144), fo7 `0x60000000` (×3943 + `0x600000ff` ×153), fo18
+`0x50000099`.
+
+**Harness.** `tools/ir3.py`: build `b703c` (`ident="b703c HLSQ"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `DEFAULT_BUILD="b703c"`) and subcommand `hlsqreload`. `tools/b703c-verdict.sh` (categories
+and details above; section 6c is the reload witness, scoped to the judged run as in §7.281).
+`tools/b703c-fixtures.py` (60 fixtures, 37 distinct verdicts, 27 deliberate duplicates — PASS,
+`out/b703cfx-run.log`). `tools/b703c-run.sh` (blocklist extended with the b703b pair
+`1dddddf3`/`c7fed3ae`; image checks for the identity, band witness, fo20 decode, the reload
+witness format, `op2gt=1`, bbox/rows formats, and that the previous builds' `b703b DECL2` /
+`b703 SWITCH` strings are ABSENT). Driver (xnu): `A306_B703C_HLSQ`, `A306_B703B_DECL2` 1 → 0, the
+reload block, the witness, strings renamed `b703c HLSQ`.
+
+**Build-only status (no flash).** Kernel built clean (`out/b703c-build.log` rc=0, 0 errors;
+10,560,272 B), strings verified in the image: `b703c HLSQ -- the` / band witness / fo20 decode /
+reload witness format `b703c HLSQ prog %s dw %u h0 0x%08x h1 0x%08x h2 0x%08x h3 0x%08x vs
+0x%08x fs 0x%08x` present (1 each), `op2gt=1`, `/r%u-%u/c%u-%u`, `rows seq`; 0 `b703b DECL2`, 0
+`b703 SWITCH`. Images (packaged with `op2gt=1`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60
+DEADLINE2=50`): `out/b703c-b1.img` sha256 `53789c8132bf5f998f3812b1a782c4f8c5ac016e2f305518bcc7ceb72f91861a`,
+`out/b703c-b2.img` sha256 `53850208aaca02007aa782342af62a51b7d3619bf491a672c0392a4a3bf54dc4`
+(10,835,968 B each). Fastboot device `c25ac45b` present; not yet flashed.
+
+---
+
+## §7.283 b703c RESULT — `STATE_PERSISTED [hlsq_persist_map_na]`: an extra in-stream HLSQ control-state reload does not clear the persistent slot read
+
+### The boot
+
+One cycle after the build-only pre-registration (§7.282). `tools/b703c-run.sh 90` flashed
+`out/b703c-b1.img` `53789c81…` / `out/b703c-b2.img` `53850208…`; cycle exit 0, capture
+`out/b703c-cycle.log` **997,789 B** closed with `=== captured 997789 bytes`. 20 `b703c HLSQ band`
+witness lines (fo21 `1242x512`, fo7 `1242x256`, fo18 `1242x512`, fo20 `1242x256`, all `hlsq1
+0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`);
+10 `b587 M3` band draws, every one `landed 4 changed 4096/4096`; 0 refused.
+
+**The extra reload was in the stream.** 20 `b703c HLSQ prog <name> dw 10 h0 0x20000250 h1
+0x02040100 h2 0x7c0000fc h3 0x3f3f3f3f vs 0x05000004 fs 0x05080004 -- extra HLSQ reload` lines
+(6 fo21, 6 fo7, 4 fo18, 4 fo20), every one `dw 10` — the packet arithmetic of §7.282 (type0
+HLSQ_CONTROL 5 + type0 VS/FS_CONTROL 3 + CP_EVENT_WRITE HLSQ_FLUSH 2) — and every one carrying
+exactly the six values `ir3.py hlsqreload` derives.
+
+### The capture holds two boots (again)
+
+Boot 1's ramoops ring (target `0x95a61000`, fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a7d000`) carries the sweep arm's first two draws only: fo21
+`0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 + `0x608000ff` ×153
+(seq 261) — an incomplete run (two of four programs), excluded by the run grouping and named in
+`Not judged:`.
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad and fo7's 153-quad minorities have rows/cols/parity
+sums equal to their histogram counts; fo18/fo20 flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [hlsq_persist_map_na]`** — the predicted branch. Re-emitting
+the HLSQ control state (HLSQ_CONTROL_0..3 with the stream's own values + HLSQ_VS_CONTROL /
+HLSQ_FS_CONTROL with the bind's values + HLSQ_FLUSH) a second time inside the band's own draw
+stream does not clear the persistent slot read: the slot state is not reset by re-loading the
+control registers.
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00 again
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf — the same boot-2 state difference as b685, b694, b703a and b703b. Excluded by the run
+grouping.
+
+### What remains
+
+The persistent slot read survives a program switch (§7.279), a second in-stream program declaration
+(§7.281) and an extra in-stream HLSQ control-state reload (§7.283). Pre-planned next levers:
+**b703d** (shader-stage transition), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch
+invalidate; neutral in b395 on the then-path), and **b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` =
+`constlen+1` vs the driver's 5 — the one HLSQ field this reload did not vary).
