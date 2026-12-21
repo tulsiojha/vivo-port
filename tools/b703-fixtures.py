@@ -436,6 +436,8 @@ ALLOW_DUP = {
     "inherited": "same finding, log also carries the predecessor's identity",
     "b702image": "same category/detail: an earlier build's capture instead of no identity at all",
     "witnessident": "same finding, identity carried by the per-draw witness",
+    "twoboot": "same verdict: the complete run with an incomplete second boot excluded",
+    "twoboot_reset": "same verdict: the reset run with an incomplete second boot excluded",
 }
 
 
@@ -472,6 +474,69 @@ def _():
     return world(fo21=FO21_RST, fo7=FO7_RST, fo20=FO20_BOX,
                  fo18=[(0x50000099, 3952) + FULL,
                        (0x500000ff, 144) + FULL + ("lattice",)])
+
+
+@fixture("twoboot", "STATE_PERSISTED [switch_persist_map_na]")
+def _():
+    # THE REAL CAPTURE'S SHAPE: boot 1's ring carries the complete cycle
+    # (STATE_PERSISTED); boot 2's live console carries the sweep arm's
+    # first two draws only (fo21, fo7) on its own surface and its own
+    # sequence stream, reading 0x69800000 / 0x60800000. The verdict must
+    # judge the complete run and exclude the incomplete one, not let its
+    # later draws overwrite the reading.
+    log = world()
+    log.seq = 40
+    log.control()
+    log.band("fo21", [(0x69800000, 3952) + FULL,
+                      (0x698000ff, 144) + FULL + ("lattice",)],
+             phys=SWEEP_PHYS)
+    log.control()
+    log.band("fo7", [(0x60800000, 3943) + FULL,
+                     (0x608000ff, 153) + FULL + ("lattice",)],
+             phys=SWEEP_PHYS)
+    return log
+
+
+@fixture("twoboot_reset", "PROGRAM_SWITCH_RESET [switch_reset_map_na]")
+def _():
+    # The same two-boot shape with the complete run reading the reset
+    # state: the exclusion must not depend on which state the ring holds.
+    log = world(**RESET)
+    log.seq = 40
+    log.control()
+    log.band("fo21", [(0x69800000, 3952) + FULL,
+                      (0x698000ff, 144) + FULL + ("lattice",)],
+             phys=SWEEP_PHYS)
+    return log
+
+
+@fixture("bootmix", "INVALID_TEST [invalid_boot_mix]")
+def _():
+    # TWO complete four-program runs on different boots: the capture holds
+    # two measurements and a single verdict cannot say which one it is about.
+    log = world()
+    log.seq = 40
+    for p in log.cycle:
+        log.control()
+        log.band(p, BASE[p], phys=SWEEP_PHYS)
+    return log
+
+
+@fixture("runincomplete", "PARTIAL_MEASUREMENT [partial_run_incomplete]")
+def _():
+    # Every program has a witness, but no single boot's run drew all four:
+    # run A (seq 100..) drew fo21/fo7, run B (seq 40..) drew fo18/fo20.
+    log = Log()
+    log.control()
+    log.band("fo21", BASE["fo21"])
+    log.control()
+    log.band("fo7", BASE["fo7"])
+    log.seq = 40
+    log.control()
+    log.band("fo18", BASE["fo18"])
+    log.control()
+    log.band("fo20", BASE["fo20"])
+    return log
 
 
 @fixture("inherited", "STATE_PERSISTED [switch_persist_map_na]")

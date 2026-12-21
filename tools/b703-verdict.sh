@@ -373,12 +373,68 @@ done <<EOF
 $BANDS
 EOF
 
+# ------------------------------------- 5c. one boot, one run
+#
+# A CAPTURE CAN HOLD TWO BOOTS. The ramoops ring is the PREVIOUS boot's
+# console and the live console follows it. Each boot's band draws are one
+# sequence-numbered stream: a draw's surface submission begins where the
+# previous one ends (seq s0..s1), so a maximal chain of touching intervals
+# is one boot's run. The target does not delimit a run here because fo20 is
+# redirected to surface 1 (b702's control): one boot's cycle spans two
+# targets. Only a run that drew ALL FOUR programs is a measurement of the
+# cycle. b703a's own capture holds boot 1's ring (8 draws, two complete
+# cycles: fo21/fo7/fo18/fo20) plus boot 2's live sweep arm, which stopped
+# after two draws (fo21, fo7) on its own surface and its own sequence
+# stream. Counting those two draws as part of boot 1's cycle turned a
+# persisted state into `switch_other` -- the two runs are different boots
+# and cannot complete each other.
+RUNLINES=$(printf '%s\n' "$BANDS" | awk 'NF == 6 { print $1, $2, $3, $4, $5, $6 }' |
+	sort -n -k1 | awk '
+	{
+		if (NR == 1 || $1 != prev1) run++
+		prev1 = $2
+		print run "|" $1 "|" $2 "|" $3 "|" $4 "|" $5 "|" $6
+	}')
+RUNINFO=$(printf '%s\n' "$RUNLINES" | awk -F'|' '
+	NF { r = $1; prog[r] = prog[r] " " $4; n[r]++ }
+	END { for (r in n) print r, n[r], prog[r] }' | sort -n)
+NCOMPLETE=0
+JUDGE_RUN=""
+RUNTXT=""
+while read -r r n progs; do
+	[ -z "${r:-}" ] && continue
+	comp=1
+	for p in fo21 fo7 fo18 fo20; do
+		case " $progs " in *" $p "*) ;; *) comp=0 ;; esac
+	done
+	RUNTXT="$RUNTXT run$r($n draw(s): $(printf '%s' "$progs" | sed 's/^ *//; s/ /,/g'))"
+	if [ "$comp" = 1 ]; then
+		NCOMPLETE=$((NCOMPLETE + 1))
+		JUDGE_RUN="$r"
+	fi
+done <<EOF
+$RUNINFO
+EOF
+if [ "$NCOMPLETE" -eq 0 ]; then
+	verdict PARTIAL_MEASUREMENT partial_run_incomplete "no single boot's run drew all four programs, so the cycle is not complete; the band draws group by sequence continuity (one run per boot):$RUNTXT . A program drawn in another boot cannot complete this one's cycle" 1
+fi
+if [ "$NCOMPLETE" -gt 1 ]; then
+	verdict INVALID_TEST invalid_boot_mix "the capture holds $NCOMPLETE complete four-program runs on different boots:$RUNTXT . Each boot starts its own sequence stream, so these are different boots' runs; this script judges one boot's run and cannot say which one a single verdict would be about" 1
+fi
+RUNOF=$(printf '%s\n' "$RUNLINES" | awk -F'|' 'NF { print ($3 - 1) "|" $1 }')
+EXCL=""
+
 JOINED=""
 while IFS=' ' read -r s0 s1 prog landed changed phys; do
 	[ -z "${prog:-}" ] && continue
 	[ "$landed" = "4" ] || continue
 	want=$((s1 - 1))
 	rec=$(hist_lookup "$want" "$phys")
+	rr=$(printf '%s\n' "$RUNOF" | awk -F'|' -v s="$want" '$1 == s { print $2; exit }')
+	if [ -n "$rr" ] && [ "$rr" != "$JUDGE_RUN" ]; then
+		EXCL="$EXCL $prog@seq$want($phys)"
+		continue
+	fi
 	if [ -z "$rec" ]; then
 		# A histogram exists for this target but at a sequence number no
 		# band draw's surface belongs at: the measurement is attributed
@@ -402,6 +458,10 @@ OK $prog $want $phys"
 done <<EOF
 $BANDS
 EOF
+EXCLTXT=""
+if [ -n "$EXCL" ]; then
+	EXCLTXT=" Not judged: $(printf '%s\n' $EXCL | grep -c .) draw(s) from another boot's incomplete run:$EXCL -- excluded because one boot's run is the draws of one sequence stream and only a run with all four programs is a measurement"
+fi
 
 # EVERY SUBJECT MUST BELONG TO A BAND DRAW.
 is_subject() {
@@ -720,13 +780,13 @@ echo "READINGS: fo21 $MAJ21 ($ST21/$CLS21), fo7 $MAJ7 ($ST7/$CLS7), fo18 $MAJ18 
 echo "MAP: fo18/fo21 $CMP18, fo20/fo7 $CMP20 -> $MAP"
 
 if [ -n "$BADSTATE" ]; then
-	verdict INCONCLUSIVE switch_unexpected "a probe's box is neither flat nor a single-channel rail minority on its pre-registered majority:$BADSTATE . The box is not in a state the prediction names, so the question cannot be answered from it" 1
+	verdict INCONCLUSIVE switch_unexpected "a probe's box is neither flat nor a single-channel rail minority on its pre-registered majority:$BADSTATE . The box is not in a state the prediction names, so the question cannot be answered from it$EXCLTXT" 1
 fi
 
 if [ "$ST21" = "persist" ] && [ "$ST7" = "persist" ] && [ "$ST18" = "persist" ] && [ "$ST20" = "persist" ]; then
-	verdict STATE_PERSISTED "switch_persist_map_${MAP}" "the slot read survived the program switch: fo21 read fo20's output 0x58bf8000 (B 0x00, G 0x80, R 0xbf) as 0x69bf8000, fo7 read fo21's output as 0x60bf8000, fo18 0x50bf8099, fo20 0x58bf8000 on surface 1. The previous draw's output follows the pipe across a switch between two programs that are not b702's pair; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP" 0
+	verdict STATE_PERSISTED "switch_persist_map_${MAP}" "the slot read survived the program switch: fo21 read fo20's output 0x58bf8000 (B 0x00, G 0x80, R 0xbf) as 0x69bf8000, fo7 read fo21's output as 0x60bf8000, fo18 0x50bf8099, fo20 0x58bf8000 on surface 1. The previous draw's output follows the pipe across a switch between two programs that are not b702's pair; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT" 0
 fi
 if [ "$ST21" = "reset" ] && [ "$ST7" = "reset" ] && [ "$ST18" = "reset" ] && [ "$ST20" = "persist" ]; then
-	verdict PROGRAM_SWITCH_RESET "switch_reset_map_${MAP}" "the program switch cleared the slot read: fo21 read 0x00 for all three channels (0x69000000) instead of fo20's 0x58bf8000, fo7 read fo21's cleared output as 0x60000000, fo18 0x50000099, fo20 0x58bf8000 on surface 1. Installing a different fragment program re-initialised the state; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP" 0
+	verdict PROGRAM_SWITCH_RESET "switch_reset_map_${MAP}" "the program switch cleared the slot read: fo21 read 0x00 for all three channels (0x69000000) instead of fo20's 0x58bf8000, fo7 read fo21's cleared output as 0x60000000, fo18 0x50000099, fo20 0x58bf8000 on surface 1. Installing a different fragment program re-initialised the state; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT" 0
 fi
-verdict INCONCLUSIVE switch_other "the readings match neither pre-registered hypothesis: fo21 $MAJ21 ($ST21), fo7 $MAJ7 ($ST7), fo18 $MAJ18 ($ST18), fo20 $MAJ20 ($ST20). STATE_PERSISTED requires 0x69bf8000/0x60bf8000/0x50bf8099/0x58bf8000; PROGRAM_SWITCH_RESET requires 0x69000000/0x60000000/0x50000099/0x58bf8000. The result does not distinguish the tested hypotheses and is not forced into one of them" 1
+verdict INCONCLUSIVE switch_other "the readings match neither pre-registered hypothesis: fo21 $MAJ21 ($ST21), fo7 $MAJ7 ($ST7), fo18 $MAJ18 ($ST18), fo20 $MAJ20 ($ST20). STATE_PERSISTED requires 0x69bf8000/0x60bf8000/0x50bf8099/0x58bf8000; PROGRAM_SWITCH_RESET requires 0x69000000/0x60000000/0x50000099/0x58bf8000. The result does not distinguish the tested hypotheses and is not forced into one of them$EXCLTXT" 1
