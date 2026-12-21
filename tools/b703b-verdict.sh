@@ -263,65 +263,6 @@ if [ "${H18:-}" != "${H21:-}" ] || [ "${H20:-}" != "${H7:-}" ]; then
 	verdict INVALID_TEST invalid_not_same_height "fo18 ran at height ${H18:-?} against fo21 at ${H21:-?}, fo20 at ${H20:-?} against fo7 at ${H7:-?}: the probes are judged against same-height references (the minority map is a function of the band height) and this boot did not run them at the same height" 1
 fi
 
-# ------------------------- 6b. the second declaration (b703b's one variable)
-#
-# b703b's ONE variable against b703a is the extra in-stream FS declaration:
-# the block that writes SP_FS_OBJ_START and loads the FS SHADER (10 dwords)
-# and FS CONSTANTS (16 dwords) is emitted twice per band submission. The
-# driver's witness prints, per submission, the dword counts of the first and
-# the second block and the address both declare. The expected size is the
-# packet arithmetic: type0(n=1) 2 + load_state(10) 13 + load_state(16) 19 =
-# 34 dwords, twice.
-DECL2_EXPECT=34
-DLINES=$(grep -a 'b703b DECL2 prog ' "$L")
-ND=$(printf '%s\n' "$DLINES" | grep -c . )
-ND=${ND:-0}
-if [ "$ND" -eq 0 ]; then
-	verdict INVALID_TEST invalid_no_decl2_witness "the capture carries the b703b identity but no 'b703b DECL2 prog <name> dw <d1> <d2> addr 0x..' witness line, so nothing says the band's stream carried a second FS declaration; without it this boot is b703a with a renamed string" 1
-fi
-DADDR=""
-DSEEN=""
-DBAD=""
-DBADADDR=""
-while IFS= read -r line; do
-	[ -z "$line" ] && continue
-	rest=${line#*b703b DECL2 prog }
-	# shellcheck disable=SC2086
-	set -- $rest
-	if [ "$#" -lt 6 ] || [ "$2" != "dw" ] || [ "$5" != "addr" ]; then
-		verdict INVALID_TEST invalid_no_decl2_witness "a 'b703b DECL2 prog' line is present but its fields do not parse ('$rest'), so the declaration's size is not in the capture" 1
-	fi
-	dname="$1"; d1="$3"; d2="$4"; daddr="$6"
-	dshort="${dname#ca_uber_fragment_lp0_cp0_}"
-	case " $CYCLE " in
-	*" $dshort "*) ;;
-	*) verdict INVALID_TEST invalid_no_decl2_witness "the DECL2 witness names prog $dshort, which is not in b703b's cycle ($CYCLE), so the line describes a draw this build did not select" 1 ;;
-	esac
-	if [ "$d1" != "$DECL2_EXPECT" ] || [ "$d2" != "$DECL2_EXPECT" ]; then
-		DBAD="$DBAD $dshort($d1/$d2)"
-	fi
-	if [ -z "$DADDR" ]; then
-		DADDR="$daddr"
-	elif [ "$DADDR" != "$daddr" ]; then
-		DBADADDR="$DBADADDR $dshort($daddr vs $DADDR)"
-	fi
-	case " $DSEEN " in *" $dshort "*) ;; *) DSEEN="$DSEEN $dshort" ;; esac
-done <<EOF
-$DLINES
-EOF
-if [ -n "$DBAD" ]; then
-	verdict INVALID_TEST invalid_decl2_size "the DECL2 witness reports declaration sizes that are not $DECL2_EXPECT $DECL2_EXPECT dwords:$DBAD -- the block is SP_FS_OBJ_START type0 (2 dwords) + FS SHADER load (3+10) + FS CONSTANTS load (3+16) = 34, and a stream whose two blocks are not 34/34 is not the pre-registered double declaration" 1
-fi
-if [ -n "$DBADADDR" ]; then
-	verdict INVALID_TEST invalid_decl2_addr "the DECL2 witness declares different addresses across band submissions:$DBADADDR -- the second declaration must name the same band page the first does, and two addresses in one boot make the declaration's subject ambiguous" 1
-fi
-for p in $JUDGED; do
-	case " $DSEEN " in
-	*" $p "*) ;;
-	*) verdict INVALID_TEST invalid_no_decl2_witness "the capture carries no 'b703b DECL2 prog' witness for $p, so that program's draw was never shown to carry the second declaration" 1 ;;
-	esac
-done
-
 # ------------------------------------------- 7. the encoding, from the log itself
 BADENC=""
 BADCAT=""
@@ -516,6 +457,121 @@ EXCLTXT=""
 if [ -n "$EXCL" ]; then
 	EXCLTXT=" Not judged: $(printf '%s\n' $EXCL | grep -c .) draw(s) from another boot's incomplete run:$EXCL -- excluded because one boot's run is the draws of one sequence stream and only a run with all four programs is a measurement"
 fi
+
+# ------------------------- 6b. the second declaration (b703b's one variable)
+#
+# b703b's ONE variable against b703a is the extra in-stream FS declaration:
+# the block that writes SP_FS_OBJ_START and loads the FS SHADER (10 dwords)
+# and FS CONSTANTS (16 dwords) is emitted twice per band submission. The
+# driver's witness prints, per submission, the dword counts of the first and
+# the second block and the address both declare. The expected size is the
+# packet arithmetic: type0(n=1) 2 + load_state(10) 13 + load_state(16) 19 =
+# 34 dwords, twice.
+#
+# ATTRIBUTION AND THE TWO-BOOT TRAP. A capture holds the previous boot's
+# ramoops ring and the current boot's live console, and each boot allocates
+# its OWN band page (b703b's first capture: 0xb875d000 in the ring,
+# 0xb7a4f000 in the live boot). The address is therefore checked WITHIN the
+# judged run only: a submission's DECL2 witness is printed while its stream
+# is built, i.e. before that draw's `b587 M3` line, so the awk below attaches
+# every DECL2 line to the band draw that follows it (by sequence s0..s1 and
+# program name), and draws of another run are excluded exactly as the run
+# grouping excludes them.
+DECL2_EXPECT=34
+ND=$(grep -ac 'b703b DECL2 prog ' "$L")
+ND=${ND:-0}
+if [ "$ND" -eq 0 ]; then
+	verdict INVALID_TEST invalid_no_decl2_witness "the capture carries the b703b identity but no 'b703b DECL2 prog <name> dw <d1> <d2> addr 0x..' witness line, so nothing says the band's stream carried a second FS declaration; without it this boot is b703a with a renamed string" 1
+fi
+DRAW=$(awk -v cyc="$CYCLE" '
+	/b703b DECL2 prog / {
+		s = $0
+		sub(/.*b703b DECL2 prog /, "", s)
+		n = split(s, f, " ")
+		if (n < 6 || f[2] != "dw" || f[5] != "addr") {
+			print "BADPARSE|" s
+			next
+		}
+		p = f[1]
+		sub(/^ca_uber_fragment_lp0_cp0_/, "", p)
+		if (index(" " cyc " ", " " p " ") == 0) {
+			print "BADPROG|" p "|" f[3] "/" f[4] "/" f[6]
+			next
+		}
+		pend[p] = pend[p] " " f[3] "/" f[4] "/" f[6]
+		next
+	}
+	/b587 M3 surface [12] box 64 / {
+		if (!match($0, /seq [0-9]+\.\.[0-9]+/)) next
+		q = substr($0, RSTART + 4, RLENGTH - 4)
+		split(q, ab, /\.\./)
+		p = $0
+		sub(/.*prog ca_uber_fragment_lp0_cp0_/, "", p)
+		sub(/[^a-z0-9].*$/, "", p)
+		if (pend[p] != "") {
+			print ab[1] "|" ab[2] "|" p "|" pend[p]
+			pend[p] = ""
+		}
+	}
+' "$L")
+DBADPARSE=$(printf '%s\n' "$DRAW" | awk -F'|' '$1 == "BADPARSE" { print $2; exit }')
+if [ -n "$DBADPARSE" ]; then
+	verdict INVALID_TEST invalid_no_decl2_witness "a 'b703b DECL2 prog' line is present but its fields do not parse ('$DBADPARSE'), so the declaration's size is not in the capture" 1
+fi
+DBADPROG=$(printf '%s\n' "$DRAW" | awk -F'|' '$1 == "BADPROG" { print $2 "(" $3 ")"; exit }')
+if [ -n "$DBADPROG" ]; then
+	verdict INVALID_TEST invalid_no_decl2_witness "the DECL2 witness names prog $DBADPROG, which is not in b703b's cycle ($CYCLE), so the line describes a draw this build did not select" 1
+fi
+DADDR=""
+DSEEN=""
+DBAD=""
+DBADADDR=""
+DEXCL=""
+NDJ=0
+while IFS='|' read -r ds0 ds1 dprog dvals; do
+	[ -z "${dprog:-}" ] && continue
+	case "$ds0" in BADPARSE|BADPROG) continue ;; esac
+	want=$((ds1 - 1))
+	rr=$(printf '%s\n' "$RUNOF" | awk -F'|' -v s="$want" '$1 == s { print $2; exit }')
+	if [ -n "$rr" ] && [ "$rr" != "$JUDGE_RUN" ]; then
+		DEXCL="$DEXCL $dprog@seq$want"
+		continue
+	fi
+	NDJ=$((NDJ + 1))
+	for ent in $dvals; do
+		d1=${ent%%/*}; rest=${ent#*/}; d2=${rest%%/*}; daddr=${rest#*/}
+		if [ "$d1" != "$DECL2_EXPECT" ] || [ "$d2" != "$DECL2_EXPECT" ]; then
+			DBAD="$DBAD $dprog($d1/$d2)"
+		fi
+		if [ -z "$DADDR" ]; then
+			DADDR="$daddr"
+		elif [ "$DADDR" != "$daddr" ]; then
+			DBADADDR="$DBADADDR $dprog($daddr vs $DADDR)"
+		fi
+		case " $DSEEN " in *" $dprog "*) ;; *) DSEEN="$DSEEN $dprog" ;; esac
+	done
+done <<EOF
+$DRAW
+EOF
+DEXCLTXT=""
+if [ -n "$DEXCL" ]; then
+	DEXCLTXT=" Not judged: $(printf '%s\n' $DEXCL | grep -c .) draw(s) from another boot's run:$DEXCL -- each boot allocates its own band page, so the address is checked within the judged run only"
+fi
+if [ "$NDJ" -eq 0 ]; then
+	verdict INVALID_TEST invalid_no_decl2_witness "$ND DECL2 witness line(s) exist in the capture but none belongs to the judged run's band draws, so the second declaration was not shown on the stream that is being judged$DEXCLTXT" 1
+fi
+if [ -n "$DBAD" ]; then
+	verdict INVALID_TEST invalid_decl2_size "the DECL2 witness reports declaration sizes that are not $DECL2_EXPECT $DECL2_EXPECT dwords:$DBAD -- the block is SP_FS_OBJ_START type0 (2 dwords) + FS SHADER load (3+10) + FS CONSTANTS load (3+16) = 34, and a stream whose two blocks are not 34/34 is not the pre-registered double declaration$DEXCLTXT" 1
+fi
+if [ -n "$DBADADDR" ]; then
+	verdict INVALID_TEST invalid_decl2_addr "the DECL2 witness declares different addresses across the judged run's band submissions:$DBADADDR -- within one boot the second declaration must name the same band page the first does, and two addresses there make the declaration's subject ambiguous$DEXCLTXT" 1
+fi
+for p in $JUDGED; do
+	case " $DSEEN " in
+	*" $p "*) ;;
+	*) verdict INVALID_TEST invalid_no_decl2_witness "the capture carries no 'b703b DECL2 prog' witness for $p within the judged run, so that program's draw was never shown to carry the second declaration$DEXCLTXT" 1 ;;
+	esac
+done
 
 # EVERY SUBJECT MUST BELONG TO A BAND DRAW.
 is_subject() {
@@ -834,13 +890,13 @@ echo "READINGS: fo21 $MAJ21 ($ST21/$CLS21), fo7 $MAJ7 ($ST7/$CLS7), fo18 $MAJ18 
 echo "MAP: fo18/fo21 $CMP18, fo20/fo7 $CMP20 -> $MAP"
 
 if [ -n "$BADSTATE" ]; then
-	verdict INCONCLUSIVE decl2_unexpected "a probe's box is neither flat nor a single-channel rail minority on its pre-registered majority:$BADSTATE . The box is not in a state the prediction names, so the question cannot be answered from it$EXCLTXT" 1
+	verdict INCONCLUSIVE decl2_unexpected "a probe's box is neither flat nor a single-channel rail minority on its pre-registered majority:$BADSTATE . The box is not in a state the prediction names, so the question cannot be answered from it$EXCLTXT$DEXCLTXT" 1
 fi
 
 if [ "$ST21" = "persist" ] && [ "$ST7" = "persist" ] && [ "$ST18" = "persist" ] && [ "$ST20" = "persist" ]; then
-	verdict STATE_PERSISTED "decl2_persist_map_${MAP}" "the slot read survived the extra FS declaration: fo21 read fo20's output 0x58bf8000 (B 0x00, G 0x80, R 0xbf) as 0x69bf8000, fo7 read fo21's output as 0x60bf8000, fo18 0x50bf8099, fo20 0x58bf8000 on surface 1. The previous draw's output follows the pipe across a second in-stream declaration of the same program (34 dwords, identical to the first); fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT" 0
+	verdict STATE_PERSISTED "decl2_persist_map_${MAP}" "the slot read survived the extra FS declaration: fo21 read fo20's output 0x58bf8000 (B 0x00, G 0x80, R 0xbf) as 0x69bf8000, fo7 read fo21's output as 0x60bf8000, fo18 0x50bf8099, fo20 0x58bf8000 on surface 1. The previous draw's output follows the pipe across a second in-stream declaration of the same program (34 dwords, identical to the first); fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT$DEXCLTXT" 0
 fi
 if [ "$ST21" = "reset" ] && [ "$ST7" = "reset" ] && [ "$ST18" = "reset" ] && [ "$ST20" = "persist" ]; then
-	verdict PROGRAM_REDECL_RESET "decl2_reset_map_${MAP}" "the extra FS declaration cleared the slot read: fo21 read 0x00 for all three channels (0x69000000) instead of fo20's 0x58bf8000, fo7 read fo21's cleared output as 0x60000000, fo18 0x50000099, fo20 0x58bf8000 on surface 1. Re-declaring the fragment program (OBJ_START + FS SHADER + FS CONSTANTS, a second time) re-initialised the state; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT" 0
+	verdict PROGRAM_REDECL_RESET "decl2_reset_map_${MAP}" "the extra FS declaration cleared the slot read: fo21 read 0x00 for all three channels (0x69000000) instead of fo20's 0x58bf8000, fo7 read fo21's cleared output as 0x60000000, fo18 0x50000099, fo20 0x58bf8000 on surface 1. Re-declaring the fragment program (OBJ_START + FS SHADER + FS CONSTANTS, a second time) re-initialised the state; fo21's box is $CLS21, fo7's $CLS7, fo18's $CLS18, fo20's $CLS20; minority map $MAP$EXCLTXT$DEXCLTXT" 0
 fi
-verdict INCONCLUSIVE decl2_other "the readings match neither pre-registered hypothesis: fo21 $MAJ21 ($ST21), fo7 $MAJ7 ($ST7), fo18 $MAJ18 ($ST18), fo20 $MAJ20 ($ST20). STATE_PERSISTED requires 0x69bf8000/0x60bf8000/0x50bf8099/0x58bf8000; PROGRAM_REDECL_RESET requires 0x69000000/0x60000000/0x50000099/0x58bf8000. The result does not distinguish the tested hypotheses and is not forced into one of them$EXCLTXT" 1
+verdict INCONCLUSIVE decl2_other "the readings match neither pre-registered hypothesis: fo21 $MAJ21 ($ST21), fo7 $MAJ7 ($ST7), fo18 $MAJ18 ($ST18), fo20 $MAJ20 ($ST20). STATE_PERSISTED requires 0x69bf8000/0x60bf8000/0x50bf8099/0x58bf8000; PROGRAM_REDECL_RESET requires 0x69000000/0x60000000/0x50000099/0x58bf8000. The result does not distinguish the tested hypotheses and is not forced into one of them$EXCLTXT$DEXCLTXT" 1

@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703a result, 2026-12-21)
+> ## Latest status (through b703b result, 2026-12-21)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **a program switch does NOT** | §7.278–§7.279, b703a |
+> | what clears the persistent state | **neither a program switch nor a second program declaration** | §7.278–§7.281, b703a / b703b |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -60,6 +60,18 @@
 > **not** clear the persistent slot read. The capture held two boots (ring +
 > live sweep arm); the verdict's new run grouping judged the complete ring run
 > and excluded the incomplete live one (fixtures 53 / 35 distinct / PASS).
+>
+> **b703b (§7.281) answered its own question.** One variable against b703a —
+> the band's in-stream FS declaration (SP_FS_OBJ_START + FS SHADER load + FS
+> CONSTANTS load, 34 dwords) emitted a second time per band submission —
+> booted `STATE_PERSISTED [decl2_persist_map_na]`: fo21 `0x69bf8000`, fo7
+> `0x60bf8000`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1. A second
+> program declaration does **not** clear the persistent slot read either. All
+> 20 DECL2 witnesses report `dw 34 34`. The capture again held two boots; the
+> first verdict refused `invalid_decl2_addr` because the address check was
+> capture-wide and each boot allocates its own band page — fixed by attaching
+> each DECL2 witness to its band draw and checking the address within the
+> judged run only (60 fixtures / 38 distinct / PASS).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -20791,3 +20803,79 @@ Driver (xnu): `A306_B703B_DECL2`, the second declaration block, the DECL2 witnes
 witness strings renamed `b703b DECL2`.
 
 **Build-only status (no flash).** The kernel built clean (`tools/build-xnu-msm8916.sh` exit 0); the image carries the `b703b DECL2` identity, the band witness format, the fo20 decode format, the `b703b DECL2 prog %s dw %u %u addr 0x%08x` witness format and `op2gt=1`, and carries 0 `b703 SWITCH` strings. Images: `out/b703b-b1.img` `1dddddf3eb0957f921f9dc017737c7806bc79fb9bdda516b55eae7ffa1f75404`, `out/b703b-b2.img` `c7fed3ae8dae4011e6788ad3666140249ec75f2e44a8ffc1e2f85a1f73aa9243`. **No flash has been performed** yet; the result section will be appended as §7.281 once a capture exists.
+
+---
+
+## §7.281 b703b RESULT — `STATE_PERSISTED [decl2_persist_map_na]`: emitting the band's in-stream FS declaration a second time does not clear the persistent slot read
+
+### The boot
+
+One cycle after the build-only pre-registration (§7.280). `tools/b703b-run.sh 90` flashed
+`out/b703b-b1.img` `1dddddf3…` / `out/b703b-b2.img` `c7fed3ae…`; cycle exit 0, capture
+`out/b703b-cycle.log` **992,477 B** closed with `=== captured 992477 bytes`. 140 `control:` lines
+`fences 4/4`; 20 `b703b DECL2 band` witness lines, all `hlsq1 0x02040100 clip 0x018b0000 hlsq3
+0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`; 10 band draws, every one `landed 4 changed 4096/4096`;
+0 refused.
+
+**The extra declaration was in the stream.** 20 `b703b DECL2 prog <name> dw 34 34 addr 0x…` lines
+(one per band submission, two per draw), every one `dw 34 34` — the packet arithmetic of §7.280
+(type0 2 + FS SHADER load 13 + FS CONSTANTS load 19). 16 name boot 1's band page `0xb875d000`,
+4 name boot 2's `0xb7a4f000`.
+
+### The capture holds two boots (again)
+
+Boot 1's ramoops ring (target `0x95a6d000`, fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a62000`, band page `0xb7a4f000`) carries the sweep arm's first
+two draws only: fo21 `0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 +
+`0x608000ff` ×153 (seq 261) — an incomplete run (two of four programs).
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad and fo7's 153-quad minorities have rows/cols/parity
+sums equal to their histogram counts; fo18/fo20 flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [decl2_persist_map_na]`** — the predicted branch. Emitting
+the fragment program declaration (SP_FS_OBJ_START + CP_LOAD_STATE FS SHADER + FS CONSTANTS) a
+**second** time in the band's own stream, with the same address, program and constants, does not
+clear the persistent slot read: the slot state is not reset by re-declaring the program.
+
+### Harness defect found and fixed (the band page is per-boot)
+
+The first verdict on this capture refused **`INVALID_TEST [invalid_decl2_addr]`** — "fo21(0xb7a4f000
+vs 0xb875d000)" — because §7.280's criterion checked the DECL2 witness address for consistency
+across the **whole capture**. A capture holds two boots (the ring + the live console) and each boot
+allocates its own band page, so the check could never pass on a two-boot capture; the same two-boot
+trap as §7.279, one layer down. Fixed in `tools/b703b-verdict.sh`: the DECL2 witnesses are attached
+to the band draw that follows them (the witness is printed while the stream is built, before that
+draw's `b587 M3` line, so the awk pairs them by sequence and program name), and the address is
+checked **within the judged run only**; other runs' DECL2 lines are excluded and named in the same
+`Not judged:` note. Fixtures gained `decl2bootaddr` (the capture's own shape: complete ring run at
+one band page + incomplete live run at another) and the three `twoboot*` fixtures now carry a
+distinct boot-2 band page — the suite had not caught the defect because they reused one address →
+**60 fixtures / 38 distinct verdicts / 27 deliberate duplicates, PASS**. The re-slice of the same
+capture (no re-flash) is the verdict of record above.
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00 again
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf — the same boot-2 state difference as b685, b694 and b703a. Excluded by the run grouping.
+
+### What remains
+
+The persistent slot read survives a program switch (§7.279) and a second in-stream program
+declaration (§7.281). Pre-planned next levers: **b703c** (an extra in-stream re-emission of the
+existing HLSQ state; fd3's `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the driver's 5), **b703d**
+(shader-stage transition), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch
+invalidate; neutral in b395 on the then-path).

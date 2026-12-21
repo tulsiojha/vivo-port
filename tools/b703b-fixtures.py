@@ -203,6 +203,7 @@ class Log:
         self.wl = []
         self.extra = []
         self.decl2 = "ok"
+        self.decl2_addr = "0x97913000"
 
     def witness_line(self, prog, w, h, swap):
         return (
@@ -376,7 +377,7 @@ class Log:
         name = "ca_uber_fragment_lp0_cp0_" + prog
         d1 = "34"
         d2 = "33" if self.decl2 == "size" else "34"
-        addr = "0x97913000"
+        addr = self.decl2_addr
         if self.decl2 == "addr" and prog == "fo18":
             addr = "0x97914000"
         ln = ("OP2 GPU8916 F4b-2b: b703b DECL2 prog %s dw %s %s addr %s "
@@ -459,6 +460,7 @@ ALLOW_DUP = {
     "decl2size": "same category/detail: the second block is 33 dwords instead of 34",
     "decl2addr": "same category/detail: two band-page addresses across submissions",
     "decl2reset_twoboot": "same verdict: the reset run with an incomplete second boot excluded",
+    "decl2bootaddr": "same verdict: a second boot with its own band page excluded from the address check",
 }
 
 
@@ -507,6 +509,7 @@ def _():
     # later draws overwrite the reading.
     log = world()
     log.seq = 40
+    log.decl2_addr = "0x97914000"
     log.control()
     log.band("fo21", [(0x69800000, 3952) + FULL,
                       (0x698000ff, 144) + FULL + ("lattice",)],
@@ -524,6 +527,7 @@ def _():
     # state: the exclusion must not depend on which state the ring holds.
     log = world(**RESET)
     log.seq = 40
+    log.decl2_addr = "0x97914000"
     log.control()
     log.band("fo21", [(0x69800000, 3952) + FULL,
                       (0x698000ff, 144) + FULL + ("lattice",)],
@@ -990,6 +994,24 @@ def _():
     # The same two-boot shape with the complete run reading the reset state.
     log = world(**RESET)
     log.seq = 40
+    log.decl2_addr = "0x97914000"
+    log.control()
+    log.band("fo21", [(0x69800000, 3952) + FULL,
+                      (0x698000ff, 144) + FULL + ("lattice",)],
+             phys=SWEEP_PHYS)
+    return log
+
+
+@fixture("decl2bootaddr", "STATE_PERSISTED [decl2_persist_map_na]")
+def _():
+    # THE SHAPE THE FIRST REAL CAPTURE HAD: boot 1's ring carries the complete
+    # cycle with band page 0x97913000; boot 2's live console carries an
+    # incomplete run with ITS OWN band page 0x97914000. The address check is
+    # within the judged run only, so the second boot's page must not refuse a
+    # correct boot as invalid_decl2_addr.
+    log = world()
+    log.seq = 40
+    log.decl2_addr = "0x97914000"
     log.control()
     log.band("fo21", [(0x69800000, 3952) + FULL,
                       (0x698000ff, 144) + FULL + ("lattice",)],
