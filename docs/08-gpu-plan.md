@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b700 (2026-12-21)
+## Current status — consolidated, through b701 (2026-12-21)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -33,7 +33,7 @@ approaches that failed.
 | 9 | Client IOSurface as texture | **verified** | b688, b694 | three UVs → three different surface texels (`uv_honoured`); four strips each read their own texel (`strip_ramp`) |
 | 9a | Stale constant block in the echo | **verified (negative)** | b691–b693 | the stale read is the constant block the FS read (`echo_stale_positional`); the page is fresh, delivery is stale; the block is ADDRESS-KEYED and address rotation delivers fresh (`rot_own`) |
 | 9b | Four-strip IOSurface composition | **verified** | b694 | `strip_ramp` — four correct texels in four adjacent regions, scissor placement, 4/4 fences, per-draw constants; permanent regression |
-| 9c | Fragment-output B-channel anomaly | **in progress** | b695–b700 | class `uniform` (not a scatter); the minority follows the B output channel and is fixed by band height; the slot read returns the **previous draw's RGB output** (b700, mechanism A); see docs/11 §7.263–§7.273 |
+| 9c | Fragment-output B-channel anomaly | **mechanism A complete** | b695–b701 | class `uniform` (not a scatter); the minority follows the B output channel and is fixed by band height; the slot read returns the previous draw's output **per channel** (b701, fo20 distinct B/G/R); see docs/11 §7.263–§7.275 |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
 | 11 | CoreAnimation GPU composition | **not implemented** | — | — |
 | 12 | General Metal app compatibility | **not established** | — | — |

@@ -22,7 +22,7 @@
 > | per-fragment varying (`ldlv`) | not achieved | §7.166–§7.175 |
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
-> | fragment-output B-channel anomaly | **mechanism A measured** | §7.263–§7.273, b695–b700 |
+> | fragment-output B-channel anomaly | **mechanism A, per-channel** | §7.263–§7.275, b695–b701 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -37,6 +37,13 @@
 > fo7's G/R output). What stays open: b700 wrote B = G = R = `0x00`, so it does
 > not separate "G/R follow prev G/R" from "G/R follow prev B"; the next probe
 > writes distinct B/G/R.
+>
+> **b701 (§7.275) answered that.** fo20 wrote B ← c0.x = `0x00`, G ← 0.5 =
+> `0x80`, R ← 0.75 = `0xbf` and read back flat `0x58bf8000` ×4096; the
+> references read `0x40bf8000` / `0x60bf8000` — G and R follow the previous
+> draw's **same channel**, not its B. Verdict of record
+> `pass_distinct_flat_ref_same_map_na`, the pre-registered per-channel
+> prediction, first try.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -20290,5 +20297,46 @@ wrote G = `0x80` and R = `0xbf`.
 per-channel, `prevb` hypothesis B, `constd_rail_same`/`diff`, `constb_rail_*`, refusals);
 `tools/b701-run.sh` (blocklist extended with the b699 pair). `tools/ir3.py check` → 12/12 programs,
 12/12 markers registered.
+
+---
+
+## §7.275 b701 RESULT — `pass_distinct_flat_ref_same_map_na`: the slot read is PER-CHANNEL (G/R follow the previous draw's G/R, not its B)
+
+**Verdict of record:** `pass_distinct_flat_ref_same_map_na` — the pre-registered per-channel
+prediction of §7.274, first try. Runner exit 0; `=== captured 988573 bytes`; every band draw
+`fences 4/4`; the cycle repeated twice (seq 277/285, 279/287, 281/289, 283/291) with identical
+histograms.
+
+**Images / source.** b1 `afccc5d329386280c5113472e28d1adc7481389dc94fede9d8294ab2bf075105`, b2
+`c2dfdc7c1b4ee5feee3b031d6e4b79d8cbc47688a60f81206dc7d0021332097c`; source vivo-port `91392c8`,
+xnu `bd43da6`. Log `out/b701-cycle.log`.
+
+**The numbers.**
+
+| prog | slot | majority | minority |
+|---|---|---|---|
+| fo6 | 0 | `0x40bf8000` ×3952 | `0x40bf80ff` ×144 (r0-63 c0-62) |
+| fo7 | 1 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 (r0-63 c0-63) |
+| fo18 | 2 | `0x50bf8099` ×4096 | none |
+| fo20 | 3 | `0x58bf8000` ×4096 | none |
+
+- **fo20** wrote B ← c0.x (`0x00`), G ← 0.5 (`0x80`), R ← 0.75 (`0xbf`), A ← marker `0x58`; it
+  reads back exactly those three bytes, flat. The probe proves its own write path is
+  per-channel.
+- **References:** fo6 reads `0x40bf8000`, fo7 reads `0x60bf8000` — G/R = `0x80`/`0xbf`, the
+  previous draw's (fo20's) G and R, not its B (`0x00`). So the slot-0 read is per-channel.
+  Hypothesis B (G/R follow the previous B → `0x40000000`/`0x60000000`) is refuted.
+- **fo18** reads `0x50bf8099`: its B is its own immediate (`0x99`), its G/R are fo7's G/R
+  outputs (`0x80`, `0xbf`) — consistent with b699/b700.
+- **Map:** `na` — fo18 and fo20 are both flat, so neither has a minority map to compare.
+- **The rail maps are unchanged from b699/b700** (144 and 153 quads, byte-identical rows/cols/par):
+  the minority is a property of the reference program, not of the previous draw's values.
+
+**What this establishes.** Mechanism A is complete: the slot-0 read of a fragment program
+returns, channel by channel, the previous draw's output for that channel; the regid is ignored
+(b678). The band's own writes are correct per channel; only the reference reads leak the
+previous draw. **Open next:** whether this is a hazard/ordering property of the same surface
+(previous draw on the same render target) or of the pipe state — a probe that separates the two
+draws onto different targets, or a fence between them, would decide it; not yet pre-registered.
 
 ---
