@@ -1,8 +1,7 @@
 #!/bin/bash
 #
-# b702 -- THE DISTINCT-CHANNEL PROBE (fo20: B <- c0.x -> 0x00, G <- 0.5 ->
-#         0x80, R <- 0.75 -> 0xbf, marker 0x58): is the slot read per-channel,
-#         or do G/R follow the previous draw's B output?
+# b702 -- THE TARGET SEPARATOR (fo20: B <- c0.x -> 0x00, G <- 0.5 ->
+#         fo20 redirected to surface 1; fo6/fo7/fo18 on surface 2
 #
 # WHY THIS BOOT
 #
@@ -54,7 +53,7 @@ if [ -z "${OP2_B701_TEE:-}" ]; then
 	exit ${PIPESTATUS[0]}
 fi
 
-echo "=== b702 -- the distinct-channel probe (fo20: B 0x00, G 0x80, R 0xbf, marker 0x58): is the slot read per-channel, or do G/R follow the previous B?"
+echo "=== b702 -- the target separator (fo20 redirected to surface 1; fo6/fo7/fo18 on surface 2): is the slot read the previous draw anywhere (pipe state), or the previous draw on the same target?"
 echo
 
 for f in "$B1" "$B2"; do

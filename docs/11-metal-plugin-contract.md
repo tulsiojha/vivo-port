@@ -20404,3 +20404,42 @@ baseline `predicted`, target baseline `prevb`, rail/map variants, refusals); `to
 12/12 markers registered.
 
 ---
+
+## §7.277 b702 RESULT — `pass_s1_flat_ref_pipe_map_na`: the slot read is the previous draw ANYWHERE (pipe state), not the previous draw on the same target
+
+**Verdict of record:** `pass_s1_flat_ref_pipe_map_na` — the pre-registered pipe-state prediction of
+§7.276, first try. Runner exit 0; `=== captured 992665 bytes`; every band draw `fences 4/4`; the
+cycle repeated twice (seq 277/285, 279/287, 281/289, 283/291) with identical histograms.
+
+**Images / source.** b1 `a682b4ce8d1fd84bdcbce8306aae9be6fede63cdda50ab0221175ba51144e531`, b2
+`2d152e33c1c39cc0911b74a2b8568e36ab698daac1bfa2fe3258be2b93130ca7`; source vivo-port `c334bd4`,
+xnu `78ce5cd`. Log `out/b702-cycle.log`.
+
+**The redirect ran.** Two `b587 M3 surface 1 box 64 phys 0x83200000 … prog fo20` lines (one per
+cycle) with `landed 4 changed 4096/4096 first 0x58bf8000`; the fo6/fo7/fo18 lines still read
+`surface 2 … phys 0xb0c46000`; fo20's histogram `tgt` is `0x83200000` and the others' `0xb0c46000`.
+The one-shot `b702 REDIRECT` line is in the image but fell out of the ramoops ring (the b684
+lesson); the redirect is witnessed by the per-draw lines instead.
+
+| prog | target | majority | minority |
+|---|---|---|---|
+| fo6 | surface 2 | `0x40bf8000` ×3952 | `0x40bf80ff` ×144 |
+| fo7 | surface 2 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| fo18 | surface 2 | `0x50bf8099` ×4096 | none |
+| fo20 | surface 1 | `0x58bf8000` ×4096 | none |
+
+- **fo6/fo7 read B = `0x00` = fo20's output** (`0x40bf8000` / `0x60bf8000`), although fo20 drew to
+  surface 1 and the last draw to surface 2 was fo18 (`0x50bf8099`). The target hypothesis
+  (`0x40bf8099` / `0x60bf8099`) is refuted.
+- The control histograms stay `0x40bf8000` / `0x60bf8000` / `0x50bf8099` / `0x58bf8000` as
+  pre-registered (the control draw reads fo20's control output on the driver page either way).
+- fo18 `0x50bf8099`, fo20 `0x58bf8000` flat; rail maps unchanged from b701.
+
+**What this establishes.** The slot read (SRC1, regid ignored) returns the output of the previous
+draw through the pipe, per channel (b701), regardless of its render target (b702). Every draw is
+fenced (`fences 4/4`, tail packets returned) before the next is submitted, so this is persistent
+SP state carried across draws — not an in-flight hazard. It is a register file that is not
+re-initialised per draw. **Open next:** whether a different FS program, a different shader stage
+or a state re-load (HLSQ_CONTROL / program re-declare) clears it; not yet pre-registered.
+
+---
