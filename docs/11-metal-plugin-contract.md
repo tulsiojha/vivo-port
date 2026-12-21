@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b700, 2026-12-21)
+> ## Latest status (through b703a pre-registration, 2026-12-21)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -22,7 +22,8 @@
 > | per-fragment varying (`ldlv`) | not achieved | §7.166–§7.175 |
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
-> | fragment-output B-channel anomaly | **mechanism A, per-channel** | §7.263–§7.275, b695–b701 |
+> | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
+> | what clears the persistent state | **open — b703a pre-registered** | §7.278 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -44,6 +45,19 @@
 > draw's **same channel**, not its B. Verdict of record
 > `pass_distinct_flat_ref_same_map_na`, the pre-registered per-channel
 > prediction, first try.
+>
+> **b702 (§7.277) closed the target question.** With fo20 redirected to
+> surface 1 (scanout) and fo6/fo7/fo18 left on surface 2, the references still
+> read fo20's `0x00` in B (`0x40bf8000` / `0x60bf8000`), not fo18's `0x99`:
+> the slot read is the previous draw **anywhere** — pipe state across fenced
+> draws, not target-bound. Verdict of record `pass_s1_flat_ref_pipe_map_na`.
+>
+> **b703a (§7.278) is pre-registered, build-only.** It moves one variable
+> against b702 — slot 0's program becomes fo21 (fo6's r1/r2/r3 reads under
+> marker `0x69`) — asking whether a program switch clears the state
+> (`PROGRAM_SWITCH_RESET`) or not (`STATE_PERSISTED`). Phase A (source audit)
+> and Phase B (Mesa fd3 / a3xx.xml / a3xx_gpu.c) are recorded in §7.278; the
+> harness passes 49 fixtures. No flash has been performed.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -20443,3 +20457,180 @@ re-initialised per draw. **Open next:** whether a different FS program, a differ
 or a state re-load (HLSQ_CONTROL / program re-declare) clears it; not yet pre-registered.
 
 ---
+
+---
+
+## §7.278 b703a PRE-REGISTERED — the program switch (fo21 replaces fo6 in slot 0): does the slot read survive a switch between two programs that are not b702's pair?
+
+**The question.** b700–b702 (§7.273–§7.277) measured the slot read: SRC1 of the fragment
+program's `mul.f32 r0.x/y/z, r<n>.x` instructions returns the previous draw's RGB output, per
+channel (b701), regardless of the render target (b702), across fenced draws (`fences 4/4` every
+draw). What is **not** established is which operation clears that state — or whether anything the
+driver already emits does. The b703 brief (Adreno 306 fragment shader state reset investigation)
+lists eight candidate mechanisms: fragment program switching, fragment program re-declaration,
+HLSQ control-state reload, shader GPR initialisation, register-file invalidation, shader-stage
+transition, pipeline-state reconfiguration, explicit hardware state initialisation. b703a is the
+first controlled experiment: a **program switch**. The others are pre-planned as b703b (program
+re-declaration), b703c (HLSQ state reload), b703d (shader-stage transition) and b703e (explicit
+state init, only with credible source evidence).
+
+### Phase A — source audit (call graph of the band draw)
+
+The band (`op2_gpu8916_draw_band`, OP2GPU8916.cpp:28006) is the only draw path the b700–b702
+measurements use. Per call, under the draw lock:
+
+1. **Program choice.** `scanProg[4]` (line 28292) → `gOP2BandProg = scanProg[scanN++ & 3]`. b703a's
+   table is `{ REF21, SCAN456, CONSTB60, CONSTD }` = `{fo21, fo7, fo18, fo20}`.
+2. **Redirect (b702 control, unchanged).** `gOP2BandProg == CONSTD && id != 1` → `id = 1`
+   (surface 1, scanout). fo21/fo7/fo18 stay on surface 2.
+3. **Program pages.** `op2_band_fs_own(kOp2FsProgs[gOP2BandProg].prog)` (line 27980) writes the
+   program into the band's own page `gOP2BandFsVirt` and sets `gOP2BandFsDecl = gOP2BandFsPhys`;
+   `op2_band_fs_put(...)` (line 27935) writes the same 10 dwords into `gOP2ShaderFsVirt`, flushes
+   the dcache, and raises `gOP2FsCacheInv / gOP2FsRewrite / gOP2FsFlipPending`.
+4. **`drawSurface(id, box, &d)`** (line 26580) → `drawPrepare()` (line 9067), then **two**
+   `drawInto()` submissions: the *control* into the driver's 64×64 page (`fDrawTgtPhys`) and the
+   *surface* into the target. `drawInto()` numbers each, so the surface's sequence number is
+   `dseq0 + 1` and its histogram belongs at `seq = s1 - 1`.
+5. **`drawPrepare()` — the 4-bind state block, in order:** HLSQ_CONTROL_0..3 at
+   `A3XX_HLSQ_CONTROL_0_REG` (0x2200) with `A306_HLSQ0` (bits 4,6,9,29 =
+   FSTHREADSIZE|FSSUPERTHREADENABLE|SPSHADERRESTART|SPCONSTFULLUPDATE), `A306_HLSQ1`
+   (0x02040100: FRAGCOORD XY→r1.x, ZW→r0.z), `A306_HLSQ2` (0x7c0000fc), `A306_HLSQ3` (0x3f3f3f3f);
+   `CP_EVENT_WRITE(HLSQ_FLUSH)`; `CP_WAIT_FOR_IDLE`; viewport / clip / scissor / blend / depth-
+   stencil; the FS page memcpy of `op2_fs_selected_prog()` (line 10549); `SP_FS_CTRL_REG0/1` +
+   `SP_FS_OBJ_OFFSET/OBJ_START` (line 10713: `gOP2FsAltOn ? gOP2FsAltPhys : fShaderFsPhys`),
+   `SP_FS_OUTPUT_REG`, `SP_FS_LENGTH_REG`; 4× `CP_LOAD_STATE`.
+   The values written: FS_CTRL0 = HALFREGFOOTPRINT 1, FULLREGFOOTPRINT 4 (`A306_FS_FULLFOOTPRINT`),
+   INOUTREGOVERLAP (bit 18), THREADSIZE FOUR_QUADS (bit 20), SUPERTHREADMODE (bit 21), LENGTH 5;
+   FS_CTRL1 = CONSTLENGTH 4, CONSTFOOTPRINT 5 (`A306_CONSTFOOTPRINT`), HALFPRECVAROFFSET 63;
+   OBJ_OFFSET = FS const base 128, SHADEROBJOFFSET 0.
+6. **`drawInto()` — the flip bind.** `gOP2FsFlipPending` → a separate submission of
+   `op2_c3_shader_bind(ring, 0, gOP2ShaderPhys)` with `fsDecl = gOP2BandFsDecl ?:
+   gOP2ShaderFsPhys` (line 25728), i.e. the band's own page. `op2_c3_shader_bind()` (line 13783)
+   emits HLSQ_CONTROL_0..3 (`A306_HLSQ0_KICK`), SP_VS_CTRL0/1/PARAM, SP_VS_OBJ_OFFSET/START,
+   SP_FS_CTRL0/1/OBJ_OFFSET/OBJ_START, SP_FS_LENGTH, HLSQ_VS/FS_CONTROL, 4× CP_LOAD_STATE.
+7. **`op2_c3_sysmem_stream_d()`** (line 14088) builds the draw stream: primer `CP_SCRATCH_REG0`,
+   F0 fence, viewport 0x2048, clip 0x2040 (`0x018b0000`), frame-buffer dimension, scissor 0x2079,
+   window offset 0x210e, blend 0x20c0, **the band FS re-declaration at 14735–14793** (gate
+   `gOP2BandProg && gOP2M3BandW && gOP2BandFsPhys`: `SP_FS_OBJ_OFFSET+1` = `gOP2BandFsPhys`,
+   then `CP_LOAD_STATE` FS SHADER `kOp2FsProgs[gOP2BandProg].prog` + FS CONSTANTS `kFsConst`),
+   depth/stencil 0x2100/0x2104/0x2108, misc, VFD, `CP_DRAW_INDX`, tail (`CP_WAIT_FOR_IDLE`,
+   ZPASS_DONE, CACHE_FLUSH), fences F2/F3.
+8. `op2_c3_sysmem_run()` submits; the result is the `b587 M3` line and the surface histogram.
+
+**What the audit establishes about "switching".** Every band draw already (a) re-writes both FS
+pages, (b) issues a full `op2_c3_shader_bind` submission declaring the band page, and (c) re-
+declares the program in-stream (`OBJ_START` + `CP_LOAD_STATE`). b700–b702 therefore already
+switched programs every draw (fo6→fo7→fo18→fo20) and the state persisted; b703a makes the switch
+*visible in the marker byte* and between a pair that is not b702's (fo20→fo21, then fo21→fo7).
+Consequence for the later experiments: b703b's "re-declaration" must be an **extra** declaration
+that changes nothing else (the current stream has one per draw), and b703c's "HLSQ reload" must be
+an extra in-stream re-emission of the existing HLSQ values between two draws.
+
+### Phase B — upstream findings (Mesa fd3, a3xx.xml, a3xx_gpu.c; Linux MSM)
+
+Sources in `ref/`: `fd3/fd3_program.c`, `fd3/fd3_emit.c`, `fd3/fd3_draw.c`, `fd3/fd3_gmem.c`,
+`mesa-22.3.6/a3xx.xml`, `mesa-22.3.6/adreno_pm4.xml`, `a3xx_gpu.c` (Mesa's). The Linux MSM a3xx
+source is not vendored here (only `msm_ringbuffer.c` / `freedreno_ringbuffer.c`); the kernel-side
+init sequence is quoted from Mesa's `a3xx_gpu.c` (`a3xx_me_init`, `a3xx_hw_init`, `a3xx_recover`).
+
+| # | register / packet | bit-field / payload | purpose | upstream reference | A306 applicability | expected effect | verification |
+|---|---|---|---|---|---|---|---|
+| 1 | `CP_INVALIDATE_STATE` (0x3b) | payload `0x7fff` | invalidate cached GPU state at the top of a batch | `fd3_emit.c:821` (`fd3_emit_restore`), `fd3_gmem.c:809` | emitted for every a3xx in `fd3_emit_restore`; not gated on gpu_id | if it clears the SP register file, the next draw's slot read is 0x00 | re-run b703a with the packet added before the draw; `STATE_PERSISTED` → `PROGRAM_SWITCH_RESET`-style reading. **Already tried as `A306_D4_INVALIDATE_STATE` in b395** and measured neutral (then-path; see §7.278 note) |
+| 2 | `SP_SP_CTRL_REG` (0x22c0) | CONSTMODE 18, BINNING 19, SLEEPMODE 20:21, L0MODE 22:23 | SP sleep / const / L0 mode | `fd3_program.c:253-257` (SLEEPMODE 1, L0MODE 0, CONSTMODE from const lengths) | generic a3xx | none expected; the driver writes 0x00100000 (SLEEPMODE 1) in the init stream and in the draw stream | already equal to fd3's value for these const lengths — not a variable |
+| 3 | `SP_FS_CTRL_REG0` (0x22e0) | HALFREGFOOTPRINT 4:9, FULLREGFOOTPRINT 10:15, INOUTREGOVERLAP 18, THREADSIZE 20, SUPERTHREADMODE 21, PIXLODENABLE 22, LENGTH 24:31 | register footprint the SP allocates per fragment thread | `fd3_program.c:342-352` (`max_half_reg+1`, `max_reg+1`, INOUTREGOVERLAP, FOUR_QUADS, SUPERTHREADMODE, `COND(has_samp, PIXLODENABLE)`) | generic a3xx; b695 already measured `FULLREGFOOTPRINT` 4 not inert (it produced the 3-value scatter, §7.263) | driver matches fd3 for these programs (HALF 1, FULL 4, bit 18 set, bit 22 clear: no sampler in fo21/fo7/fo18/fo20) | static compare; no change proposed |
+| 4 | `SP_FS_CTRL_REG1` (0x22e1) | CONSTLENGTH 0:9, CONSTFOOTPRINT 10:19, INITIALOUTSTANDING 20:23, HALFPRECVAROFFSET 24:30 | constant window and outstanding count | `fd3_program.c:353-356` (`MAX2(fp->constlen+1,0)`, `INITIALOUTSTANDING(fp->total_in)`, HALFPRECVAROFFSET 63) | generic a3xx | **difference**: driver writes CONSTLENGTH 4, CONSTFOOTPRINT 5 (`A306_CONSTLEN+1`); fd3 would write `fp->constlen+1` for a program that reads c4 (≥ 6) | candidate for b703c (re-emit with fd3's value) — not changed in b703a |
+| 5 | `HLSQ_CONTROL_0_REG` (0x2200) | FSTHREADSIZE 4:5, FSSUPERTHREADENABLE 6, SPSHADERRESTART 9, CONSTMODE 27, SPCONSTFULLUPDATE 29 | HLSQ thread size; shader/const restart hints | `fd3_program.c:231-239` (`FSTHREADSIZE(FOUR_QUADS)`, `CONSTMODE`, `SPSHADERRESTART`, `SPCONSTFULLUPDATE`) | generic a3xx; the comment says "maybe flush some caches … only need those bits if we have updated const or shader" | driver sets `A306_HLSQ0` = the same bits (4,6,9,29) | static compare; identical |
+| 6 | `HLSQ_CONTROL_1_REG` (0x2201) | VSTHREADSIZE 6:7, VSSUPERTHREADENABLE 8, FRAGCOORDXYREGID 16:23, FRAGCOORDZWREGID 24:31 | FRAGCOORD destination GPRs | `fd3_program.c:240-243` (`COND(fp->frag_coord, FRAGCOORDXYREGID(regid(0,0)) \| FRAGCOORDZWREGID(regid(0,2)))`) | generic a3xx | driver writes 0x02040100 = XY 4→r1.x, ZW 2→r0.z | static compare; the coordinate question is closed (§7.223–§7.224) |
+| 7 | `HLSQ_CONTROL_2_REG` (0x2202) | FACENESSREGID 2:9, COVVALUEREGID 18:25, PRIMALLOCTHRESHOLD 26:31 | primitive allocation / face / coverage regids | `fd3_program.c:244` (`PRIMALLOCTHRESHOLD(31)`) | generic a3xx | driver `A306_HLSQ2` = (63<<2)\|(31<<26) | static compare; not the variable |
+| 8 | `HLSQ_CONTROL_3_REG` (0x2203) | IJPERSPCENTERREGID 0:7, IJNONPERSPCENTERREGID 8:15, IJPERSPCENTROIDREGID 16:23, IJNONPERSPCENTROIDREGID 24:31 | IJ barycentric destination regids | `fd3_program.c:245` (`REGID(fp->pos_regid)`) | generic a3xx | driver 0x3f3f3f3f (none) | b685 measured the IJ pair flat; not the variable |
+| 9 | `HLSQ_VS_CONTROL` / `HLSQ_FS_CONTROL` (0x2204/0x2205) | CONSTLENGTH 0:9, CONSTSTARTOFFSET 12:20, INSTRLENGTH 24:31 | per-stage constant window + instruction length | `fd3_program.c:246-251` (FS CONSTSTARTOFFSET 128) | generic a3xx | driver: VS const 0, FS const 128 (b402), length 5 | static compare; matches fd3 |
+| 10 | `SP_FS_OBJ_OFFSET` / `SP_FS_OBJ_START` (0x22e2/0x22e3) | CONSTOBJECTOFFSET 16:24, SHADEROBJOFFSET 25:31; OBJ_START = address | where the SP fetches the program | `fd3_program.c:358-362` (`CONSTOBJECTOFFSET(MAX2(128, vp->constlen))`, `SHADEROBJOFFSET(fsoff)`, reloc to `fp->bo`) | generic a3xx | driver: const base 128, SHADEROBJOFFSET 0, OBJ_START = band page | measured in b644–b646: the SP takes the program from the page at the first draw |
+| 11 | `SP_FS_OUTPUT_REG`, `SP_FS_MRT[0..3]` | MRT 0:2, REGID 8:12 | which register exports colour to which MRT | `fd3_program.c:365-382` | generic a3xx | driver MRT0 regid 0 | witness prints mrt0 0 |
+| 12 | `CP_ME_INIT` (0x3b? no: 0x36) | 17 dwords | ME microcode init | `a3xx_gpu.c:91` (`a3xx_me_init`) | a3xx all | boot-time only; driver has its own (b355) | not a per-draw variable |
+| 13 | `RBBM_SW_RESET_CMD` | write 1, read, write 0 | full GPU soft reset | `a3xx_gpu.c:381-385` (`a3xx_recover`) | a3xx all | destroys the ring / boot; **not** a per-draw reset | never on the draw path — explicitly out of scope |
+| 14 | `CP_EVENT_WRITE(HLSQ_FLUSH)` | `0x46`, payload `HLSQ_FLUSH` | flush HLSQ lazy updates | `fd3_emit.c:709-710`, `a3xx_gpu.c:60-65` | a3xx all | driver already emits it in `drawPrepare` | already present |
+
+**What Phase B adds to the experiment design.** (i) fd3's only per-batch state-invalidate packet is
+`CP_INVALIDATE_STATE 0x7fff`, and this driver has it compiled out (`A306_D4_INVALIDATE_STATE 0`)
+after b395 measured it neutral — that is the concrete candidate for **b703e**, and it is a
+hardware-supported upstream operation, not an invented register. (ii) fd3's FS constant footprint
+(`CONSTFOOTPRINT(MAX2(constlen+1,0))`) is larger than the driver's `A306_CONSTLEN+1 = 5` for a
+program that reads c4 — a candidate for **b703c**'s "re-emit existing HLSQ state" and for b703e.
+(iii) fd3's `HLSQ_CONTROL_0` comment suggests `SPSHADERRESTART|SPCONSTFULLUPDATE` are the
+"updated shader/const" flush bits; the driver already sets both on every draw. None of these is
+changed in b703a: b703a's one variable is the program identity in slot 0.
+
+### b703a — one variable
+
+Against b702's stream, **one** thing changes: slot 0's program is **fo21** instead of fo6.
+
+| slot | program | surface | height | reads / constants | marker | words |
+|---|---|---|---|---|---|---|
+| 0 | **fo21** (`kIr3Ref21`, cat 2) | 2 | 512 | r1.x, r2.x, r3.x → B, G, R | `0x69` | `0x10100004 0x40c00000 0x10100008 0x40c00001 0x1010000c 0x40c00002 0x3ed2d2d3 0x20444003 0 0x03000000` |
+| 1 | fo7 (`kIr3Scan456`, cat 2) | 2 | 256 | r4.x, r5.x, r6.x | `0x60` | unchanged |
+| 2 | fo18 (`kIr3ConstB60`, cat 2) | 2 | 512 | B ← imm 0.6 (`0x99`), G/R reads | `0x50` | unchanged |
+| 3 | fo20 (`kIr3ConstD`, cat 1) | 1 | 256 | B ← c0.x (`0x00`), G ← 0.5 (`0x80`), R ← 0.75 (`0xbf`) | `0x58` | unchanged |
+
+fo21 is fo6's program byte for byte except the A immediate (`0x3ed2d2d3` = `0x69/255`). Everything
+else is b702's: `hlsq1 0x02040100`, `clip 0x018b0000`, `hlsq3 0x3f3f3f3f`, `fsfp 4`, `vsfp 2`,
+`COLOR_SWAP 0` for every program, the fo20 → surface 1 redirect, the same geometry, viewport,
+scissor, blend, depth/stencil, constant addresses, texture descriptors, fences and readback.
+`tools/ir3.py check` → 13/13 programs, 13/13 markers registered; `words fo21` equals `words fo6`
+except the A dword.
+
+Identity `b703 SWITCH -- the band runs fo21/fo7/fo18/fo20 with fo20 redirected to surface 1
+(scanout): fo21/fo7/fo18 stay on surface 2, so the reference that follows the producer is a
+DIFFERENT program`; per-draw witness `b703 SWITCH band WxH prog <name> hlsq1 … swap S mrt0 0`;
+fo20 decode `b703 SWITCH WxH prog ca_uber_fragment_lp0_cp0_fo20 B … G … R …`; fo21/fo7 decode
+`b674 BAND … prog …fo21 cat 222 src … -> B r1.x G r2.x R r3.x`.
+
+**The criterion, written before the flash.** The verdict line is
+`VERDICT: <CATEGORY> [<detail>] -- <message>` with the brief's categories.
+
+- **Preconditions (INVALID_TEST / PARTIAL_MEASUREMENT / GPU_FAILURE):** closure (`=== captured`)
+  before identity; build identity `b703` only (`invalid_wrong_image`); ≥1 `fences 4/4` control
+  (`gpu_no_retire`); ≥1 band draw (`partial_no_band`); the redirect preserved — every surface-1
+  band line is fo20 and no surface-2 band line is fo20 (`invalid_no_redirect`); no
+  `REFUSED by drawSurface` (`gpu_band_refused`); every landed band draw reports `changed
+  4096/4096` (none → `gpu_geometry_regressed`; some → `partial_readback_incomplete`); a `b703
+  SWITCH band` witness for each of fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3,
+  fsfp/vsfp, swap 0, mrt0 0 (`invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+  `invalid_swap_not_carried`, `invalid_duplicate_witness`); fo18 at fo21's height and fo20 at
+  fo7's (`invalid_not_same_height`); the register/category decode of every judged program
+  (`invalid_register_encoding`, `invalid_category_encoding`); a parsable histogram + bbox per
+  draw, joined by sequence number `s1 - 1` and target (`invalid_no_bbox`, `invalid_seq_mismatch`,
+  `invalid_misattributed`, `invalid_duplicate_marker`, `invalid_wrong_value`,
+  `partial_no_histogram`, `partial_missing_program`, `partial_no_encoding_evidence`); every
+  minority slot's rows/cols/par sums equal to its count (`invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`).
+- **Readings.** Each majority may be flat or carry the b696 single-channel rail minority (one
+  channel byte at `0x00`/`0xff`, A unchanged); anything else → `INCONCLUSIVE [switch_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000` (B `0x00`, G `0x80`, R `0xbf` = fo20's
+  output), fo7 `0x60bf8000`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1.
+- **PROGRAM_SWITCH_RESET** requires all four: fo21 `0x69000000` (reads cleared to `0x00`), fo7
+  `0x60000000`, fo18 `0x50000099`, fo20 `0x58bf8000` on surface 1 (the b700 zero-state form).
+- **INCONCLUSIVE [switch_other]** for any other combination — the result is never forced into a
+  hypothesis. An arm-sweep box of another state (if the plugin's sweep runs fo21/fo7 on the client
+  surface) is not named by this criterion and lands here too.
+- **Minority map** (informational, as in b702): fo18's map vs fo21's (512) and fo20's vs fo7's
+  (256) → `same` / `differs` / `na`; appended to the token as `switch_<persist|reset>_map_<m>`.
+
+**Prediction.** b700–b702 already persisted across per-draw program switches, so
+**`STATE_PERSISTED [switch_persist_map_na]`** is the expected reading: fo21 `0x69bf8000` (×3952 +
+`0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20
+`0x58bf8000`. The reset reading would be **`PROGRAM_SWITCH_RESET [switch_reset_map_na]`**: fo21
+`0x69000000` (×3952 + `0x690000ff` ×144), fo7 `0x60000000` (×3943 + `0x600000ff` ×153), fo18
+`0x50000099`.
+
+**Harness.** `tools/ir3.py` gains `fo21` (`reads [(1,0),(2,0),(3,0)]`, cat 2, marker `0x69`) and
+build `b703` (`ident="b703 SWITCH"`, `cycle=["fo21","fo7","fo18","fo20"]`, `disc="fo20"`,
+`DEFAULT_BUILD="b703"`); `tools/b703-verdict.sh` (categories + details above; prints `READINGS:`
+and `MAP:`); `tools/b703-fixtures.py` (49 fixtures, 33 distinct verdicts, 19 deliberate
+duplicates, PASS — covers the brief's cases 1, 2, 7–14 and the refusals; cases 3–6 await
+b703b/b703c); `tools/b703-run.sh` (blocklist extended with the b702 pair `a682b4ce`/`2d152e33`).
+Driver (xnu): `kIr3Ref21`, fo21's table entry, marker `0x69`, `A306_BAND_PROG_REF21`,
+`scanProg[0] = REF21`, identity/witness/redirect/decode strings renamed `b703 SWITCH`.
+
+**Build-only status.** The kernel is built and the image strings verified; **no flash has been
+performed** (the b703 brief requires explicit authorisation before device-level operations). The
+result section will be appended as §7.279 once a capture exists.

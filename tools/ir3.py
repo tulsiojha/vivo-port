@@ -327,6 +327,16 @@ PROGS = [
          imm={1: 0.5, 2: 0.75},
          why="b701 THE DISTINCT-CHANNEL PROBE: B <- c0.x (0x00), "
              "G <- 0.5 (0x80), R <- 0.75 (0xbf), marker 0x58"),
+    # b703 -- THE PROGRAM-SWITCH REFERENCE (docs/11 7.278).  fo6's three
+    # register reads (r1.x, r2.x, r3.x -> B, G, R) under a marker no other
+    # program writes (0x69).  It replaces fo6 in the band's cycle for b703a
+    # so that the reference that follows the producer is a DIFFERENT program
+    # from b702's: the switch fo20 -> fo21 is visible in the marker byte and
+    # in the program name, and fo7 still follows fo21 (a second switch).
+    dict(name="fo21", index=21, marker=0x69, cat=2,
+         reads=[(1, 0), (2, 0), (3, 0)],
+         why="b703 THE PROGRAM-SWITCH REFERENCE: fo6's r1,r2,r3 reads, "
+             "marker 0x69"),
 ]
 
 CONST_IDX = 4      # the physical constant the band's shader reads as "c0"
@@ -649,8 +659,23 @@ BUILDS = {
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                  fsfp=4, vsfp=2),
+    # b703a -- THE PROGRAM-SWITCH EXPERIMENT (docs/11 7.278).  b702's stream
+    # with ONE change: slot 0's reference is fo21 (r1,r2,r3 reads, marker
+    # 0x69) instead of fo6 (same reads, marker 0x40).  The cycle is then
+    # fo21/fo7/fo18/fo20 with fo20 still redirected to surface 1, so the
+    # transitions under test are fo20 -> fo21 (producer -> reference, a
+    # program switch) and fo21 -> fo7 (reference -> reference, a second
+    # switch).  fo21's B/G/R are the previous draw's output if the state
+    # persists across the switch (STATE_PERSISTED) and 0x00 if the switch
+    # cleared it (PROGRAM_SWITCH_RESET).
+    "b703": dict(ident="b703 SWITCH",
+                 cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b702"
+DEFAULT_BUILD = "b703"
 
 
 def build(tag=None):
@@ -1668,7 +1693,8 @@ def check(path):
                 "fo12": "kIr3Cat1", "fo14": "kIr3DiscOrder",
                 "fo15": "kIr3ConstB", "fo16": "kIr3ColorSwap",
                 "fo17": "kIr3ConstB75", "fo18": "kIr3ConstB60",
-                "fo19": "kIr3ConstC", "fo20": "kIr3ConstD"}[p["name"]]
+                "fo19": "kIr3ConstC", "fo20": "kIr3ConstD",
+                "fo21": "kIr3Ref21"}[p["name"]]
         at = src.find("static const uint32_t %s[" % name)
         if at < 0:
             print("!! %-12s MISSING -- no `static const uint32_t %s[`" %
