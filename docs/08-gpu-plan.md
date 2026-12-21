@@ -10,7 +10,7 @@ wrong in tone and, as it turns out, wrong in fact: the UniXNU porting notes
 The three locks I listed are real — they are the work, not a prohibition. What
 follows is the plan that takes them in order.
 
-## Current status — consolidated, through b679 (2026-12-14)
+## Current status — consolidated, through b700 (2026-12-21)
 
 **This section is the roadmap. `docs/11` §7 is the evidence.** Everything below
 this section is the historical record and is kept deliberately, including the
@@ -29,8 +29,11 @@ approaches that failed.
 | 7b | *Where* the coordinate goes | **NEGATIVE (source analysis, no boot)** | §7.226 | register DB has no 4th control; the delivered value is the **target centre** `w/2` |
 | 7c | The viewport transform as the cause | **NEGATIVE** | b676 (run 2) | transform ON + NDC vertices: still `0x40800000`, 1 distinct in 4096, geometry full (`sent 0` on all 40 rows) |
 | 7d | Unprobed GPRs r4-r12 | **INCONCLUSIVE — harness refused** | b677 (run 2) | all four programs ran and retired; `partial_measurement` (2 of 4 histogrammed). Full-surface scans show uniform dwords with no ramp; live per-draw value changed `0x40` → `0x80` between cycles. Regid discriminator mis-specified — question still open |
-| 8 | Per-fragment varying / UV | **not achieved** | b605–b631 | `ldlv` wedges the SP in every configuration tried |
-| 9 | Client IOSurface as texture | **partial** | b634 | sampled, read `0x00000000` (correct — no wallpaper) |
+| 8 | Per-fragment varying / UV | **not achieved** | b605–b631, b673–b685 | `ldlv` wedges the SP in every configuration tried; every FRAGCOORD/IJ destination tried (r1.x, r2.x, r3.x, HLSQ_CONTROL_1/3) stays `1 distinct in 4096` — no per-fragment ramp |
+| 9 | Client IOSurface as texture | **verified** | b688, b694 | three UVs → three different surface texels (`uv_honoured`); four strips each read their own texel (`strip_ramp`) |
+| 9a | Stale constant block in the echo | **verified (negative)** | b691–b693 | the stale read is the constant block the FS read (`echo_stale_positional`); the page is fresh, delivery is stale; the block is ADDRESS-KEYED and address rotation delivers fresh (`rot_own`) |
+| 9b | Four-strip IOSurface composition | **verified** | b694 | `strip_ramp` — four correct texels in four adjacent regions, scissor placement, 4/4 fences, per-draw constants; permanent regression |
+| 9c | Fragment-output B-channel anomaly | **in progress** | b695–b700 | class `uniform` (not a scatter); the minority follows the B output channel and is fixed by band height; the slot read returns the **previous draw's RGB output** (b700, mechanism A); see docs/11 §7.263–§7.273 |
 | 10 | Wallpaper on the GPU | **not implemented** | — | — |
 | 11 | CoreAnimation GPU composition | **not implemented** | — | — |
 | 12 | General Metal app compatibility | **not established** | — | — |

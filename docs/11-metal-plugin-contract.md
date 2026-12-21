@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b674, 2026-12-13)
+> ## Latest status (through b700, 2026-12-21)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -18,15 +18,25 @@
 > | controlled 64 × 64 draw | verified | §7.219, b670 |
 > | fragment program selectable per draw | verified | §7.221, b671 |
 > | synthetic texture, constant UV | verified | §7.222, b672 |
-> | per-fragment coordinate | **negative** | §7.223–§7.224, b673 / b674 |
+> | per-fragment coordinate | **negative** | §7.223–§7.224, b673 / b674; b684–b685 |
 > | per-fragment varying (`ldlv`) | not achieved | §7.166–§7.175 |
+> | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
+> | four-strip composition | verified | §7.261 b694 |
+> | fragment-output B-channel anomaly | **mechanism A measured** | §7.263–§7.273, b695–b700 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
-> `r0 ≈ 1.0` (b639), and `r1`, `r2`, `r3` read zero / constant (b674). With
-> `COORD_MASK` = 15 on the band's own stream and `HLSQ_CONTROL_1` reporting its
-> register ids landed, the fault is the coordinate's **generation**, not the
-> register id. b675 attacks that.
+> `r0 ≈ 1.0` (b639), and `r1`, `r2`, `r3` read zero / constant (b674); the
+> FRAGCOORD destination r1.x (b684) and the IJ pair (b685) both stay flat, so
+> the fault is the coordinate's **generation**, not the register id.
+>
+> **b700 (§7.273) answered its own question.** The slot-0 read is the
+> **previous draw's RGB output** (mechanism A): fo19's constant reset
+> (`B,G,R ← c0.x = 1/1242 → 0x00`) made the references read `0x40000000` /
+> `0x60000000`, and fo18 read `0x50000099` (B = its own immediate, G/R =
+> fo7's G/R output). What stays open: b700 wrote B = G = R = `0x00`, so it does
+> not separate "G/R follow prev G/R" from "G/R follow prev B"; the next probe
+> writes distinct B/G/R.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
