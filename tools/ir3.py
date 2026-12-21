@@ -638,8 +638,19 @@ BUILDS = {
                  hlsq3=0x3f3f3f3f,
                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                  fsfp=4, vsfp=2),
+    # b702 -- b701's stream with ONE change: fo20's band draw is redirected
+    # to surface 1 (scanout) instead of surface 2.  The cycle, the programs
+    # and the geometry are b701's.  fo6/fo7 (surface 2) read the previous
+    # draw on surface 2 (fo18, 0x50bf8099) if the slot read is target-bound,
+    # or fo20's 0x58bf8000 if it is the previous draw anywhere.
+    "b702": dict(ident="b702 TARGET",
+                 cycle=["fo6", "fo7", "fo18", "fo20"], disc="fo20",
+                 clip=0x018b0000,
+                 hlsq3=0x3f3f3f3f,
+                 hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                 fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b701"
+DEFAULT_BUILD = "b702"
 
 
 def build(tag=None):

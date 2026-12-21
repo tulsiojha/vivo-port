@@ -20340,3 +20340,67 @@ previous draw. **Open next:** whether this is a hazard/ordering property of the 
 draws onto different targets, or a fence between them, would decide it; not yet pre-registered.
 
 ---
+
+## §7.276 b702 PRE-REGISTERED — the target separator (fo20's band draw redirected to surface 1, fo6/fo7/fo18 stay on surface 2): is the slot read the previous draw ANYWHERE (pipe state), or the previous draw on the SAME TARGET?
+
+**The question.** b701 (§7.275) established that the slot read is per-channel: the reference reads the
+previous draw's output, channel by channel. What b701 could not say is *which* previous draw. Every
+band draw is two submissions — a control into the driver's own page (64x64) and a surface into
+surface 2 — running the SAME program, so the control's output always equals the surface's and the two
+hypotheses name the same dword:
+
+- **P (pipe state):** the slot read returns the output of the immediately preceding draw, whatever
+  its target;
+- **T (target state):** the slot read returns the output of the previous draw to the SAME target.
+
+**One device variable against b701:** the target of the fo20 band draw. fo20 (slot 3, 1242x256, B ←
+c0.x = `0x00`, G ← 0.5 = `0x80`, R ← 0.75 = `0xbf`, marker `0x58`) is drawn to **surface 1** (the
+scanout surface) instead of surface 2; fo6/fo7/fo18 still draw to surface 2. The cycle, the programs,
+the geometry, the constants and the control draws are b701's. The sequence around the reference is
+then
+
+    fo18 control (driver page) -> fo18 surface (surface 2, 0x50bf8099)
+    fo20 control (driver page) -> fo20 surface (surface 1, 0x58bf8000)
+    fo6  control (driver page) -> fo6  surface (surface 2)
+    fo7  control (driver page) -> fo7  surface (surface 2)
+
+Identity `b702 TARGET -- the band runs fo6/fo7/fo18/fo20 with fo20 redirected to surface 1
+(scanout) …`; per-draw witness `b702 TARGET band WxH prog <name> hlsq1 … swap S mrt0 0`; decode
+`b702 TARGET WxH prog ca_uber_fragment_lp0_cp0_fo20 B 0x00000000/0x20244000 G 0x3f000000/0x20444001
+R 0x3f400000/0x20444002 -- distinct-channel probe …` (fo18's decode is unchanged: `b699 CONSTB …`).
+
+**The criterion, written before the flash.**
+
+- **Redirect precondition:** at least one `b587 M3 surface 1 box 64 … prog fo20` line exists, every
+  surface-1 band line is fo20, and no surface-2 band line is fo20 → else `invalid_no_redirect`.
+- **fo20:** majority `0x58bf8000` (A `0x58`, B `0x00`, G `0x80`, R `0xbf`); flat → `constd_flat`,
+  single-channel rail → `constd_rail`, else `partial_constd_unexpected`.
+- **References (fo6/fo7, surface 2):**
+  - `0x40bf8000` / `0x60bf8000` (B = `0x00` = fo20's output) → **`ref_pipe`** — the read followed the
+    previous draw anywhere, across targets;
+  - `0x40bf8099` / `0x60bf8099` (B = `0x99` = fo18's output) → **`ref_target`** — the read followed the
+    previous draw on surface 2;
+  - anything else, or a disagreement → `partial_reference_changed`.
+- **fo18:** A `0x50`, B `0x99` (unchanged).
+- **Map:** fo18's minority rows/cols/par vs fo6's, fo20's vs fo7's → `map_same`/`map_differs`/`na`.
+- **Token:** `pass_s1_<flat|rail>_ref_<pipe|target>_map_<same|differs|na>`.
+
+**Prediction.** Pipe state → **`pass_s1_flat_ref_pipe_map_na`**: fo6 `0x40bf8000` (×3952 + `0x40bf80ff`
+×144), fo7 `0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1.
+Target state → **`pass_s1_flat_ref_target_map_na`**: fo6 `0x40bf8099` (B = fo18's `0x99`), fo7
+`0x60bf8099`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1. The control histograms are
+`0x40bf8000` / `0x60bf8000` / `0x50bf8099` / `0x58bf8000` under either hypothesis (the control draw
+reads fo20's control output on the driver page either way).
+
+**Refusals.** `invalid_no_redirect`, `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_not_same_height`, `partial_constd_unexpected`,
+`partial_constb_unexpected`, `partial_reference_changed`, plus b701's preconditions unchanged.
+
+**Harness.** `tools/ir3.py` gains build `b702` (`DEFAULT_BUILD = "b702"`, same programs and cycle as
+b701); `tools/b702-verdict.sh` (redirect precondition; `REFS: … -- reference state <pipe|target>`);
+`tools/b702-fixtures.py` (52 fixtures, 31 distinct verdicts, 22 deliberate duplicates — pipe
+baseline `predicted`, target baseline `prevb`, rail/map variants, refusals); `tools/b702-run.sh`
+(blocklist extended with the b701 pair `afccc5d3`/`c2dfdc7c`). `tools/ir3.py check` → 12/12 programs,
+12/12 markers registered.
+
+---
