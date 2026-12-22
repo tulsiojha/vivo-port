@@ -43,6 +43,15 @@
 #
 #   verdict line  VERDICT: <CATEGORY> [<detail>] -- <message>
 #
+# ATTEMPT 2 (docs/11 7.292).  Attempt 1 booted GPU_FAILURE [gpu_band_refused]
+# (7.291): the block was gated on the band globals only, which are still set
+# while drawSurface() builds the 64x64 CONTROL draw (gOP2C3Geom = &kGeom64), so
+# it landed in the control's stream (witness rc 0x0003c020 = w 64) and the
+# control's draw hung the pipe.  Attempt 2 adds ONE gate term,
+# gOP2C3Geom == &gOP2DrawGeom, so the block is emitted in the band's own draw
+# stream only; the witness rc is then 0x0003d260 / 0x0003c260 (w 1242) and the
+# control's stream is b703a's byte for byte.  Everything else is attempt 1's.
+#
 # USAGE
 #
 #   tools/b703d2-run.sh [capture_seconds]        (default 90)
@@ -156,10 +165,11 @@ echo "identity present ($NMARK), witness format ($NWIT), decode format ($NCC), r
 # 28989b85 the b698 pair, 2293edc3/6f13985b the b699 pair, afccc5d3/c2dfdc7c
 # the b701 pair, a682b4ce/2d152e33 the b702 pair, 53789c81/53850208 the
 # b703c pair, e1b23c52/574362ca the b703d pair, ee5a2e5f/2cee6a28 the b703e
-# pair, be5b443d/5059e5e4 the b703f pair; the rest are b678..b703f.
-for h in 126c86a3 375f1b26 129c2335 4b64a59e 8034c4f5 7919653b 76f9b892 b1c85b33 a579abcd c2c0a34e a1310740 f62974b8 dfe13869 eaf5c388 564c2b9d d3b92c82 7dfbdc2f 784c600e 2942ed82 2594e075 8975a1f2 ea7b9415 2850d82d 711e6551 5ef494ad 6f838d70 40f87fb6 a6011b6e 187873d5 25ab6be7 82914149 46a50176 e860e4f9 e748bdc0 fe1fb65d d4a068dc ffe4a9a7 ed249067 c2baec3d 12fca911 03cc3eb2 dc0a5b4e aa067dcf 0a4c5e8e 0e35f44c 28989b85 2293edc3 6f13985b afccc5d3 c2dfdc7c a682b4ce 2d152e33 144427c4 2566ac97 1dddddf3 c7fed3ae 53789c81 53850208 e1b23c52 574362ca ee5a2e5f 2cee6a28 be5b443d 5059e5e4; do
+# pair, be5b443d/5059e5e4 the b703f pair, 31c0b4eb/af967cd5 the b703d2
+# attempt-1 pair (the control-stream hang); the rest are b678..b703f.
+for h in 126c86a3 375f1b26 129c2335 4b64a59e 8034c4f5 7919653b 76f9b892 b1c85b33 a579abcd c2c0a34e a1310740 f62974b8 dfe13869 eaf5c388 564c2b9d d3b92c82 7dfbdc2f 784c600e 2942ed82 2594e075 8975a1f2 ea7b9415 2850d82d 711e6551 5ef494ad 6f838d70 40f87fb6 a6011b6e 187873d5 25ab6be7 82914149 46a50176 e860e4f9 e748bdc0 fe1fb65d d4a068dc ffe4a9a7 ed249067 c2baec3d 12fca911 03cc3eb2 dc0a5b4e aa067dcf 0a4c5e8e 0e35f44c 28989b85 2293edc3 6f13985b afccc5d3 c2dfdc7c a682b4ce 2d152e33 144427c4 2566ac97 1dddddf3 c7fed3ae 53789c81 53850208 e1b23c52 574362ca ee5a2e5f 2cee6a28 be5b443d 5059e5e4 31c0b4eb af967cd5; do
 	if shasum -a 256 "$B1" | cut -d' ' -f1 | grep -q "^$h"; then
-		echo "REFUSING: $B1 is a b678..b703f image."
+		echo "REFUSING: $B1 is a b678..b703f or b703d2-attempt-1 image."
 		exit 2
 	fi
 done

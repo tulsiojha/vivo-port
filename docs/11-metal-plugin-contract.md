@@ -21947,3 +21947,90 @@ wedges (fences 0/4, REFUSED) is refused as … gpu_band_refused, not read as a c
    geometry — is what the corrected gate (b703d2 attempt 2) answers. Until then the "VS-only draw"
    reading of the brief is not a cheap lever: the binning branch is not a miniature, and the
    hardware needs the binning-pass state (VSC/binning window) this driver does not emit.
+
+## §7.292 b703d2 attempt 2 PRE-REGISTERED — the gate confined to the band's own stream (`gOP2C3Geom == &gOP2DrawGeom`)
+
+**Question.** Unchanged from §7.290: does a VS-only (no-FS) draw — fd3's binning-branch FS state
+(`SP_FS_LENGTH` 0, `FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `SP_FS_OBJ_OFFSET` 128<<16, `SP_SP_CTRL`
+BINNING|SLEEPMODE), `GRAS_SC_CONTROL` `RB_TILING_PASS`, `RB_RENDER_CONTROL` `DISABLE_COLOR_PIPE`,
+a VS-only `CP_DRAW_INDX` with the band's vertices, `CP_WAIT_FOR_IDLE`, then the band's own
+FS/SP/GRAS/RB state restored (46 dw) — emitted inside the band's own draw stream immediately
+before the band's draw clear the persistent slot read?
+
+**Why attempt 2.** Attempt 1 (§7.291) booted `GPU_FAILURE [gpu_band_refused]`: the block was
+gated on the band globals (`gOP2BandProg`, `gOP2M3BandW`, `gOP2BandFsPhys`), which are still set
+while `drawSurface()` builds the **64×64 control draw** (`gOP2C3Geom = &kGeom64`). The block
+therefore landed in the control's 254-dword stream (witness `rc` `0x0003c020`/`0x0003d020` = w 64;
+`b637 RBRCOTHER … w 64` printed, `b637 RBRC … w 1242` never), the control's own draw hung the pipe
+(f0/f1/f2 landed, tail `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0684003` busy), the band's own stream
+was never built and nothing was measured.
+
+**One variable against attempt 1.** The gate gains one term:
+
+```c
+	if (gOP2BandProg != 0U && gOP2M3BandW != 0U &&
+	    gOP2BandFsPhys != 0U && gOP2C3Geom == &gOP2DrawGeom &&
+	    numIdx != A306_D4_NO_DRAW && numIdx != A306_D4_RECT_FD3 &&
+	    numIdx != A306_D4_RECT_FULL && numIdx != A306_D4_RESOLVE &&
+	    numIdx != A306_D4_CLEAR) {
+```
+
+`drawSurface()` sets `gOP2C3Geom = &kGeom64` for the control draw and `gOP2C3Geom = &gOP2DrawGeom`
+for the surface (band) draw (b669), and only the band path has `gOP2BandProg != 0`. The control
+draw's stream is therefore b703a's byte for byte; the block, its witnesses and the restore are
+unchanged from §7.290. No other change: `A306_B703D2_VSO` 1, `A306_B703F_FP` 0, harness
+(`tools/ir3.py` build `b703d2` + `vsodecl`, `tools/b703d2-verdict.sh`, `tools/b703d2-fixtures.py`,
+`tools/b703d2-run.sh`) unchanged — the witness `rc` the verdict derives from w = 1242 is already
+`0x0003c260` / `0x0003d260`.
+
+**What the capture must show if the gate works.** `b637 RBRC 0x0003c260 bin 38 coord 15 w 1242`
+printed (the band's own stream) in addition to `RBRCOTHER … w 64`; every `b703d2 VSO prog` /
+`b703d2 RST prog` witness `rc 0x0003d260` / `0x0003c260`; the control draws retiring `fences 4/4`
+with their histograms (the control runs the band's declared FS program into the driver's own
+page, so its histogram is the same slot read — in b703a–b703f the control read the persisted
+value).
+
+**Criterion (unchanged from §7.290).** Judged run = the band draws with all four programs
+(fo21/fo7/fo18/fo20, fo20 redirected to surface 1); readings fo21/fo7/fo18/fo20 on their targets:
+- fo21 `0x69bf8000` (×3952 + `0x69bf80ff` ×144 rail), fo7 `0x60bf8000` (×3943 + `0x60bf80ff`
+  ×153), fo18 `0x50bf8099`, fo20 `0x58bf8000` → `STATE_PERSISTED [vso_persist_map_<same|differs|na>]`.
+- fo21 `0x69000000` (×3952 + `0x690000ff` ×144), fo7 `0x60000000` (×3943 + `0x600000ff` ×153),
+  fo18 `0x50000099`, fo20 `0x58bf8000` → `STAGE_TRANSITION_RESET [vso_reset_map_<…>]`.
+- Refusals, as §7.290: `gpu_no_retire` (no control 4/4), `gpu_band_refused` (refused band
+  attempts), `partial_no_band`, `invalid_no_redirect`, `gpu_geometry_regressed`,
+  `partial_readback_incomplete`, `invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+  `invalid_swap_not_carried`, `invalid_duplicate_witness`, `invalid_not_same_height`,
+  `invalid_wrong_image`, `invalid_no_vso_witness`, `invalid_vso_reg`, the encoding and
+  histogram/row-map checks, and run grouping.
+
+**Prediction.** Two branches, both pre-registered. (a) If the wedge follows the VS-only draw into
+the band's own stream: the control retires 4/4 and the band's draw does not → the verdict's
+refusal category (`GPU_FAILURE [gpu_band_refused]`, with the control's histogram present and
+`b637 RBRC … w 1242` printed) — the question stays open, and the binning branch is shown to wedge
+the pipe on its own. (b) If the band's stream retires: the inert branch of §7.290 —
+**`STATE_PERSISTED [vso_persist_map_na]`** (fo21 `0x69bf8000` … fo20 `0x58bf8000`), the reset
+branch being `STAGE_TRANSITION_RESET [vso_reset_map_na]`. The pre-registered prediction is the
+inert branch if the stream runs; (a) is the outcome attempt 1 already makes likely.
+
+**Build.** Driver: one gate term in `xnu/iokit/Kernel/arm/OP2GPU8916.cpp`; kernel
+`out/b703d2a2-build.log`; images `out/b703d2-b1.img` / `out/b703d2-b2.img` (attempt-1 images kept as
+`out/b703d2-a1-b1.img` / `-a1-b2.img`, hashes `31c0b4eb…` / `af967cd5…`, added to the runner's
+blocklist). Build-only until a boot; the result is §7.293.
+
+**Build-only status (2026-12-22, no flash).** The gate term
+`gOP2C3Geom == &gOP2DrawGeom` is in `xnu/iokit/Kernel/arm/OP2GPU8916.cpp`
+(`A306_B703D2_VSO` 1, `A306_B703F_FP` 0, the rest unchanged);
+`tools/build-xnu-msm8916.sh` returned 0 with 0 ` error:` lines and a 10,560,272-byte kernel
+(`out/b703d2a2-build.log`). Images repackaged (`out/b703d2a2-images.log` rc 0):
+`out/b703d2-b1.img` sha256 `a6710e9a00b5e16fb8666596661720078f3ef8119a590d6e748412dd7c063743`,
+`out/b703d2-b2.img` sha256 `07bd2e112db47c3f317721689617abde9c97968dc90d463ef9677cee3c47fc82`,
+10,835,968 bytes each, cmdline `op2_deadline=280 op2_maxboot=300` (b1) / `op2_deadline=50
+op2_maxboot=60` (b2); in both images the six b703d2 strings present once each (`b703d2 VSO -- the`,
+`b703d2 VSO band`, `b703d2 VSO prog … -- VS-only draw`, `b703d2 RST prog …`, `b703d2 VSO %ux%u`,
+`b703d2 REDIRECT`), `op2gt=1` present, `b703f FP` / `b703e INV` / `b703d VS` / `b703c HLSQ` /
+`b703b DECL2` / `b703 SWITCH` absent. The attempt-1 images are kept as `out/b703d2-a1-b1.img`
+(`31c0b4eb…`) / `out/b703d2-a1-b2.img` (`af967cd5…`) and both hashes are in the runner's
+blocklist (`tools/b703d2-run.sh`, `bash -n` ok). The harness (ir3 build `b703d2` + `vsodecl`,
+`b703d2-verdict.sh`, `b703d2-fixtures.py` 77 / 37 / 44 PASS from §7.290) is unchanged; the
+witness `rc` the verdict derives at w = 1242 is already `0x0003c260` / `0x0003d260`. **Not
+flashed**; the result is §7.293 only after a boot.
