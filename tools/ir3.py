@@ -717,8 +717,22 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703e -- THE STATE-INVALIDATE EXPERIMENT (docs/11 7.286).
+    # b703a's stream with ONE change: the band's own draw stream emits
+    # CP_INVALIDATE_STATE (0x3b) payload 0x7fff -- the 2-dword packet
+    # {hdr 0xc0003b00, pay 0x00007fff} -- immediately after its 2-dword
+    # primer and before every state group (before F0).  fd3 emits it as the
+    # first packet of every batch (fd3_emit.c:821).  b703b/c/d are off.
+    # STATE_PERSISTED if the slot read survives the invalidate;
+    # INVALIDATE_RESET if the invalidate clears it.
+    "b703e": dict(ident="b703e INV", inv=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703d"
+DEFAULT_BUILD = "b703e"
 
 
 def build(tag=None):
@@ -931,6 +945,19 @@ def main(argv):
             vs = 2 + (3 + 10) + (3 + 16)
             fs = 2 + (3 + 10) + (3 + 16)
             print("%u %u" % (vs, fs))
+            return 0
+        return 1
+    if cmd == "invdecl":
+        # b703e: the 2-dword CP_INVALIDATE_STATE packet the band's draw
+        # stream must carry, derived from the type3 header macro
+        # (CP_TYPE3_PKT | ((cnt-1) << 16) | ((op & 0xff) << 8), op 0x3b,
+        # cnt 1) and the payload fd3 emits (0x7fff), and the ring offset at
+        # which it sits: the primer is type0(1 value) = 2 dwords, so the
+        # header is at 2.  Prints "dw hdr pay at"; absent -> exit 1.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if b.get("inv"):
+            hdr = (3 << 30) | ((1 - 1) << 16) | ((0x3b & 0xff) << 8)
+            print("%u 0x%08x 0x%08x %u" % (2, hdr, 0x00007fff, 2))
             return 0
         return 1
     if cmd == "hlsqreload":

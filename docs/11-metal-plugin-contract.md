@@ -21234,3 +21234,119 @@ runs BUFFER mode; the uploaded `kIr3CopyConst` is the bind's dead copy). Next le
 `SP_FS_LENGTH` 0), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch invalidate;
 neutral in b395 on the then-path), **b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the
 driver's 5 — the one HLSQ field b703c's reload did not vary).
+
+---
+
+## §7.286 b703e PRE-REGISTERED — the state invalidate: does `CP_INVALIDATE_STATE 0x7fff` at the top of the band's own draw stream clear the persistent slot read?
+
+**The question.** b703a (§7.279), b703b (§7.281), b703c (§7.283) and b703d (§7.285) measured that
+the persistent slot read (SRC1 of the FS `mul` returns the previous draw's RGB, per channel,
+regardless of target) survives a fragment program switch, a second in-stream fragment program
+declaration, an extra in-stream HLSQ control-state reload and a VERTEX stage declaration in the
+band's own draw stream. The next candidate in the b703 brief (lever table, row 1) is
+`CP_INVALIDATE_STATE` (0x3b) payload `0x7fff`: fd3's only per-batch state-invalidate, emitted by
+`fd3_emit_restore()` as the **first packet of every batch** after `fd_wfi()`
+(`ref/fd3/fd3_emit.c:821`), before any state, with the program re-emitted later in the same
+submission.
+
+**What the existing stream already does.** The band's own draw stream
+(`op2_c3_sysmem_stream_d`, gate `gOP2BandProg != 0 && gOP2M3BandW != 0`) begins with a 2-dword
+type0 primer (`CP_SCRATCH_REG0` ← 0), then F0, viewport, clip, scissor, blend, the band FS
+declaration (`SP_FS_OBJ_START` + `CP_LOAD_STATE` FS SHADER + FS CONSTANTS, 34 dwords,
+§7.198–§7.199), depth/stencil, VFD, `HLSQ_CONTROL_0..3` + `HLSQ_FLUSH`, `CP_WAIT_FOR_IDLE`,
+`CP_DRAW_INDX`, tail and fences. It emits no `CP_INVALIDATE_STATE`: the D4-path switch
+`A306_D4_INVALIDATE_STATE` has been 0 since b395 measured the packet neutral there — and
+"neutral" then meant no pixel appeared, which is not the slot-read question.
+
+**One variable.** Against b703a's stream (`A306_B703B_DECL2` **0**, `A306_B703C_HLSQ` **0**,
+`A306_B703D_VS` **0**), exactly one thing is added: `A306_B703E_INV` emits the 2-dword packet
+
+- header `0xc0003b00` = `CP_TYPE3_PKT | ((1-1) << 16) | ((0x3b & 0xff) << 8)` — type-3,
+  `CP_INVALIDATE_STATE` (0x3b), 1 payload dword;
+- payload `0x00007fff` — fd3's value;
+
+immediately after the stream's 2-dword primer and before F0 and every state group, gated on
+`gOP2BandProg != 0 && gOP2M3BandW != 0` so only the band's submissions (control and surface)
+carry it. The witness, per band submission, prints the packet's dword count, its ring offset in
+the stream, and the two dwords **read back from the ring after the write**:
+`b703e INV prog <name> dw 2 at 2 hdr 0xc0003b00 pay 0x00007fff -- CP_INVALIDATE_STATE at the top
+of the band's draw stream`. Everything else is b703a's: the cycle fo21/fo7/fo18/fo20, the
+fo20 → surface 1 redirect, the constants, geometry, viewport, scissor, blend, depth/stencil,
+fences and readback. The identity strings are renamed `b703e INV -- the …` / `b703e INV band …` /
+`b703e INV %ux%u …` / `b703e REDIRECT …`.
+
+**What this is NOT, stated before the boot.** The packet is emitted once per band submission, at
+the top of the stream — not between the two submissions of a draw, and not immediately before
+the FS declaration (that placement is a different variable: an invalidate just before the program
+declaration, i.e. b703c's position with a different packet, which would be a separate boot). fd3
+emits it after a WFI; this stream has no WFI at the top (F0 is a `CP_MEM_WRITE` fence, not a
+drain), and the primer stays the first packet the ME executes. If the invalidate is inert here,
+the remaining candidates of the brief are the placement (after the program declaration) and the
+`FS_CTRL1 CONSTFOOTPRINT` lever (b703f).
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure before identity; build identity `b703e` only
+  (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw (`partial_no_band`);
+  redirect preserved (`invalid_no_redirect`); no refused draw (`gpu_band_refused`); every landed
+  band draw `changed 4096/4096` (`gpu_geometry_regressed`, `partial_readback_incomplete`); a
+  `b703e INV band` witness for each of fo21/fo7/fo18/fo20 carrying the image's own
+  hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same heights (`invalid_no_isolate_witness`,
+  `invalid_isolate_not_carried`, `invalid_swap_not_carried`, `invalid_duplicate_witness`,
+  `invalid_not_same_height`); **the state invalidate**: at least one `b703e INV prog …` line
+  (`invalid_no_inv_witness`), every line parses, names a program in the cycle, reports
+  `dw 2 at 2 hdr 0xc0003b00 pay 0x00007fff` — the four values `tools/ir3.py invdecl` derives
+  (`invalid_inv_packet`) — and every judged program has one within the judged run
+  (`invalid_no_inv_witness`); the register/category decode (`invalid_register_encoding`,
+  `invalid_category_encoding`, `partial_no_encoding_evidence`); the histogram join, attribution,
+  marker, row-map sums and the one-boot run grouping of §7.279 (`invalid_no_bbox`,
+  `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+  `invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [inv_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **INVALIDATE_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18
+  `0x50000099`, fo20 `0x58bf8000` on surface 1.
+- Any other combination → `INCONCLUSIVE [inv_other]`. Minority map appended as
+  `inv_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** b395 measured the same packet neutral on the D4 path, and the state the SP
+executes is the one the stream declares after the invalidate (the band's own FS declaration
+follows it in the same submission, as fd3 re-emits the program after its invalidate), so the
+prediction is the inert branch: **`STATE_PERSISTED [inv_persist_map_na]`** — fo21 `0x69bf8000`
+(×3952 + `0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20
+`0x58bf8000`. The reset reading would be **`INVALIDATE_RESET [inv_reset_map_na]`**: fo21
+`0x69000000` (×3952 + `0x690000ff` ×144), fo7 `0x60000000` (×3943 + `0x600000ff` ×153), fo18
+`0x50000099`. A box that collapses (`changed 0/4096`, `first 0xa5a5a5a5`) would be b547/b548's
+signature and is refused as `gpu_geometry_regressed`, not read as a colour.
+
+**Harness.** `tools/ir3.py`: build `b703e` (`ident="b703e INV"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `DEFAULT_BUILD="b703e"`) and subcommand `invdecl` (prints `2 0xc0003b00 0x00007fff 2`;
+exits 1 for a build without the lever — `invdecl b703d` rc 1, `invdecl b703e` rc 0, `vsdecl b703e`
+rc 1). `tools/b703e-verdict.sh` (categories and details above; section 6c is the invalidate
+witness, scoped to the judged run as in §7.281). `tools/b703e-fixtures.py` (**64 fixtures / 37
+distinct verdicts / 31 deliberate duplicates, PASS**, `out/b703efx-run.log`: `invnone`,
+`invpartial`, `invbadprog`, `invbadparse` → `invalid_no_inv_witness`; `invsize`, `invfsize`,
+`invat`, `invhdr`, `invpay` → `invalid_inv_packet`; `invreset`, `invreset_twoboot` →
+`INVALIDATE_RESET [inv_reset_map_na]`; `persist`/`twoboot` → `STATE_PERSISTED [inv_persist_map_na]`).
+`tools/b703e-run.sh` (blocklist extended with the b703d pair `e1b23c52`/`574362ca`; image checks
+for the identity, band witness, fo20 decode, the invalidate witness format, `op2gt=1`,
+bbox/rows formats, and that `b703d VS` / `b703c HLSQ` / `b703b DECL2` / `b703 SWITCH` are ABSENT).
+Driver (xnu): `A306_B703E_INV` 1, `A306_B703D_VS` 1 → 0, `A306_B703C_HLSQ` 0,
+`A306_B703B_DECL2` 0, the 2-dword packet after the primer, the witness, strings renamed
+`b703e INV`. A first fixture run failed 65/65 because the verdict's band-witness grep still
+named `b703e VS band` (the global rename changed the build tag but not the witness token); the
+nine occurrences were renamed to `b703e INV` and the suite re-ran to PASS.
+
+**Build-only status (no flash).** Kernel built clean (`out/b703e-build.log` rc=0, 0 errors;
+10,560,272 B), strings verified in BOTH images: `b703e INV -- the` / `b703e INV band` / `b703e INV
+prog` / `b703e INV %ux%u` / `b703e REDIRECT` present (1 each), `op2gt=1`, `/r%u-%u/c%u-%u`,
+`rows seq %u slot`; 0 `b703d VS`, 0 `b703c HLSQ`, 0 `b703b DECL2`, 0 `b703 SWITCH`. Images
+(packaged with `op2gt=1`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`, cmdline
+`op2_deadline=280 op2_maxboot=300` in b1 and `op2_deadline=50 op2_maxboot=60` in b2):
+`out/b703e-b1.img` sha256 `ee5a2e5f8deabc06…`, `out/b703e-b2.img` sha256 `2cee6a285af02816…`
+(10,835,968 B each). **Not flashed**: the phone was in fastboot when the build started but left
+it while the harness was being proven (`/dev/cu.usbmodemV001M1` present, `fastboot devices`
+empty at 18:40); it needs the operator to bring it back to fastboot.
