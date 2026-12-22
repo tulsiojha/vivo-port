@@ -747,8 +747,25 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703d2 -- THE VS-ONLY DRAW (docs/11 7.290).
+    # b703a's stream with ONE change: immediately before the band's own
+    # CP_DRAW_INDX, the submission carries a VS-only (no-FS) draw -- fd3's
+    # binning-branch fragment state (SP_SP_CTRL.BINNING, SP_FS_LENGTH 0,
+    # SP_FS_CTRL_REG0 0x2, SP_FS_CTRL_REG1 0, SP_FS_OBJ_OFFSET 128<<16), the
+    # colour pipe off (GRAS_SC_CONTROL RB_TILING_PASS, RB_RENDER_CONTROL
+    # DISABLE_COLOR_PIPE), the band's own vertices with no fragment program,
+    # CP_WAIT_FOR_IDLE, and then the restore of the band's own state (the
+    # bind's SP_FS_* words and the stream's FS declaration re-emitted).
+    # b703b/c/d/e/f are OFF.  STATE_PERSISTED if the slot read survives the
+    # no-FS draw; STAGE_TRANSITION_RESET if it clears it.
+    "b703d2": dict(ident="b703d2 VSO", vso=True,
+                   cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                   clip=0x018b0000,
+                   hlsq3=0x3f3f3f3f,
+                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                   fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703f"
+DEFAULT_BUILD = "b703d2"
 
 
 def build(tag=None):
@@ -1027,6 +1044,51 @@ def main(argv):
                 h0, b["hlsq1"], h2, b["hlsq3"], vs, fs))
             return 0
         return 1
+    if cmd == "vsodecl":
+        # b703d2: the VS-only draw's state block and its restore, derived
+        # field by field from the XML bit positions and the driver's own
+        # packet arithmetic.  Prints "vsodw rstdw spc_vso len_vso c0_vso
+        # c1_vso off_vso sc_vso spc_rst len_rst c0_rst c1_rst off_rst fs_dw
+        # rbrc_coord rbrc_dis"; absent -> exit 1, so a verdict cannot read
+        # an absent expectation as a satisfied one.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if not b.get("vso"):
+            return 1
+        # SP_SP_CTRL_REG (0x22c0): BINNING 19, SLEEPMODE 20:21 (a3xx.xml)
+        spc_vso = (1 << 19) | (1 << 20)
+        len_vso = 0
+        # SP_FS_CTRL_REG0: THREADMODE(MULTI=0) | INSTRBUFFERMODE(BUFFER=1)
+        c0_vso = (0 << 0) | (1 << 1)
+        c1_vso = 0
+        # SP_FS_OBJ_OFFSET_REG: CONSTOBJECTOFFSET(128) | SHADEROBJOFFSET(0)
+        off_vso = (128 << 16) | (0 << 25)
+        # GRAS_SC_CONTROL: RENDER_MODE(RB_TILING_PASS=1) at 4:7, MSAA_ONE=0
+        sc_vso = (1 << 4) | (0 << 8)
+        # RB_RENDER_CONTROL: DISABLE_COLOR_PIPE 12, ALPHA_TEST_FUNC(NEVER)=0
+        rbrc_dis = (1 << 12)
+        # the restore: drawPrepare's SP_SP_CTRL (SLEEPMODE 1), A306_FS_LEN_NOW
+        spc_rst = (1 << 20)
+        len_rst = 5
+        # the bind's FS_CTRL_REG0: op2_fs_ctrl0_mode() CACHE|CACHEINVALID = 4
+        # (op2_band_fs_put raises gOP2FsCacheInv before every band draw),
+        # THREADSIZE(FOUR_QUADS)=1 at bit 4, FULLFOOTPRINT from the build,
+        # INOUTREGOVERLAP 18, THREADSIZE 20, SUPERTHREADMODE 21, LENGTH 5.
+        c0_rst = ((0 << 0) | (0 << 1) | (1 << 2) | (1 << 4) |
+                  (b["fsfp"] << 10) | (1 << 18) | (1 << 20) | (1 << 21) |
+                  ((5 & 0xff) << 24))
+        c1_rst = ((4 & 0x3ff) | (5 << 10) | (63 << 24))
+        off_rst = (128 << 16) | (0 << 25)
+        # the two FS loads: CP_LOAD_STATE is 3 + dwords
+        fs_dw = (3 + 10) + (3 + 16)
+        rbrc_coord = 0x0003c000
+        vsodw = 2 + 2 + 3 + 2 + 2 + 2
+        rstdw = 2 + 2 + 3 + 3 + fs_dw + 2 + 2
+        print("%u %u 0x%08x %u 0x%08x 0x%08x 0x%08x 0x%08x 0x%08x %u "
+              "0x%08x 0x%08x 0x%08x %u 0x%08x 0x%08x" % (
+                  vsodw, rstdw, spc_vso, len_vso, c0_vso, c1_vso,
+                  off_vso, sc_vso, spc_rst, len_rst, c0_rst, c1_rst,
+                  off_rst, fs_dw, rbrc_coord, rbrc_dis))
+        return 0
     if cmd == "verify-ij":
         return verify_ij()
     if cmd == "fp":

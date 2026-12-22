@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703c result, 2026-12-21)
+> ## Latest status (through b703f result + b703d2 build-only, 2026-12-22)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second program declaration, or an extra HLSQ control-state reload** | §7.278–§7.283, b703a / b703b / b703c |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; a VS-only (no-FS) draw pre-registered, built, not yet flashed** | §7.278–§7.290, b703a–b703f, b703d2 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -81,6 +81,34 @@
 > report `dw 10` and the six values derived by `ir3.py hlsqreload`. The capture
 > again held two boots; the complete ring run was judged and the live arm's
 > incomplete run named in `Not judged:` (60 fixtures / 37 distinct / PASS).
+>
+> **b703d (§7.285) answered its own question.** One variable against b703a — a VERTEX stage
+> declaration in the band's own draw stream (`SP_VS_OBJ_START` + `CP_LOAD_STATE` VS SHADER +
+> VS CONSTANTS, 34 dwords) immediately before the existing FS declaration — booted
+> `STATE_PERSISTED [vs_persist_map_na]`: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+> fo20 `0x58bf8000` on surface 1. All 20 VS witnesses report `dw 34 fs 34` (60 fixtures / 37
+> distinct / PASS).
+>
+> **b703e (§7.287) answered its own question.** One variable against b703a —
+> `CP_INVALIDATE_STATE` 0x7fff (2-dword packet `0xc0003b00` / `0x00007fff`) at the top of the
+> band's own draw stream — booted `STATE_PERSISTED [inv_persist_map_na]`: same four readings;
+> 20 witnesses `dw 2 at 2`.
+>
+> **b703f (§7.289) answered its own question.** One variable against b703a — `SP_FS_CTRL_REG1`
+> (0x22e1) ← fd3's per-draw word `0x3f001805` (CONSTLENGTH 5, CONSTFOOTPRINT 6, HALFPRECVAROFFSET
+> 63; the bind writes `0x3f001404`) immediately before the band's FS declaration — booted
+> `STATE_PERSISTED [fp_persist_map_na]`: same four readings; 19 clean witnesses. Attempt 1 was a
+> boot-1 ring self-test wedge (5/8 fences) refused as `gpu_band_refused`; the verdict's refused
+> check now runs before the redirect check (fixtures 66 / 37 / 33, PASS).
+>
+> **b703d2 (§7.290) is pre-registered and built, NOT flashed.** One variable against b703a: inside
+> the band's own submission, immediately before its draw, a VS-only (no-FS) draw — fd3's
+> binning-branch FS state (`SP_FS_LENGTH` 0, `FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `OBJ_OFFSET`
+> 128<<16, `SP_SP_CTRL` BINNING|SLEEPMODE), `GRAS_SC_CONTROL` RB_TILING_PASS, `RB_RENDER_CONTROL`
+> DISABLE_COLOR_PIPE, a VS-only `CP_DRAW_INDX` with the band's vertices, `CP_WAIT_FOR_IDLE`, then
+> the band's own FS/SP/GRAS/RB state restored (46 dw) — with read-back witnesses `b703d2 VSO prog`
+> (13 dw) and `b703d2 RST prog` (46 dw). Kernel built rc 0 (10,560,272 B), images `31c0b4eb…` /
+> `af967cd5…`, fixtures 77 / 37 / 44 PASS. Prediction: `STATE_PERSISTED [vso_persist_map_na]`.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -21648,3 +21676,191 @@ that stream (§7.287) and `SP_FS_CTRL_REG1` `0x3f001805` immediately before the 
 its HLSQ reload). Not tested by b703f: `SP_FS_OBJ_OFFSET`/`SP_FS_OBJ_START`, the
 `HLSQ_FS_CONTROL` `CONSTLENGTH` field, and a program whose constant index actually wraps
 differently.
+
+
+---
+
+## §7.290 b703d2 PRE-REGISTERED — the VS-only draw: does a no-FS draw (fd3's binning-branch FS state, `SP_FS_LENGTH` 0) immediately before the band's draw clear the persistent slot read?
+
+**The question.** b703a (§7.279), b703b (§7.281), b703c (§7.283), b703d (§7.285), b703e (§7.287)
+and b703f (§7.289) measured that the persistent slot read (SRC1 of the FS `mul` returns the
+previous draw's RGB, per channel, regardless of target) survives a fragment program switch, a
+second in-stream FS declaration, an extra in-stream HLSQ control-state reload, a VERTEX stage
+declaration, `CP_INVALIDATE_STATE 0x7fff` at the top of the band's own draw stream and
+`SP_FS_CTRL_REG1` `0x3f001805` immediately before the band's FS declaration. Every one of those
+boots drew a fragment program in every submission: the stage sequence was always VS → FS. The
+remaining reading of the brief's "shader-stage transition" is the **VS-ONLY draw**: a draw that
+runs the vertex stage and declares the fragment stage EMPTY — fd3's binning pass
+(`ref/fd3/fd3_program.c:326-336`, `ref/fd3/fd3_gmem.c:793-830`).
+
+fd3's `fd3_program_emit()` binning branch writes, in place of the fragment program state:
+
+```
+SP_FS_LENGTH_REG       <- 0
+SP_FS_CTRL_REG0        <- THREADMODE(MULTI=0) | INSTRBUFFERMODE(BUFFER=1) = 0x00000002
+SP_FS_CTRL_REG1        <- 0
+SP_FS_OBJ_OFFSET_REG   <- CONSTOBJECTOFFSET(128) | SHADEROBJOFFSET(0)     = 0x00800000
+```
+
+and skips `emit_shader(fp)` (`fd3_program.c:492`); `SP_SP_CTRL_REG` gets `BINNING` (bit 19)
+(`fd3_program.c:318`), and `emit_binning_pass()` sets `GRAS_SC_CONTROL.RENDER_MODE =
+RB_TILING_PASS` (1, bits 4..7) and `RB_RENDER_CONTROL = ALPHA_TEST_FUNC(FUNC_NEVER=0) |
+DISABLE_COLOR_PIPE (bit 12) | BIN_WIDTH(bin_w)` (`fd3_gmem.c:816-821`). A binning-pass draw runs
+the VS and produces no colour.
+
+**What the existing stream already does.** The band's own draw stream (`op2_c3_sysmem_stream_d`,
+gate `gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys != 0`) is one `CP_DRAW_INDX_OP` per
+submission. Its fragment state is the bind's: `SP_FS_LENGTH` 5 (`A306_FS_LEN_NOW`),
+`SP_FS_CTRL_REG0` `0x05341014` (bind `fsc[0]`: `op2_fs_ctrl0_mode()` = CACHE|CACHEINVALID = 4
+since `op2_band_fs_put` raises `gOP2FsCacheInv`, FULLFOOTPRINT 4, INOUTREGOVERLAP 18,
+SUPERTHREADMODE 21, THREADSIZE 20, LENGTH 5), `SP_FS_CTRL_REG1` `0x3f001404`
+(`A306_FP_CTRL1_BIND`), `SP_FS_OBJ_OFFSET` `0x00800000`; `SP_SP_CTRL_REG` `0x00100000`
+(drawPrepare: SLEEPMODE 1). The stream itself writes `GRAS_SC_CONTROL` ← 0 (RENDERING_PASS) and
+`RB_RENDER_CONTROL` ← `rbrc = (((gOP2C3Geom->w >> 5) & 0xff) << 4) | 0x3c000` (`0x0003c260` at
+w = 1242, as part of the 0x20c0..0x20c7 block). It never writes `SP_FS_LENGTH`, `SP_FS_CTRL_REG0`
+(except b703f's `SP_FS_CTRL_REG1` write, OFF here) or `SP_SP_CTRL_REG`, and it has never emitted a
+draw without a fragment program.
+
+**One variable.** Against b703a's stream (`A306_B703B_DECL2` 0, `A306_B703C_HLSQ` 0,
+`A306_B703D_VS` 0, `A306_B703E_INV` 0, `A306_B703F_FP` **0**), `A306_B703D2_VSO` inserts,
+immediately before the band's existing draw emission (after the texture state, the last state
+block of the stream), ONE thing: a VS-only (no-FS) draw with its state —
+
+(a) fd3's binning-branch fragment state, in fd3's order:
+- `SP_SP_CTRL_REG` (0x22c0) ← `0x00180000` (BINNING 19 | SLEEPMODE(1) 20; CONSTMODE 0, L0MODE 0)
+- `SP_FS_LENGTH_REG` (0x22ff) ← 0
+- `SP_FS_CTRL_REG0` (0x22e0), 2 dwords ← {`0x00000002` (THREADMODE MULTI, INSTRBUFFERMODE
+  BUFFER), `0x00000000` (FS_CTRL_REG1)}
+- `SP_FS_OBJ_OFFSET_REG` (0x22e2) ← `0x00800000`
+
+(b) the colour pipe off, fd3's binning-pass values:
+- `GRAS_SC_CONTROL` (0x2072) ← `0x00000010` (RENDER_MODE(RB_TILING_PASS=1) at bits 4..7,
+  MSAA_SAMPLES(MSAA_ONE=0), RASTER_MODE 0)
+- `RB_RENDER_CONTROL` (0x20c1) ← `rbrc | 0x00001000` (DISABLE_COLOR_PIPE bit 12;
+  ALPHA_TEST_FUNC(FUNC_NEVER)=0) = `0x0003d260` at w = 1242
+
+(c) the draw: `CP_DRAW_INDX_OP`, 3 payload dwords (0, `A306_DI_TRILIST`, `numIdx`) — the band's
+own vertices and the band's own VS state (`SP_VS_*` and the VFD fetch are untouched), with no
+fragment program declared;
+
+(d) `CP_WAIT_FOR_IDLE` (2 dwords) — fd3's `fd_wfi` between the binning draw and the restore
+(`fd3_gmem.c:857`);
+
+(e) the restore, the exact words the stream and bind already write, so the band's own draw that
+follows is b703a's draw:
+- `SP_SP_CTRL_REG` ← `0x00100000`
+- `SP_FS_LENGTH_REG` ← 5 (`A306_FS_LEN_NOW`)
+- `SP_FS_CTRL_REG0`, 2 dwords ← {`0x05341014`, `0x3f001404`}
+- `SP_FS_OBJ_OFFSET_REG`, 2 dwords ← {`0x00800000`, `gOP2BandFsPhys`}
+- `CP_LOAD_STATE` FS SHADER ← `kOp2FsProgs[gOP2BandProg].prog` (13 dwords) and FS CONSTANTS ←
+  `kFsConst` (19 dwords) — the stream's own declaration, re-emitted
+- `GRAS_SC_CONTROL` ← 0, `RB_RENDER_CONTROL` ← `rbrc` (`0x0003c260` at w = 1242)
+
+Two witnesses per band submission, each value read back from the ring after the write:
+`b703d2 VSO prog <name> dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000
+sc 0x00000010 rc 0x0003d260 -- VS-only draw` (the 13-dword state block (a)+(b): 2+2+3+2+2+2) and
+`b703d2 RST prog <name> dw 46 spc 0x00100000 len 5 c0 0x05341014 c1 0x3f001404 off 0x00800000 fs 32
+sc 0x00000000 rc 0x0003c260` (the 46-dword restore block (e): 2+2+3+3+13+19+2+2; `fs 32` = the two FS
+loads, 13 + 19).
+Everything else is b703a's: the cycle fo21/fo7/fo18/fo20, the fo20 → surface 1 redirect, the
+constants, geometry, viewport, scissor, blend, depth/stencil, fences and readback. The identity
+strings are renamed `b703d2 VSO -- the …` / `b703d2 VSO band …` / `b703d2 VSO %ux%u …` / `b703d2
+REDIRECT …`.
+
+**What this is NOT, stated before the boot.** It is not the full binning pass: `VSC_BIN_CONTROL`/
+`VSC_PIPE` visibility-stream state, `RB_LRZ_VSC_CONTROL`, `PC_VSTREAM_CONTROL`, `RB_MODE_CONTROL`
+(the band draws in bypass mode), the binning pass's own `RB_WINDOW_OFFSET`/scissor and the
+gpu_id-320 dummy draw are NOT emitted — the driver owns no VSC buffers, the question is the
+fragment slot read and not the visibility stream, and enabling VSC binning without pipe buffers
+would be an unsupported command sequence. The VS-only draw is not a separate submission: it is
+inside the band's own draw submission, immediately before the band's draw, and the band's draw
+follows with the restored state. The VS state, the programs, the cycle, fo20's redirect, the
+surfaces, the constants and the readback are unchanged; the band's draw is b703a's draw byte for
+byte.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure before identity; build identity `b703d2` only
+  (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw (`partial_no_band`);
+  no refused draw (`gpu_band_refused`, checked before the redirect check as in §7.288); redirect
+  preserved (`invalid_no_redirect`); every landed band draw `changed 4096/4096`
+  (`gpu_geometry_regressed`, `partial_readback_incomplete`); a `b703d2 VSO band` witness for each
+  of fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and
+  the same heights (`invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+  `invalid_swap_not_carried`, `invalid_duplicate_witness`, `invalid_not_same_height`); **the
+  VS-only draw and its restore**: at least one `b703d2 VSO prog` and one `b703d2 RST prog` line
+  (`invalid_no_vso_witness`), every line parses, names a program in the cycle, reports the values
+  `tools/ir3.py vsodecl` derives — `VSO`: `dw 13 spc 0x00180000 len 0 c0 0x00000002 c1
+  0x00000000 off 0x00800000 sc 0x00000010`, `RST`: `dw 46 spc 0x00100000 len 5 c0 0x05341014 c1
+  0x3f001404 off 0x00800000 fs 32 sc 0x00000000`, and `rc` = `((w >> 5) & 0xff) << 4 | 0x3c000`
+  (`0x0003c260`) for `RST` and `rc | 0x1000` (`0x0003d260`) for `VSO` — (`invalid_vso_reg`), and
+  every judged program has both within the judged run (`invalid_no_vso_witness`); the
+  register/category decode (`invalid_register_encoding`, `invalid_category_encoding`,
+  `partial_no_encoding_evidence`); the histogram join, attribution, marker, row-map sums and the
+  one-boot run grouping of §7.279 (`invalid_no_bbox`, `invalid_seq_mismatch`,
+  `invalid_misattributed`, `invalid_duplicate_marker`, `invalid_wrong_value`,
+  `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [vso_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **STAGE_TRANSITION_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18
+  `0x50000099`, fo20 `0x58bf8000` on surface 1. (fo20 writes B from c0.x and G/R from immediates,
+  so it never reads the slot: its value is the same in both branches.)
+- Any other combination → `INCONCLUSIVE [vso_other]`. Minority map appended as
+  `vso_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** The VS-only draw executes no fragment program, and every lever that left the slot
+read in place so far kept a fragment program in every submission. Whether a submission that
+declares the fragment stage with length 0 resets the SP's fragment register file is exactly the
+open question; the pre-registered prediction is the inert branch — **`STATE_PERSISTED
+[vso_persist_map_na]`**: fo21 `0x69bf8000` (×3952 + `0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 +
+`0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20 `0x58bf8000`. The reset reading would be
+**`STAGE_TRANSITION_RESET [vso_reset_map_na]`**: fo21 `0x69000000` (×3952 + `0x690000ff` ×144),
+fo7 `0x60000000` (×3943 + `0x600000ff` ×153), fo18 `0x50000099`, fo20 `0x58bf8000`. A box that
+collapses (`changed 0/4096`, `first 0xa5a5a5a5`) or a pipe that wedges (`fences 0/4`, `REFUSED`)
+is refused as `gpu_geometry_regressed` / `gpu_band_refused`, not read as a colour.
+
+**Harness.** `tools/ir3.py`: build `b703d2` (`ident="b703d2 VSO"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `DEFAULT_BUILD="b703d2"`) and subcommand `vsodecl` (prints `13 46 0x00180000 0 0x00000002
+0x00000000 0x00800000 0x00000010 0x00100000 5 0x05341014 0x3f001404 0x00800000 32 0x0003c000
+0x00001000`; exits 1 for a build without the lever — `vsodecl b703f` rc 1). `tools/b703d2-verdict.sh`
+(categories and details above; section 6c is the VS-only/restore witness pair, scoped to the
+judged run as in §7.281). `tools/b703d2-fixtures.py` (from b703f's: `vsonone`, `vsopartial`,
+`vsobadprog`, `vsobadparse`, `vsodw`, `vsospc`, `vsolen`, `vsoc0`, `vsoc1`, `vsooff`, `vsosc`,
+`vsorc`, `vsoreset`, `vsoreset_twoboot`, `rstdw`, `rstspc`, `rstlen`, `rstc0`, `rstc1`, `rstfs`,
+`rstrc`). `tools/b703d2-run.sh` (blocklist extended with the b703f pair `be5b443d`/`5059e5e4`;
+image checks for the identity, band witness, fo20 decode, the VSO and RST witness formats,
+`op2gt=1`, bbox/rows formats, and that `b703f FP` / `b703e INV` / `b703d VS` / `b703c HLSQ` /
+`b703b DECL2` / `b703 SWITCH` are ABSENT). Driver (xnu): `A306_B703D2_VSO` 1, `A306_B703F_FP`
+1 → 0, `A306_B703E_INV` 0, `A306_B703C_HLSQ` 0, `A306_B703B_DECL2` 0, `A306_B703D_VS` 0; defines
+`A306_VSO_SPCTRL` `0x00180000`, `A306_VSO_FSCTRL0` `0x00000002`, `A306_VSO_FSOFF` `0x00800000`,
+`A306_VSO_SC` `0x00000010`, `A306_VSO_RBRC_DIS` `0x00001000`, `A306_VSO_FSLEN` 0; the block, the
+two witnesses, strings renamed `b703d2 VSO`.
+
+**Build-only status (2026-12-22, no flash).** The driver change is in
+`xnu/iokit/Kernel/arm/OP2GPU8916.cpp` (`A306_B703D2_VSO` 1, `A306_B703F_FP` 0);
+`tools/build-xnu-msm8916.sh` returned 0 with 0 ` error:` lines and a 10,560,272-byte
+kernel (`out/b703d2-build.log`). Strings in the kernel and in both packaged images
+(`out/b703d2-b1.img` sha256 `31c0b4ebb8308d0fb99c5c90898c21fb0b616da39898c9b9f05d9e1eb69e45d7`,
+`out/b703d2-b2.img` sha256 `af967cd55384cb98099bd64d9bc2237a6ecca938210a0cc38a705c3513077bd6`,
+10,835,968 bytes each; cmdline `op2_deadline=280 op2_maxboot=300` in b1 and
+`op2_deadline=50 op2_maxboot=60` in b2): the six b703d2 strings present once each
+(`b703d2 VSO -- the`, `b703d2 VSO band`, `b703d2 VSO prog … -- VS-only draw`,
+`b703d2 RST prog …`, `b703d2 VSO %ux%u`, `b703d2 REDIRECT`), `op2gt=1` present, and
+`b703f FP` / `b703e INV` / `b703d VS` / `b703c HLSQ` / `b703b DECL2` / `b703 SWITCH`
+absent (0 each). `tools/ir3.py vsodecl b703d2` prints `13 46 0x00180000 0 0x00000002
+0x00000000 0x00800000 0x00000010 0x00100000 5 0x05341014 0x3f001404 0x00800000 32
+0x0003c000 0x00001000` (rc 0; `vsodecl b703f` rc 1); `tools/ir3.py check` 13/13.
+Fixture suite `tools/b703d2-fixtures.py --keep`: **77 fixtures, 37 distinct verdicts,
+44 deliberate duplicates, PASS** (`out/b703d2fx-run2.log`). The two fixtures that failed
+on the first pass (`noident` → `invalid_no_isolate_witness` instead of
+`invalid_wrong_image`; `constdenc` → `STATE_PERSISTED` instead of
+`invalid_register_encoding`) were fixture-side mistakes — `noident` still set the old
+`log.fp` attribute so the VSO witness lines were still emitted, and `constdenc` still
+searched for the old `b703f FP` decode line so the corruption never landed — and were
+fixed in the fixture, not the verdict. `tools/b703d2-run.sh` syntax-checked (`bash -n`);
+the b703f runner's blocklist is extended with the b703f image pair `be5b443d` /
+`5059e5e4`. **Not flashed**; the result section §7.291 is written only after a boot. The
+pre-registered prediction is unchanged: `STATE_PERSISTED [vso_persist_map_na]`.
