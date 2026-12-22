@@ -21567,3 +21567,84 @@ surface-1 band line refused) encodes the shape: old verdict → `invalid_no_redi
 verdict → `gpu_band_refused`; suite **66 fixtures / 37 distinct verdicts / 33 deliberate
 duplicates, PASS** (`out/b703ffx-run.log`). The re-run's runner refused (`REFUSING: no fastboot
 device`, exit 4) because the fastboot window had expired; no flash.
+
+---
+
+## §7.289 b703f RESULT — `STATE_PERSISTED [fp_persist_map_na]`: writing `SP_FS_CTRL_REG1` with fd3's `CONSTLEN` 5 / `CONSTFOOTPRINT` 6 immediately before the band's FS declaration does not clear the persistent slot read
+
+### The boot
+
+Attempt 2, one cycle after the build-only pre-registration (§7.288); attempt 1 was a boot-1 GPU
+ring self-test wedge (5/8 fences) refused as `gpu_band_refused` (§7.288 Attempt 1). The phone
+returned to fastboot at 19:32; `tools/b703f-run.sh 90` flashed `out/b703f-b1.img` `be5b443d…` /
+`out/b703f-b2.img` `5059e5e4…`; cycle exit 0, capture `out/b703f-cycle.log` **985,497 B** closed
+with `=== captured 985497 bytes`. 20 `b703f FP band` witness lines (fo21 `1242x512`, fo7
+`1242x256`, fo18 `1242x512`, fo20 `1242x256`, all `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip
+0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`); 10 `b587 M3` band draws (8 judged,
+2 in boot 2's incomplete run), every one `landed 4 changed 4096/4096`; 0 refused; both `C3S:
+ring[19..136]` lines `fences 8/8`.
+
+**The write was in the stream.** 19 clean `b703f FP prog <name> dw 2 reg 0x22e1 val 0x3f001805 cl
+5 fp 6 io 0 hp 63 bind 0x3f001404` lines (15 in boot 1's ramoops + 4 in boot 2's live console;
+the 16th boot-1 line was interleaved mid-line with a `USER_FATAL_ABORT` from `logd`), every one
+the pre-registered 2-dword `SP_FS_CTRL_REG1` write read back from the ring: fd3's word
+`0x3f001805` (`CONSTLENGTH` 5, `CONSTFOOTPRINT` 6, `INITIALOUTSTANDING` 0, `HALFPRECVAROFFSET`
+63) immediately before the band's FS declaration, against the bind word `0x3f001404` (`CONSTLEN`
+4, `CONSTFOOTPRINT` 5). The verdict's section 6c checked all eight fields per witness against
+`tools/ir3.py fpdecl` within the judged run.
+
+### The capture holds two boots (again)
+
+Boot 1's ramoops ring (target `0xaf865000`, fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream, seq 276–292:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a5b000`) carries the sweep arm's first two draws only: fo21
+`0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 + `0x608000ff` ×153
+(seq 261) — an incomplete run (two of four programs), excluded by the run grouping and named in
+`Not judged:` (`fo21@seq259`, `fo7@seq261`).
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad and fo7's 153-quad minorities have rows/cols/parity
+sums equal to their histogram counts; fo18/fo20 flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [fp_persist_map_na]`** — the predicted branch.
+`SP_FS_CTRL_REG1` (0x22e1) written with fd3's per-draw word (`CONSTLENGTH` 5, `CONSTFOOTPRINT`
+6, `HALFPRECVAROFFSET` 63) immediately before the band's own FS declaration — in the band's own
+draw stream, where the driver's bind had only ever written `0x3f001404` — does not clear the
+persistent slot read. The one HLSQ fragment-control field that b703c's reload did not vary is
+inert on the slot-read question too.
+
+Harness as built: `tools/ir3.py fpdecl b703f` → `2 0x22e1 0x3f001805 5 6 0 63 0x3f001404` (rc 0;
+`fpdecl b703e` rc 1; `invdecl b703f` rc 1); `tools/b703f-verdict.sh` section 6c; `tools/b703f-fixtures.py`
+**66 fixtures / 37 distinct verdicts / 33 deliberate duplicates, PASS** (`out/b703ffx-run.log`),
+after attempt 1's verdict ordering fix (refused check before the redirect check; `refused20`
+fixture).
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00 again
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf — the same boot-2 state difference as b685, b694, b703a, b703b, b703c, b703d and b703e.
+Excluded by the run grouping.
+
+### What remains
+
+The persistent slot read survives a fragment program switch (§7.279), a second in-stream FS
+declaration (§7.281), an extra in-stream HLSQ control-state reload (§7.283), the VS stage
+declaration in the band's own draw stream (§7.285), `CP_INVALIDATE_STATE 0x7fff` at the top of
+that stream (§7.287) and `SP_FS_CTRL_REG1` `0x3f001805` immediately before the FS declaration
+(§7.289). Pre-planned remaining levers: **b703d2** (a VS-only draw, fd3's binning pass with
+`SP_FS_LENGTH` 0) and the invalidate-before-declaration placement (the placement b703c used for
+its HLSQ reload). Not tested by b703f: `SP_FS_OBJ_OFFSET`/`SP_FS_OBJ_START`, the
+`HLSQ_FS_CONTROL` `CONSTLENGTH` field, and a program whose constant index actually wraps
+differently.
