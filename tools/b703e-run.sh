@@ -55,7 +55,7 @@ if [ -z "${OP2_B703D_TEE:-}" ]; then
 	exit ${PIPESTATUS[0]}
 fi
 
-echo "=== b703e -- the shader-stage transition: the band runs fo21/fo7/fo18/fo20 with fo20 redirected to surface 1 and CP_INVALIDATE_STATE (34 dwords) in the band stream before its FS declaration; does fo21 still read fo20's output (STATE_PERSISTED) or is it cleared (INVALIDATE_RESET)?"
+echo "=== b703e -- the state invalidate: the band runs fo21/fo7/fo18/fo20 with fo20 redirected to surface 1 and CP_INVALIDATE_STATE 0x7fff (2 dwords, hdr 0xc0003b00, pay 0x00007fff) at the top of the band's draw stream; does fo21 still read fo20's output (STATE_PERSISTED) or is it cleared (INVALIDATE_RESET)?"
 echo
 
 for f in "$B1" "$B2"; do

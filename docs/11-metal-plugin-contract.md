@@ -21350,3 +21350,82 @@ prog` / `b703e INV %ux%u` / `b703e REDIRECT` present (1 each), `op2gt=1`, `/r%u-
 (10,835,968 B each). **Not flashed**: the phone was in fastboot when the build started but left
 it while the harness was being proven (`/dev/cu.usbmodemV001M1` present, `fastboot devices`
 empty at 18:40); it needs the operator to bring it back to fastboot.
+
+---
+
+## §7.287 b703e RESULT — `STATE_PERSISTED [inv_persist_map_na]`: `CP_INVALIDATE_STATE 0x7fff` at the top of the band's own draw stream does not clear the persistent slot read
+
+### The boot
+
+One cycle after the build-only pre-registration (§7.286). The phone returned to fastboot at
+18:43; `tools/b703e-run.sh 90` flashed `out/b703e-b1.img` `ee5a2e5f…` / `out/b703e-b2.img`
+`2cee6a28…`; cycle exit 0, capture `out/b703e-cycle.log` **997,213 B** closed with `=== captured
+997213 bytes`. 20 `b703e INV band` witness lines (fo21 `1242x512`, fo7 `1242x256`, fo18
+`1242x512`, fo20 `1242x256`, all `hlsq1 0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3
+0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`); 10 `b587 M3` band draws (8 judged, 2 in boot 2's
+incomplete run), every one `landed 4 changed 4096/4096`; 0 refused; 1024 `fences 4/4` lines.
+
+**The packet was in the stream.** 20 `b703e INV prog <name> dw 2 at 2 hdr 0xc0003b00 pay
+0x00007fff` lines (two per band submission, control and surface; 6 fo21, 6 fo7, 4 fo18, 4 fo20 —
+the judged run's four programs twice each, plus boot 2's two draws), every one the pre-registered
+2-dword `CP_INVALIDATE_STATE` packet read back from the ring: header `0xc0003b00` (type-3,
+opcode 0x3b, count 1), payload `0x00007fff`, at ring offset 2 — immediately after the 2-dword
+primer and before every state group.
+
+### The capture holds two boots (again)
+
+Boot 1's ramoops ring (target `0x95a5d000`, fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream, seq 276–292:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a69000`) carries the sweep arm's first two draws only: fo21
+`0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 + `0x608000ff` ×153
+(seq 261) — an incomplete run (two of four programs), excluded by the run grouping and named in
+`Not judged:` in both the readings and the invalidate-witness attribution (`fo21@seq259`,
+`fo7@seq261`).
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad and fo7's 153-quad minorities have rows/cols/parity
+sums equal to their histogram counts; fo18/fo20 flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [inv_persist_map_na]`** — the predicted branch.
+`CP_INVALIDATE_STATE` (0x3b) payload `0x7fff` at the top of the band's own draw stream — the
+first state operation after the primer, before every state group, with the band's own FS
+declaration later in the same submission — does not clear the persistent slot read. The packet
+that b395 measured neutral on the D4 path is neutral here too, now on the slot-read question.
+
+Harness as built: `tools/ir3.py invdecl` → `2 0xc0003b00 0x00007fff 2` (rc 0 for b703e; rc 1 for
+b703d; `vsdecl b703e` rc 1); `tools/b703e-verdict.sh` section 6c; `tools/b703e-fixtures.py` **64
+fixtures / 37 distinct verdicts / 31 deliberate duplicates, PASS** (`out/b703efx-run.log`), after
+one defect: the first run failed 65/65 because the verdict's band-witness grep still read `b703e
+VS band` (the global rename changed the build tag but not the witness token) — nine occurrences
+renamed to `b703e INV`, suite re-ran to PASS. `tools/b703e-run.sh` banner line corrected after
+the boot (cosmetic: it still described the b703d stream; no check was affected).
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00 again
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf — the same boot-2 state difference as b685, b694, b703a, b703b, b703c and b703d.
+Excluded by the run grouping.
+
+### What remains
+
+The persistent slot read survives a fragment program switch (§7.279), a second in-stream FS
+declaration (§7.281), an extra in-stream HLSQ control-state reload (§7.283), the VS stage
+declaration in the band's own draw stream (§7.285) and `CP_INVALIDATE_STATE 0x7fff` at the top of
+that stream (§7.287). The invalidate is now measured at ONE placement (top of the stream, before
+the program declaration); an invalidate immediately BEFORE the FS declaration (the placement
+b703c used for its HLSQ reload) is a different variable and has not been booted. Pre-planned
+remaining levers: **b703d2** (a VS-only draw, fd3's binning pass with `SP_FS_LENGTH` 0),
+**b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the driver's 5 — the one HLSQ field
+b703c's reload did not vary), and the invalidate-before-declaration placement.
