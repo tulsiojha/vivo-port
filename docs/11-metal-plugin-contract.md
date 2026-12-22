@@ -21429,3 +21429,120 @@ b703c used for its HLSQ reload) is a different variable and has not been booted.
 remaining levers: **b703d2** (a VS-only draw, fd3's binning pass with `SP_FS_LENGTH` 0),
 **b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the driver's 5 — the one HLSQ field
 b703c's reload did not vary), and the invalidate-before-declaration placement.
+
+---
+
+## §7.288 b703f PRE-REGISTERED — the fragment constant footprint: does writing `SP_FS_CTRL_REG1` with fd3's `CONSTLEN`/`CONSTFOOTPRINT` immediately before the band's FS declaration clear the persistent slot read?
+
+**The question.** b703a (§7.279), b703b (§7.281), b703c (§7.283), b703d (§7.285) and b703e
+(§7.287) measured that the persistent slot read (SRC1 of the FS `mul` returns the previous draw's
+RGB, per channel, regardless of target) survives a fragment program switch, a second in-stream FS
+declaration, an extra in-stream HLSQ control-state reload, a VERTEX stage declaration and
+`CP_INVALIDATE_STATE 0x7fff` at the top of the band's own draw stream. The remaining field of the
+HLSQ fragment control state that none of those varied is `SP_FS_CTRL_REG1` (0x22e1). fd3 writes it
+on every fragment program bind (`ref/fd3/fd3_program.c:353-356`):
+
+`SP_FS_CTRL_REG1 = CONSTLENGTH(fp->constlen) | INITIALOUTSTANDING(fp->total_in) | CONSTFOOTPRINT(MAX2(fp->constlen + 1, 0)) | HALFPRECVAROFFSET(63)`
+
+**What the existing stream already does.** The band's own draw stream (`op2_c3_sysmem_stream_d`)
+has never written 0x22e1: the FS declaration it carries (§7.198–§7.199) is `SP_FS_OBJ_START` +
+`CP_LOAD_STATE` FS SHADER + FS CONSTANTS, 34 dwords. The bind path (`op2_c3_shader_bind` /
+`op2_c3_shader_bind_fd3`, `drawPrepare`) writes the register from the driver's own fields
+`A306_CONSTLEN` = 4 and `A306_CONSTFOOTPRINT` = `A306_CONSTLEN + 1` = 5 → word `0x3f001404`
+(`A306_FP_CTRL1_BIND`). The band's FS programs address their constant via SRC2 `0x1010` (16-bit
+multisrc: marker `0x1000`, index in bits 2..10), naming constant dword 16 = vec4 index 4; fd3's
+`constlen` counts vec4s of what the operand names, so `constlen = maxdw // 4 + 1 = 5`,
+`footprint = constlen + 1 = 6`, `halfprec = 63`, `initialOutstanding = 0` → word
+`(5) | (6 << 10) | (63 << 24)` = **`0x3f001805`**. (The 3-bit constant-index wrap of b639 is a
+separate, unchanged fact: the read itself still lands on kFsConst[0..3]; fd3's `constlen` is the
+compiler's count of what the operand names.)
+
+**One variable.** Against b703a's stream (`A306_B703B_DECL2` **0**, `A306_B703C_HLSQ` **0**,
+`A306_B703D_VS` **0**, `A306_B703E_INV` **0**), exactly one thing is added: `A306_B703F_FP` emits
+the 2-dword type0 write `A3XX_SP_FS_CTRL_REG1` ← `0x3f001805` (`op2_c3_type0(ring, w,
+A3XX_SP_FS_CTRL_REG1, &fpv, 1)`) immediately before the band's existing FS declaration
+(`SP_FS_OBJ_START` + `CP_LOAD_STATE` FS SHADER + FS CONSTANTS, 34 dwords) in the band block
+(`gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys != 0`), so only the band's submissions
+carry it and the order matches fd3's (FS_CTRL1, then OBJ_OFFSET/START and the loads). The witness,
+per band submission, prints the program, the dword count, the register, the value **read back
+from the ring after the write**, the five fields and the bind word for comparison:
+`b703f FP prog <name> dw 2 reg 0x22e1 val 0x3f001805 cl 5 fp 6 io 0 hp 63 bind 0x3f001404 -- fd3
+SP_FS_CTRL_REG1 in the band stream`. Everything else is b703a's: the cycle fo21/fo7/fo18/fo20, the
+fo20 → surface 1 redirect, the constants, geometry, viewport, scissor, blend, depth/stencil,
+fences and readback. The identity strings are renamed `b703f FP -- the …` / `b703f FP band …` /
+`b703f FP %ux%u …` / `b703f REDIRECT …`.
+
+**What this is NOT, stated before the boot.** The write changes only `SP_FS_CTRL_REG1`; it does
+not change `SP_FS_OBJ_OFFSET`/`SP_FS_OBJ_START`, the `HLSQ_FS_CONTROL` `CONSTLENGTH` field, the
+FS constants actually loaded or read, or the programs' SRC2 operands — the read still lands on
+kFsConst[0..3] via the b639 wrap, and no program that would wrap differently is introduced. It is
+placed before the declaration, not between the two submissions of a draw. If inert, the remaining
+pre-planned levers are **b703d2** (a VS-only draw, fd3's binning pass with `SP_FS_LENGTH` 0) and
+the invalidate-before-declaration placement.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure before identity; build identity `b703f` only
+  (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw (`partial_no_band`);
+  redirect preserved (`invalid_no_redirect`); no refused draw (`gpu_band_refused`); every landed
+  band draw `changed 4096/4096` (`gpu_geometry_regressed`, `partial_readback_incomplete`); a
+  `b703f FP band` witness for each of fo21/fo7/fo18/fo20 carrying the image's own
+  hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same heights (`invalid_no_isolate_witness`,
+  `invalid_isolate_not_carried`, `invalid_swap_not_carried`, `invalid_duplicate_witness`,
+  `invalid_not_same_height`); **the FS_CTRL1 write**: at least one `b703f FP prog …` line
+  (`invalid_no_fp_witness`), every line parses, names a program in the cycle, reports all eight
+  values `tools/ir3.py fpdecl` derives — `dw 2 reg 0x22e1 val 0x3f001805 cl 5 fp 6 io 0 hp 63
+  bind 0x3f001404` — (`invalid_fp_reg`) and every judged program has one within the judged run
+  (`invalid_no_fp_witness`); the register/category decode (`invalid_register_encoding`,
+  `invalid_category_encoding`, `partial_no_encoding_evidence`); the histogram join, attribution,
+  marker, row-map sums and the one-boot run grouping of §7.279 (`invalid_no_bbox`,
+  `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+  `invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [fp_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **FOOTPRINT_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18 `0x50000099`,
+  fo20 `0x58bf8000` on surface 1.
+- Any other combination → `INCONCLUSIVE [fp_other]`. Minority map appended as
+  `fp_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** The driver's bind word (`0x3f001404`) and the stream's new word (`0x3f001805`)
+differ only in the constant-length/footprint fields — both cover the constants the program
+actually reads, and the state the SP executes is still the band's own FS declaration that follows
+the write in the same submission — so the prediction is the inert branch: **`STATE_PERSISTED
+[fp_persist_map_na]`** — fo21 `0x69bf8000` (×3952 + `0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 +
+`0x60bf80ff` ×153), fo18 `0x50bf8099`, fo20 `0x58bf8000`. The reset reading would be
+**`FOOTPRINT_RESET [fp_reset_map_na]`**: fo21 `0x69000000` (×3952 + `0x690000ff` ×144), fo7
+`0x60000000` (×3943 + `0x600000ff` ×153), fo18 `0x50000099`. A box that collapses (`changed
+0/4096`, `first 0xa5a5a5a5`) would be b547/b548's signature and is refused as
+`gpu_geometry_regressed`, not read as a colour.
+
+**Harness.** `tools/ir3.py`: build `b703f` (`ident="b703f FP"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `DEFAULT_BUILD="b703f"`) and subcommand `fpdecl` (scans each cycle program's operands and
+prints `2 0x22e1 0x3f001805 5 6 0 63 0x3f001404`; exits 1 for a build without the lever —
+`fpdecl b703e` rc 1, `fpdecl b703f` rc 0, `invdecl b703f` rc 1). `tools/b703f-verdict.sh`
+(categories and details above; section 6c is the FS_CTRL1 witness, scoped to the judged run as in
+§7.281). `tools/b703f-fixtures.py` (**65 fixtures / 37 distinct verdicts / 32 deliberate
+duplicates, PASS**, `out/b703ffx-run.log`: `fpnone`, `fppartial`, `fpbadprog`, `fpbadparse` →
+`invalid_no_fp_witness`; `fpsize`, `fpfsize`, `fpreg`, `fpval`, `fpcl`, `fpbind` →
+`invalid_fp_reg`; `fpreset`, `fpreset_twoboot` → `FOOTPRINT_RESET [fp_reset_map_na]`;
+`persist`/`twoboot` → `STATE_PERSISTED [fp_persist_map_na]`). A first run aborted after 50
+fixtures (all 50 matched) when the script's per-fixture cycle-log removal tripped the 50-deletions
+safety guard; re-run with `--keep` to PASS. `tools/b703f-run.sh` (blocklist extended with the
+b703e pair `ee5a2e5f`/`2cee6a28`; image checks for the identity, band witness, fo20 decode, the
+FS_CTRL1 witness format, `op2gt=1`, bbox/rows formats, and that `b703e INV` / `b703d VS` / `b703c
+HLSQ` / `b703b DECL2` / `b703 SWITCH` are ABSENT). Driver (xnu): `A306_B703F_FP` 1,
+`A306_B703E_INV` 1 → 0, `A306_B703C_HLSQ` 0, `A306_B703B_DECL2` 0, `A306_B703D_VS` 0; defines
+`A306_FP_CONSTLEN_FD3` 5, `A306_FP_CONSTFOOTPRINT_FD3` 6, `A306_FP_CTRL1_FD3` `0x3f001805`,
+`A306_FP_CTRL1_BIND` `0x3f001404`; the 2-dword write, the witness, strings renamed `b703f FP`.
+
+**Build-only status (no flash).** Kernel built clean (`out/b703f-build.log` rc=0, 0 errors;
+10,560,272 B), strings verified in BOTH images: `b703f FP -- the` / `b703f FP band` / `b703f FP
+prog` / `b703f FP %ux%u` / `b703f REDIRECT` present (1 each), `op2gt=1`, `/r%u-%u/c%u-%u`,
+`rows seq %u slot`; 0 `b703e INV`, 0 `b703d VS`, 0 `b703c HLSQ`, 0 `b703b DECL2`, 0 `b703
+SWITCH`. Images (packaged with `op2gt=1`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`,
+cmdline `op2_deadline=280 op2_maxboot=300` in b1 and `op2_deadline=50 op2_maxboot=60` in b2):
+`out/b703f-b1.img` sha256 `be5b443d89cd28be…`, `out/b703f-b2.img` sha256
+`5059e5e4cd4db853…` (10,835,968 B each).

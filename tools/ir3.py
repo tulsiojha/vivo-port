@@ -731,8 +731,24 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703f -- THE SP_FS_CTRL_REG1 EXPERIMENT (docs/11 7.288).
+    # b703a's stream with ONE change: the band's own draw stream writes
+    # SP_FS_CTRL_REG1 (0x22e1) immediately before its existing FS
+    # declaration, with fd3's value for the program's declared constant
+    # length: CONSTLENGTH 5, CONSTFOOTPRINT 6 (= constlen + 1), HALFPRECVAROFFSET
+    # 63 (fd3_program.c:353-356).  The driver's bind writes CONSTLENGTH 4,
+    # CONSTFOOTPRINT 5 (A306_CONSTLEN / A306_CONSTLEN + 1) and the band's
+    # own stream has never written 0x22e1 at all.  b703b/c/d/e are OFF.
+    # STATE_PERSISTED if the slot read survives the write;
+    # FOOTPRINT_RESET if the write clears it.
+    "b703f": dict(ident="b703f FP", fp=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703e"
+DEFAULT_BUILD = "b703f"
 
 
 def build(tag=None):
@@ -947,6 +963,40 @@ def main(argv):
             print("%u %u" % (vs, fs))
             return 0
         return 1
+    if cmd == "fpdecl":
+        # b703f: the SP_FS_CTRL_REG1 word the band's draw stream must carry,
+        # derived field by field: fp->constlen from the highest constant
+        # dword index the build's programs name (vec4 = dw / 4, constlen =
+        # vec4 + 1; ir3_const.h bounds regid < constlen * 4), then fd3's
+        # formula CONSTLENGTH(constlen) | CONSTFOOTPRINT(MAX2(constlen+1,0))
+        # | HALFPRECVAROFFSET(63) (fd3_program.c:353-356).  The driver's
+        # bind word is the same formula at A306_CONSTLEN (4): CONSTLENGTH 4,
+        # CONSTFOOTPRINT 5.  Prints "dw reg word constlen footprint
+        # initout halfprec bindword"; absent -> exit 1.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if not b.get("fp"):
+            return 1
+        maxdw = 0
+        for name in b["cycle"]:
+            w = program(prog_named(name))
+            for i in range(0, len(w) - 2, 2):
+                lo, hi = w[i], w[i + 1]
+                cat = (hi >> 29) & 7
+                if cat == 2:
+                    s2 = (lo >> 16) & 0xffff
+                    if s2 & CONST_MARKER:
+                        maxdw = max(maxdw, s2 & 0x7ff)
+                elif cat == 1 and ((hi >> 21) & 3) == 1:
+                    maxdw = max(maxdw, lo & 0x7ff)
+        constlen = maxdw // 4 + 1
+        footprint = constlen + 1
+        halfprec = 63
+        word = ((constlen & 0x3ff) | ((footprint & 0x3ff) << 10) |
+                (halfprec << 24))
+        bindword = ((4 & 0x3ff) | (5 << 10) | (63 << 24))
+        print("%u 0x%04x 0x%08x %u %u %u %u 0x%08x" % (
+            2, 0x22e1, word, constlen, footprint, 0, halfprec, bindword))
+        return 0
     if cmd == "invdecl":
         # b703e: the 2-dword CP_INVALIDATE_STATE packet the band's draw
         # stream must carry, derived from the type3 header macro
