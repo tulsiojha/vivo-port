@@ -161,9 +161,24 @@ NBAND=${NBAND:-0}
 if [ "$NBAND" -eq 0 ]; then
 	verdict PARTIAL_MEASUREMENT partial_no_band "no 'b587 M3 surface 1|2 box 64' line, so the band draw never ran and no program was measured" 1
 fi
+# THE REFUSED CHECK COMES BEFORE THE REDIRECT CHECK (b703f attempt 1).
+# A refused band line is `b587 M3 surface N box 64 REFUSED by drawSurface`
+# and carries NO `prog` token: the surface was never submitted.  The
+# redirect check counts surface-1 band lines that do not name fo20, so with
+# the refused check second a wedged boot whose surface-1 (fo20) attempts
+# were refused was reported `invalid_no_redirect` -- a stream fault that did
+# not happen -- instead of the pre-registered `gpu_band_refused`.  A refused
+# draw is a GPU precondition failure and must dominate: it says the pipe
+# hung and nothing can be read as a value.
+REFUSED=$(grep -ac 'REFUSED by drawSurface' "$L")
+REFUSED=${REFUSED:-0}
+if [ "$REFUSED" -gt 0 ]; then
+	verdict GPU_FAILURE gpu_band_refused "$REFUSED of $NBAND band attempts were refused by drawSurface, i.e. the control draw did not retire and the surface was never submitted. The pipe was hung, so this boot measured a machine state that is not the one it set out to measure and nothing in it can be read as a value" 1
+fi
 # b703a: the redirect is the b702 control, kept unchanged.  Every surface-1
 # band line must be fo20 (the producer), and no surface-2 band line may be
-# fo20; otherwise the boot did not run the pre-registered stream.
+# fo20; otherwise the boot did not run the pre-registered stream.  (Only
+# landed band lines reach here: a refused one was caught above.)
 B1BAD=$(printf '%s\n' "$BAND" | grep 'b587 M3 surface 1 ' | grep -vc 'prog ca_uber_fragment_lp0_cp0_fo20' )
 B1BAD=${B1BAD:-0}
 B2BAD=$(printf '%s\n' "$BAND" | grep 'b587 M3 surface 2 ' | grep -c 'prog ca_uber_fragment_lp0_cp0_fo20' )
@@ -172,12 +187,6 @@ NB1=$(printf '%s\n' "$BAND" | grep -c 'b587 M3 surface 1 ')
 NB1=${NB1:-0}
 if [ "$NB1" -eq 0 ] || [ "$B1BAD" -ne 0 ] || [ "$B2BAD" -ne 0 ]; then
 	verdict INVALID_TEST invalid_no_redirect "the b703 stream keeps b702's redirect: fo20 to surface 1 and fo21/fo7/fo18 to surface 2; this capture has $NB1 surface-1 band line(s), $B1BAD of them not fo20, and $B2BAD surface-2 line(s) that are fo20. The control this boot must preserve is not the stream it ran" 1
-fi
-
-REFUSED=$(grep -ac 'REFUSED by drawSurface' "$L")
-REFUSED=${REFUSED:-0}
-if [ "$REFUSED" -gt 0 ]; then
-	verdict GPU_FAILURE gpu_band_refused "$REFUSED of $NBAND band attempts were refused by drawSurface, i.e. the control draw did not retire and the surface was never submitted. The pipe was hung, so this boot measured a machine state that is not the one it set out to measure and nothing in it can be read as a value" 1
 fi
 
 # ------------------------------------------------- 5. geometry, the closed stage

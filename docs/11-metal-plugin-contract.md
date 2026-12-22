@@ -21525,7 +21525,8 @@ prints `2 0x22e1 0x3f001805 5 6 0 63 0x3f001404`; exits 1 for a build without th
 `fpdecl b703e` rc 1, `fpdecl b703f` rc 0, `invdecl b703f` rc 1). `tools/b703f-verdict.sh`
 (categories and details above; section 6c is the FS_CTRL1 witness, scoped to the judged run as in
 §7.281). `tools/b703f-fixtures.py` (**65 fixtures / 37 distinct verdicts / 32 deliberate
-duplicates, PASS**, `out/b703ffx-run.log`: `fpnone`, `fppartial`, `fpbadprog`, `fpbadparse` →
+duplicates, PASS** at pre-registration; after attempt 1's `refused20` fixture **66 / 37 / 33,
+PASS**, `out/b703ffx-run.log`: `fpnone`, `fppartial`, `fpbadprog`, `fpbadparse` →
 `invalid_no_fp_witness`; `fpsize`, `fpfsize`, `fpreg`, `fpval`, `fpcl`, `fpbind` →
 `invalid_fp_reg`; `fpreset`, `fpreset_twoboot` → `FOOTPRINT_RESET [fp_reset_map_na]`;
 `persist`/`twoboot` → `STATE_PERSISTED [fp_persist_map_na]`). A first run aborted after 50
@@ -21546,3 +21547,23 @@ SWITCH`. Images (packaged with `op2gt=1`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=6
 cmdline `op2_deadline=280 op2_maxboot=300` in b1 and `op2_deadline=50 op2_maxboot=60` in b2):
 `out/b703f-b1.img` sha256 `be5b443d89cd28be…`, `out/b703f-b2.img` sha256
 `5059e5e4cd4db853…` (10,835,968 B each).
+
+**Attempt 1 (2026-12-22): `gpu_band_refused` — boot 1's GPU ring self-test landed 5/8 fences;
+verdict ordering defect fixed.** Cycle exit 0, capture 996,761 B. Boot 1 (b1 image): the boot
+ring self-test `C3S: ring[19..136]` landed **5/8** — `vsc`/`fssh`/`fsc` stayed `0xdeadbeef` —
+where b703c/d/e (and every cycle back to b690) had 8/8; the first control draw reports `fences
+0/4 … RPTR=0 WPTR=6305 … parked at CP_WAIT_FOR_IDLE: the PIPE never went idle`. The CP never
+consumed the ring: all 13 band attempts in boot 1 were `REFUSED by drawSurface` (15 `fences 0/4`
+control draws, target `0x91ba1000`), 0 landed, 12 `b703f FP prog` witnesses printed (the write
+reached the ring builder; the GPU never executed it). This is the boot-time pipe wedge class
+(b681/b685/b687), not a reading: the self-test stream is emitted by ringStart (no band stream,
+no `A306_B703F_FP`), and boot 2 of the same kernel ran 132 control draws 4/4 and its usual live
+arm (fo21 `0x69800000`, fo7 `0x60800000`, seq 258..262, R=0x00). The verdict first reported
+`INVALID_TEST [invalid_no_redirect]`: the redirect check ran before the refused check and
+counted the 4 surface-1 REFUSED lines (which carry no `prog` token) as surface-1 band lines not
+fo20. The refused check now runs first; re-sliced, the same capture refuses **`GPU_FAILURE
+[gpu_band_refused]` — 13 of 15 band attempts refused**. A new fixture `refused20` (fo20's
+surface-1 band line refused) encodes the shape: old verdict → `invalid_no_redirect`, fixed
+verdict → `gpu_band_refused`; suite **66 fixtures / 37 distinct verdicts / 33 deliberate
+duplicates, PASS** (`out/b703ffx-run.log`). The re-run's runner refused (`REFUSING: no fastboot
+device`, exit 4) because the fastboot window had expired; no flash.

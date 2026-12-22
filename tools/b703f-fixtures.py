@@ -225,9 +225,13 @@ class Log:
              hist_box=64, seq_override=None, rowhist=None, corrupt=None,
              short=None, witness=None, height=None, changed=None):
         if refused:
+            # The refused line carries the SURFACE the program targets (the
+            # driver prints `surface %u ... REFUSED`), and no `prog` token:
+            # fo20 under the redirect is refused on surface 1, the rest on 2.
+            rsurf = 1 if (prog == "fo20" and self.redirect) else 2
             self.lines.append(
-                "OP2 GPU8916 F4b-2b: b587 M3 surface 2 box 64 REFUSED by "
-                "drawSurface -- the reason is the line above this one")
+                "OP2 GPU8916 F4b-2b: b587 M3 surface %d box 64 REFUSED by "
+                "drawSurface -- the reason is the line above this one" % rsurf)
             return self
         s0 = self.seq
         s1 = s0 + 2
@@ -467,6 +471,7 @@ ALLOW_DUP = {
     "constdenc": "same category/detail: the distinct-channel words moved",
     "constbenc": "same category/detail: the constant-B word moved",
     "refused": "same category/detail: one band draw refused instead of the GPU not retiring",
+    "refused20": "same category/detail: the surface-1 (fo20) band line refused instead of fo7's",
     "nocapture": "same category/detail: the capture was cut short instead of empty",
     "misattributed": "same category/detail: the same fault",
     "wrongtarget": "same category/detail: histogram attributed to the wrong target",
@@ -937,6 +942,18 @@ def _():
     for p in log.cycle:
         log.control()
         log.band(p, BASE[p], refused=(p == "fo7"))
+    return log
+
+
+@fixture("refused20", "GPU_FAILURE [gpu_band_refused]")
+def _():
+    # The b703f attempt-1 shape: the surface-1 (fo20) band line is a REFUSED
+    # line, which carries no `prog` token.  The refused check must fire
+    # before the redirect check, or this reads as invalid_no_redirect.
+    log = Log()
+    for p in log.cycle:
+        log.control()
+        log.band(p, BASE[p], refused=(p == "fo20"))
     return log
 
 
