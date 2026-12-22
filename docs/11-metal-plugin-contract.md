@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703f result + b703d2 build-only, 2026-12-22)
+> ## Latest status (through b703d2 result, 2026-12-22)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; a VS-only (no-FS) draw pre-registered, built, not yet flashed** | §7.278–§7.290, b703a–b703f, b703d2 |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw attempt hung the control draw's pipe (gate error) — unanswered** | §7.278–§7.291, b703a–b703f, b703d2 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -101,14 +101,19 @@
 > boot-1 ring self-test wedge (5/8 fences) refused as `gpu_band_refused`; the verdict's refused
 > check now runs before the redirect check (fixtures 66 / 37 / 33, PASS).
 >
-> **b703d2 (§7.290) is pre-registered and built, NOT flashed.** One variable against b703a: inside
-> the band's own submission, immediately before its draw, a VS-only (no-FS) draw — fd3's
-> binning-branch FS state (`SP_FS_LENGTH` 0, `FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `OBJ_OFFSET`
+> **b703d2 (§7.290–§7.291) booted `GPU_FAILURE [gpu_band_refused]`.** The VS-only (no-FS) draw —
+> fd3's binning-branch FS state (`SP_FS_LENGTH` 0, `FS_CTRL_REG0` 0x2, `FS_CTRL_REG1` 0, `OBJ_OFFSET`
 > 128<<16, `SP_SP_CTRL` BINNING|SLEEPMODE), `GRAS_SC_CONTROL` RB_TILING_PASS, `RB_RENDER_CONTROL`
 > DISABLE_COLOR_PIPE, a VS-only `CP_DRAW_INDX` with the band's vertices, `CP_WAIT_FOR_IDLE`, then
-> the band's own FS/SP/GRAS/RB state restored (46 dw) — with read-back witnesses `b703d2 VSO prog`
-> (13 dw) and `b703d2 RST prog` (46 dw). Kernel built rc 0 (10,560,272 B), images `31c0b4eb…` /
-> `af967cd5…`, fixtures 77 / 37 / 44 PASS. Prediction: `STATE_PERSISTED [vso_persist_map_na]`.
+> the band's own FS/SP/GRAS/RB state restored (46 dw) — landed in the **64×64 control draw's
+> stream**, not the band's own: the read-back `rc` is `0x0003c020` (w 64), b637 printed
+> `RBRCOTHER … w 64` and never the band's `RBRC … w 1242`. The §7.290 gate does not exclude the
+> control draw (`drawInto(…, "control", …)`, `gOP2C3Geom = &kGeom64`, band globals still set). The
+> control's draw then hung: f0/f1/f2 landed, the tail `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0684003`
+> busy `HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`, RPTR frozen at 16 / 10608, WPTR
+> advancing; 10 of 10 band attempts refused, no band surface draw submitted, nothing measured.
+> Capture 989,597 B, cycle exit 0, 10 `b703d2 VSO prog` + 10 `b703d2 RST prog` witnesses.
+> Next: attempt 2 with the block confined to the band's own stream (`gOP2C3Geom == &gOP2DrawGeom`).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -21864,3 +21869,81 @@ fixed in the fixture, not the verdict. `tools/b703d2-run.sh` syntax-checked (`ba
 the b703f runner's blocklist is extended with the b703f image pair `be5b443d` /
 `5059e5e4`. **Not flashed**; the result section §7.291 is written only after a boot. The
 pre-registered prediction is unchanged: `STATE_PERSISTED [vso_persist_map_na]`.
+
+## §7.291 b703d2 RESULT — `GPU_FAILURE [gpu_band_refused]`: the VS-only draw landed in the 64×64 control stream and hung the pipe; no surface draw was submitted, nothing measured
+
+**What ran.** b703d2 exactly as pre-registered in §7.290 (`A306_B703D2_VSO` 1, `A306_B703F_FP` 0):
+images `out/b703d2-b1.img` `31c0b4eb…` / `out/b703d2-b2.img` `af967cd5…`, `tools/b703d2-run.sh 90`,
+cycle exit 0, capture **989,597 bytes** (`out/b703d2-cycle.log`), runner log `out/b703d2-run.log`.
+The runner's preflight passed (identity, band-witness, fo20-decode, rows, bbox, VSO and RST formats,
+`op2gt=1` present, old markers absent).
+
+**The verdict.**
+
+```
+VERDICT: GPU_FAILURE [gpu_band_refused] -- 10 of 10 band attempts were refused by drawSurface,
+i.e. the control draw did not retire and the surface was never submitted. The pipe was hung, so
+this boot measured a machine state that is not the one it set out to measure and nothing in it
+can be read as a value
+```
+
+**What the capture carries.** 1 `b703d2 VSO -- the` identity line; 10 `b703d2 VSO band` lines
+(fo21 ×3, fo7 ×3, fo18 ×2, fo20 ×2 — one per band attempt); **10 `b703d2 VSO prog` and 10
+`b703d2 RST prog` witness pairs**, every field as pre-registered **except `rc`**:
+
+```
+b703d2 VSO prog ca_uber_fragment_lp0_cp0_fo21 dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000 sc 0x00000010 rc 0x0003d020 -- VS-only draw
+b703d2 RST prog ca_uber_fragment_lp0_cp0_fo21 dw 46 spc 0x00100000 len 5 c0 0x05341014 c1 0x3f001404 off 0x00800000 fs 32 sc 0x00000000 rc 0x0003c020
+```
+
+The pre-registered `rc` for the band's own stream is `0x0003c260` / `0x0003d260` at w = 1242
+(§7.290, from b637). The capture's value is `0x0003c020` / `0x0003d020`.
+
+**Diagnosis: the block ran in the control draw, not the band's own draw.** `rc` is
+`(((gOP2C3Geom->w >> 5) & 0xff) << 4) | 0x0003c000`: `0x0003c020` is **w = 64**. The b637 witness
+confirms it independently: `b637 RBRCOTHER 0x0003c020 bin 2 w 64 -- NOT the band (bin 38 w 1242)`
+printed once and `b637 RBRC … w 1242` (the band's own stream, printed in every earlier boot) **never
+printed**. The control draw is submitted by `drawInto(…, "control", …)` with `gOP2C3Geom = &kGeom64`
+inside `op2_gpu8916_draw_band`, while `gOP2BandProg`, `gOP2M3BandW` and `gOP2BandFsPhys` are still
+set — so the §7.290 gate (`gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys != 0 && numIdx
+not in {NO_DRAW, RECT_FD3, RECT_FULL, RESOLVE, CLEAR}`) **does not exclude the control draw**.
+The VS-only draw (13 dw state + 4 dw `CP_DRAW_INDX_OP` + 2 dw `CP_WAIT_FOR_IDLE` + 46 dw restore =
+65 dw) went into the control's 254-dword stream. The band's own stream was never built: the
+control did not retire, so `NO SURFACE VERDICT -- the control draw did not retire (0/4 fences)`
+(13 lines) preceded `b587 M3 surface 2/1 box 64 REFUSED by drawSurface` (10 lines) every time.
+
+**The hang.** Every control submission after the first refused with
+`fences 0/4 … have 0x50000520 0x50000521 0x50000522 0x5000051f`, `RBBM 0xe0684003 busy
+HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`, `tail wait=0 zpass=0 flush=0 … parked at
+CP_WAIT_FOR_IDLE: the PIPE never went idle, so the draw is holding it`, `fault=0x00000000
+int0=0x00000000 me=0x20000000`. RPTR froze at **16** (one boot: starts 0/355/710) and at **10608**
+(the other: starts 10636, 10991, 11146, 11301, 13687, 14042, 14397, 14752, 15107) while WPTR kept
+advancing (254→609→964; 10890→…→15361) — the CP stopped at the first band control draw and every
+later submission (including three 155-dword `b652 CLIENT QUAD` draws, `prog 3`) hung behind it.
+The fence order places the wedge: f0 (top of stream), f1 (after state) and **f2 (after the
+stream's own `CP_DRAW_INDX`) landed** (`0x50000520/521/522`), f3 and the three tail fences
+(`0x50000528/529/527`) did not. The CP therefore walked past the VS-only draw, past the block's
+own `CP_WAIT_FOR_IDLE` (the pipe was idle there) and past the restore, accepted the control's own
+draw and wrote f2; the pipe then never went idle again. The wedge is in the draw that follows the
+restore, not in the CP and not in the VS-only draw's own completion.
+
+**What this is not.** It is not a reading of the persistent slot read: **no band surface draw was
+submitted** (the only `F4b: surface:` lines are the ring self-test C3S seq 1 and 3, `0xffbf8040` /
+`0xff800000`), and the two `b703d2 VSO 1242x256 prog … fo20` lines are the instruction-word decode
+witness printed at band entry, not a histogram. The question of §7.290 is **unanswered**; the
+verdict is the pre-registered refusal for a wedged pipe (`gpu_band_refused`, §7.290: "a pipe that
+wedges (fences 0/4, REFUSED) is refused as … gpu_band_refused, not read as a colour").
+
+**What was learned.** Two things, both about the harness rather than about the slot read:
+1. the §7.290 gate is not a band-stream gate — the control draw is built through the same
+   `op2_c3_sysmem_stream_d` with the band globals set and `gOP2C3Geom = &kGeom64`. A block that
+   emits a draw or changes the render mode must be confined to the band's own stream
+   (`gOP2C3Geom == &gOP2DrawGeom`), not merely to the band's globals;
+2. the sequence as emitted (binning-branch FS state with `SP_SP_CTRL` BINNING|SLEEPMODE,
+   `RENDER_MODE` RB_TILING_PASS, `DISABLE_COLOR_PIPE`, `SP_FS_LENGTH` 0 → VS-only draw →
+   `CP_WAIT_FOR_IDLE` → restore → a normal draw) **wedges the pipe on this GPU**: the VS-only draw
+   retires (f2 landed), the restore is written, and the next draw never completes. Whether that
+   follows the VS-only draw into the band's own stream too — or was specific to the 64×64 control
+   geometry — is what the corrected gate (b703d2 attempt 2) answers. Until then the "VS-only draw"
+   reading of the brief is not a cheap lever: the binning branch is not a miniature, and the
+   hardware needs the binning-pass state (VSC/binning window) this driver does not emit.
