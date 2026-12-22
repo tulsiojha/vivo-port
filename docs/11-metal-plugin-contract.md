@@ -21045,3 +21045,192 @@ The persistent slot read survives a program switch (§7.279), a second in-stream
 **b703d** (shader-stage transition), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch
 invalidate; neutral in b395 on the then-path), and **b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` =
 `constlen+1` vs the driver's 5 — the one HLSQ field this reload did not vary).
+
+---
+
+## §7.284 b703d PRE-REGISTERED — the shader-stage transition: does declaring the VERTEX stage in the band's own draw stream, immediately before its FS declaration, clear the persistent slot read?
+
+**The question.** b703a (§7.279), b703b (§7.281) and b703c (§7.283) measured that the persistent
+slot read (SRC1 of the FS `mul` returns the previous draw's RGB, per channel, regardless of target)
+survives a fragment program switch, a second in-stream fragment program declaration and an extra
+in-stream HLSQ control-state reload. The next candidate mechanism in the b703 brief is the
+**shader-stage transition**.
+
+**What the existing stream already does.** The band's own draw stream
+(`op2_c3_sysmem_stream_d` → `drawPrepare`) declares the FRAGMENT stage on every draw:
+`SP_FS_OBJ_START` (0x22e3) ← the band's own page, `CP_LOAD_STATE` FS SHADER ← the selected
+program, `CP_LOAD_STATE` FS CONSTANTS ← `kFsConst` — 2 + 13 + 19 = 34 dwords (the block b645/b646
+added, §7.198–§7.199). The VERTEX stage is declared once, in the init bind
+(`op2_c3_shader_bind`): `SP_VS_OBJ_OFFSET_REG/SP_VS_OBJ_START` (0x22d4/0x22d5) ←
+`{0, gOP2ShaderPhys}`, `CP_LOAD_STATE` VS SHADER ← `kIr3CopyConst`,
+`CP_LOAD_STATE` VS CONSTANTS ← `kVsConst`. **No per-draw stream has ever declared the VS stage.**
+fd3 declares both stages' program state per draw: `fd3_program_emit` writes the `SP_VS_*`
+registers and `SP_VS_OBJ_START`, then the `SP_FS_*` registers and `SP_FS_OBJ_START`, in one packet
+(`ref/fd3/fd3_program.c`), and its `CP_LOAD_STATE` blocks name `SB_VERT_SHADER` and
+`SB_FRAG_SHADER` in turn (`fd3_emit.c:49-50`). So fd3's HLSQ sees a VS → FS stage sequence inside
+every submission; this driver's band stream has only ever carried the FS half of it.
+
+**One variable.** Against b703a's stream (`A306_B703B_DECL2` **0**, `A306_B703C_HLSQ` **0**),
+exactly one thing is added: `A306_B703D_VS` emits the VERTEX stage declaration **in the band's own
+draw stream, immediately before the existing FS declaration**, with the bind's own three writes:
+
+- `type0(0x22d5, 1)`: `SP_VS_OBJ_START` ← `gOP2ShaderPhys` — the shared page the VS program is
+  on (the same value the bind writes);
+- `CP_LOAD_STATE` VS SHADER ← `kIr3CopyConst`, 10 dwords payload (the same upload the bind makes);
+- `CP_LOAD_STATE` VS CONSTANTS ← `kVsConst` at dst 0, 16 dwords payload (the same as the bind).
+
+Packet arithmetic: type0(1 value) 2 + (3 + 10) 13 + (3 + 16) 19 = **34 dwords**
+(`tools/ir3.py vsdecl b703d` prints `34 34`: the VS block and the FS block that follows it). Gated
+on `gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys != 0` — the same gate as the FS block,
+so only the band's submissions carry it. Every other element is b703a's: the cycle
+fo21/fo7/fo18/fo20, the fo20 → surface 1 redirect, the constants, geometry, viewport, scissor,
+blend, depth/stencil, fences and readback. The witness, per band submission, is
+`b703d VS prog <name> dw <vs> fs <fs> addr 0x<vsObjStart> page 0x<band page> -- VS stage
+declaration in the band stream`. The identity strings are renamed `b703d VS -- the …` /
+`b703d VS band …` / `b703d VS %ux%u …` / `b703d REDIRECT …`.
+
+**What this is NOT, stated before the boot.** The VS already runs in every draw, so the pipeline
+performs a VS → FS hand-off whatever the stream declares; and the three writes carry the bind's
+own values, so the *state* is byte-identical to what is already there — the variable is the
+re-emission in the band's own submission. If this is inert, the other reading of the brief's
+"shader-stage transition" is a VS-**only** draw (fd3's binning pass sets `SP_FS_LENGTH` 0,
+`fd3_program.c:317-334`), which is a different variable and a separate boot (b703d2).
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+
+- **Preconditions (refusals):** closure before identity; build identity `b703d` only
+  (`invalid_wrong_image`); ≥1 `fences 4/4` (`gpu_no_retire`); ≥1 band draw (`partial_no_band`);
+  redirect preserved (`invalid_no_redirect`); no refused draw (`gpu_band_refused`); every landed
+  band draw `changed 4096/4096` (`gpu_geometry_regressed`, `partial_readback_incomplete`); a
+  `b703d VS band` witness for each of fo21/fo7/fo18/fo20 carrying the image's own
+  hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same heights (`invalid_no_isolate_witness`,
+  `invalid_isolate_not_carried`, `invalid_swap_not_carried`, `invalid_duplicate_witness`,
+  `invalid_not_same_height`); **the VS declaration**: at least one `b703d VS prog …` line
+  (`invalid_no_vs_witness`), every line parses, names a program in the cycle, reports `dw 34` and
+  `fs 34` and two non-zero, DIFFERENT addresses (`invalid_vs_decl`, `invalid_vs_addr`), and every
+  judged program has one within the judged run (`invalid_no_vs_witness`); the register/category
+  decode (`invalid_register_encoding`, `invalid_category_encoding`, `partial_no_encoding_evidence`);
+  the histogram join, attribution, marker, row-map sums and the one-boot run grouping of §7.279
+  (`invalid_no_bbox`, `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+  `invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+  `invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`).
+- **Readings.** Each majority flat or the b696 single-channel rail minority; anything else →
+  `INCONCLUSIVE [vs_unexpected]`.
+- **STATE_PERSISTED** requires all four: fo21 `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`,
+  fo20 `0x58bf8000` on surface 1.
+- **STAGE_TRANSITION_RESET** requires all four: fo21 `0x69000000`, fo7 `0x60000000`, fo18
+  `0x50000099`, fo20 `0x58bf8000` on surface 1.
+- Any other combination → `INCONCLUSIVE [vs_other]`. Minority map appended as
+  `vs_<persist|reset>_map_<same|differs|na>`.
+
+**Prediction.** The three writes carry the bind's own values and the VS runs BUFFER mode
+(`op2_vs_ctrl0_mode`: bit 1 set, bit 2 clear — the SP fetches `kIr3FetchVertex` from the page,
+the uploaded `kIr3CopyConst` is the bind's dead copy), so the state the SP executes is unchanged
+and the re-declaration is predicted inert: **`STATE_PERSISTED [vs_persist_map_na]`** — fo21
+`0x69bf8000` (×3952 + `0x69bf80ff` ×144), fo7 `0x60bf8000` (×3943 + `0x60bf80ff` ×153), fo18
+`0x50bf8099`, fo20 `0x58bf8000`. The reset reading would be **`STAGE_TRANSITION_RESET
+[vs_reset_map_na]`**: fo21 `0x69000000` (×3952 + `0x690000ff` ×144), fo7 `0x60000000` (×3943 +
+`0x600000ff` ×153), fo18 `0x50000099`. A box that collapses (`changed 0/4096`, `first
+0xa5a5a5a5`) would be b547/b548's signature — the VS upload gone live — and is refused as
+`gpu_geometry_regressed`, not read as a colour.
+
+**Harness.** `tools/ir3.py`: build `b703d` (`ident="b703d VS"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `DEFAULT_BUILD="b703d"`) and subcommand `vsdecl` (prints `34 34`; exits 1 for a build
+without the VS lever). `tools/b703d-verdict.sh` (categories and details above; section 6c is the
+VS declaration witness, scoped to the judged run as in §7.281). `tools/b703d-fixtures.py`
+(proves every branch fires; counts recorded in `out/b703dfx-run.log`). `tools/b703d-run.sh`
+(blocklist extended with the b703c pair `53789c81`/`53850208`; image checks for the identity, band
+witness, fo20 decode, the VS declaration witness format, `op2gt=1`, bbox/rows formats, and that
+`b703c HLSQ` / `b703b DECL2` / `b703 SWITCH` are ABSENT). Driver (xnu): `A306_B703D_VS` 1,
+`A306_B703C_HLSQ` 1 → 0, `A306_B703B_DECL2` 0, the VS block, the witness, strings renamed
+`b703d VS`.
+
+**Build-only status (no flash).** Kernel built clean (`out/b703d-build.log` rc=0, 0 errors;
+10,560,272 B), strings verified in the image: `b703d VS -- the` / `b703d VS band` / `b703d VS
+prog` / `b703d VS %ux%u` / `b703d REDIRECT` present (1 each), `op2gt=1`, `/r%u-%u/c%u-%u`,
+`rows seq %u slot`; 0 `b703c HLSQ`, 0 `b703b DECL2`, 0 `b703 SWITCH`. Images (packaged with
+`op2gt=1`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`, cmdline `op2_deadline=280
+op2_maxboot=300`): `out/b703d-b1.img` sha256
+`e1b23c52eb7db20d616ce359b8a31cca8e850d45c06aee19254f1c2f1ae5766a`, `out/b703d-b2.img` sha256
+`574362ca16f87cf994568dbf63940e76dbbae755db3a05d728372fe63bc835e7` (10,835,968 B each). No
+fastboot device at packaging time (phone off); not yet flashed.
+
+---
+
+## §7.285 b703d RESULT — `STATE_PERSISTED [vs_persist_map_na]`: declaring the VERTEX stage in the band's own draw stream does not clear the persistent slot read
+
+### The boot
+
+One cycle after the build-only pre-registration (§7.284). `tools/b703d-run.sh 90` flashed
+`out/b703d-b1.img` `e1b23c52…` / `out/b703d-b2.img` `574362ca…`; cycle exit 0, capture
+`out/b703d-cycle.log` **994,713 B** closed with `=== captured 994713 bytes`. 20 `b703d VS band`
+witness lines (fo21 `1242x512`, fo7 `1242x256`, fo18 `1242x512`, fo20 `1242x256`, all `hlsq1
+0x02040100 XY 4->r1.x ZW 2->r0.z clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`);
+10 `b587 M3` band draws (8 judged, 2 in boot 2's incomplete run), every one `landed 4 changed
+4096/4096`; 0 refused; 1024 `fences 4/4` lines.
+
+**The VS declaration was in the stream.** 20 `b703d VS prog <name> dw 34 fs 34 addr 0x… page
+0x…` lines (two per band submission, control and surface): 16 in the judged run (4 per program)
+at `addr 0x91b45000 page 0xb869c000`, 4 in boot 2's run (2 fo21, 2 fo7) at `addr 0x91b47000 page
+0xb693d000`. Every one reports `dw 34 fs 34` — the packet arithmetic of §7.284 (type0(1 value) 2
++ CP_LOAD_STATE VS SHADER 13 + VS CONSTANTS 19 = 34 dwords, the FS block that follows 34) — and
+each boot's pair is two non-zero, DIFFERENT addresses (the shared VS page vs that boot's own
+band page), which is what the witness was built to falsify itself on.
+
+### The capture holds two boots (again)
+
+Boot 1's ramoops ring (target `0xaf605000`, fo20 redirected to surface 1 at `0x83200000`) carries
+two complete cycles of the four-program stream, seq 276–292:
+
+| draw | hist seq | program | majority (×count) | minority |
+|---|---|---|---|---|
+| 1 | 277 | fo21 | `0x69bf8000` ×3952 | `0x69bf80ff` ×144 |
+| 2 | 279 | fo7 | `0x60bf8000` ×3943 | `0x60bf80ff` ×153 |
+| 3 | 281 | fo18 | `0x50bf8099` ×4096 | — |
+| 4 | 283 | fo20 | `0x58bf8000` ×4096 (surface 1) | — |
+| 5–8 | 285–291 | fo21/fo7/fo18/fo20 again | identical | identical |
+
+Boot 2's live console (target `0x95a3c000`) carries the sweep arm's first two draws only: fo21
+`0x69800000` ×3952 + `0x698000ff` ×144 (seq 259), fo7 `0x60800000` ×3943 + `0x608000ff` ×153
+(seq 261) — an incomplete run (two of four programs), excluded by the run grouping and named in
+`Not judged:` in both the readings and the VS-witness attribution (`fo21@seq259`, `fo7@seq261`).
+
+### The result
+
+Boot 1's run matches the pre-registered STATE_PERSISTED reading exactly: fo21 `0x69bf8000`
+(B 0x00, G 0x80, R 0xbf = fo20's output), fo7 `0x60bf8000` (reads fo21's output), fo18 `0x50bf8099`,
+fo20 `0x58bf8000` on surface 1. fo21's 144-quad and fo7's 153-quad minorities have rows/cols/parity
+sums equal to their histogram counts; fo18/fo20 flat → minority map `na`.
+
+**Verdict of record: `STATE_PERSISTED [vs_persist_map_na]`** — the predicted branch. Re-emitting
+the bind's own VERTEX stage declaration (`SP_VS_OBJ_START` ← `gOP2ShaderPhys`, `CP_LOAD_STATE` VS
+SHADER ← `kIr3CopyConst`, `CP_LOAD_STATE` VS CONSTANTS ← `kVsConst`, 34 dwords) in the band's own
+draw stream immediately before its FS declaration does not clear the persistent slot read.
+
+Harness as built: `tools/ir3.py vsdecl b703d` → `34 34` (rc 1 for b703c, proved both ways);
+`tools/b703d-verdict.sh` section 6c; `tools/b703d-fixtures.py` **63 fixtures / 37 distinct verdicts
+/ 30 deliberate duplicates, PASS** (`out/b703dfx-run.log`), including the four `invalid_vs_decl`
+fixtures (`vssize` 33/34, `vsfsize` 34/33, `vssamepage`, `vszeroaddr`) and the four
+`invalid_no_vs_witness` ones (`vsnone`, `vspartial`, `vsbadprog`, `vsbadparse`). Bookkeeping note:
+the pre-registration's refusal list named `invalid_vs_addr` as a separate token; the verdict folds
+the address refusal into `invalid_vs_decl` (same branch) and never emits `invalid_vs_addr`. The
+criterion is the pre-registered one (dw 34, fs 34, two non-zero different addresses); no capture
+was affected.
+
+### Observation (excluded, not a result): boot 2's live draws read R = 0x00 again
+
+Boot 2's two live draws read fo21 `0x69800000` / fo7 `0x60800000`: G = 0x80 (fo20's G) but R = 0x00,
+not 0xbf — the same boot-2 state difference as b685, b694, b703a, b703b and b703c. Excluded by the
+run grouping.
+
+### What remains
+
+The persistent slot read survives a fragment program switch (§7.279), a second in-stream FS
+declaration (§7.281), an extra in-stream HLSQ control-state reload (§7.283) and now the VS stage
+declaration in the band's own draw stream (§7.285). What all four nulls have in common: each
+re-emits state the GPU already held, or declares a stage that already ran in every draw (the VS
+runs BUFFER mode; the uploaded `kIr3CopyConst` is the bind's dead copy). Next levers, pre-planned:
+**b703d2** (the other reading of "shader-stage transition": a VS-only draw, fd3's binning pass with
+`SP_FS_LENGTH` 0), **b703e** (`CP_INVALIDATE_STATE 0x7fff`, fd3's only per-batch invalidate;
+neutral in b395 on the then-path), **b703f** (HLSQ `FS_CTRL1 CONSTFOOTPRINT` = `constlen+1` vs the
+driver's 5 — the one HLSQ field b703c's reload did not vary).

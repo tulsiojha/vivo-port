@@ -701,8 +701,24 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703d -- THE SHADER-STAGE TRANSITION EXPERIMENT (docs/11 7.284).
+    # b703a's stream with ONE change: the band's own draw stream declares
+    # the VERTEX stage (SP_VS_OBJ_START + CP_LOAD_STATE VS SHADER +
+    # CP_LOAD_STATE VS CONSTANTS, 34 dwords) immediately BEFORE its
+    # existing FS declaration, so the submission carries a VS -> FS stage
+    # sequence.  b703b's second FS declaration and b703c's HLSQ reload are
+    # off.  The cycle fo21/fo7/fo18/fo20, the fo20 -> surface 1 redirect,
+    # the constants, the geometry and the witnesses are b703a's.
+    # STATE_PERSISTED if the slot read survives the stage declaration;
+    # STAGE_TRANSITION_RESET if the declaration clears it.
+    "b703d": dict(ident="b703d VS", vs=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703c"
+DEFAULT_BUILD = "b703d"
 
 
 def build(tag=None):
@@ -901,6 +917,20 @@ def main(argv):
         b = build(argv[2] if len(argv) > 2 else None)
         if "hlsq1" in b:
             print("0x%08x" % b["hlsq1"])
+            return 0
+        return 1
+    if cmd == "vsdecl":
+        # b703d: the two block sizes the band's VS stage declaration witness
+        # must carry, derived from the packet emitters' own arithmetic:
+        # type0(1 value) = 2 dwords, CP_LOAD_STATE with d payload dwords =
+        # 3 + d (op2_c3_load_state: packet word + 2 header + payload).  The
+        # VS block is 2 + (3+10) + (3+16) = 34; the FS block that follows it
+        # is the same 2 + 13 + 19 = 34.  Absent -> exit 1.
+        b = build(argv[2] if len(argv) > 2 else None)
+        if b.get("vs"):
+            vs = 2 + (3 + 10) + (3 + 16)
+            fs = 2 + (3 + 10) + (3 + 16)
+            print("%u %u" % (vs, fs))
             return 0
         return 1
     if cmd == "hlsqreload":
