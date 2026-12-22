@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703d2 result, 2026-12-22)
+> ## Latest status (through b703d2 attempt-2 result, 2026-12-22)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw attempt hung the control draw's pipe (gate error) — unanswered** | §7.278–§7.291, b703a–b703f, b703d2 |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw attempt is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 fixed the gate but the pipe was already wedged in baseline boot traffic in both boots before the block could run** | §7.278–§7.293, b703a–b703f, b703d2 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -113,7 +113,19 @@
 > busy `HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`, RPTR frozen at 16 / 10608, WPTR
 > advancing; 10 of 10 band attempts refused, no band surface draw submitted, nothing measured.
 > Capture 989,597 B, cycle exit 0, 10 `b703d2 VSO prog` + 10 `b703d2 RST prog` witnesses.
-> Next: attempt 2 with the block confined to the band's own stream (`gOP2C3Geom == &gOP2DrawGeom`).
+>
+> **b703d2 attempt 2 (§7.292–§7.293) booted `GPU_FAILURE [gpu_no_retire]`.** The gate gained
+> `gOP2C3Geom == &gOP2DrawGeom`, confining the block to the band's own stream. The fix is
+> confirmed — 0 `b703d2 VSO prog` / `RST prog` witnesses, 0 `b637 RBRCOTHER … w 64`
+> (attempt 1 had 10 each), so the control's stream is b703a's byte for byte. But neither boot
+> reached the band's own stream: boot 1's ramoops tail starts already wedged (`RPTR=10800
+> WPTR=13320`, stale `have 0x50000524 0x50000525 0x50000526 0x50000523`, RBBM `0xe0684003`,
+> tail `parked at CP_WAIT_FOR_IDLE`; 8 control `fences 0/4`, 8 refused, 0 control 4/4; the
+> `b531 WRAP` reset RPTR 10800→0 but did not recover the pipe), and boot 2's clean init
+> (`C3S: ring[19..136] fences 8/8`, 8 fills 4/4, INIT-BIND 4/4) wedged on the **first plain
+> `b532 fill`** (`fences 3/4`, f0/f1/f2 landed, f3 never; RPTR frozen 6656 across 40 fills).
+> The block never executed; neither branch was measured; the question is still unanswered.
+> Capture 504,797 B, cycle exit 0, 8 `b703d2 VSO band` witnesses (band-entry only).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -22034,3 +22046,115 @@ blocklist (`tools/b703d2-run.sh`, `bash -n` ok). The harness (ir3 build `b703d2`
 `b703d2-verdict.sh`, `b703d2-fixtures.py` 77 / 37 / 44 PASS from §7.290) is unchanged; the
 witness `rc` the verdict derives at w = 1242 is already `0x0003c260` / `0x0003d260`. **Not
 flashed**; the result is §7.293 only after a boot.
+
+## §7.293 b703d2 attempt 2 RESULT — `GPU_FAILURE [gpu_no_retire]`: the gate fix worked, but the pipe was already wedged in baseline boot traffic in both boots before the band's own stream could run; nothing measured
+
+**What ran.** b703d2 attempt 2 exactly as pre-registered in §7.292 (`A306_B703D2_VSO` 1,
+`A306_B703F_FP` 0, gate `gOP2C3Geom == &gOP2DrawGeom` added, one driver line):
+images `out/b703d2-b1.img` `a6710e9a…` / `out/b703d2-b2.img` `07bd2e11…`,
+`tools/b703d2-run.sh 90`, cycle exit 0, capture **504,797 bytes** (`out/b703d2-cycle.log`,
+5,972 lines), runner log `out/b703d2-run.log`. The runner's preflight passed (identity,
+band-witness, fo20-decode, rows, bbox, VSO and RST formats, `op2gt=1` present, old markers
+absent). Attempt 1's capture and runner log are preserved as `out/b703d2-a1-cycle.log`
+(989,597 B) / `out/b703d2-a1-run.log`.
+
+**The verdict.**
+
+```
+VERDICT: GPU_FAILURE [gpu_no_retire] -- 0 control draws reported 'fences 4/4', so the CP never walked past a submission and nothing was measured
+```
+
+This is the pre-registered refusal for an unretired pipe (§7.292 criterion:
+`gpu_no_retire` — no control 4/4). Neither the `STATE_PERSISTED` nor the
+`STAGE_TRANSITION_RESET` branch was observed; the question of §7.290 is **unanswered**.
+
+**Counts (whole capture).** `b703d2 VSO -- the` identity 0; `b703d2 VSO band` 8 (boot 1's
+ramoops replay only: fo21 ×2, fo7 ×2, fo18 ×2, fo20 ×2 — the live-window arm of one cycle,
+all `hlsq1 0x02040100 … clip 0x018b0000 hlsq3 0x3f3f3f3f fsfp 4 vsfp 2 swap 0 mrt0 0`);
+`b703d2 VSO prog` **0**; `b703d2 RST prog` **0**; `b637 RBRC` **0**; `b637 RBRCOTHER` **0**;
+`: surface histogram:` **0**; `control: fences 4/4` **0**; `control: fences 0/4,` **8**;
+`NO SURFACE VERDICT` 8; `REFUSED by drawSurface` 8; `control: CP did not catch up`
+8; `parked at CP_WAIT_FOR_IDLE` 49; `C3S: ring[19..136]` `fences 8/8` 2.
+
+**The capture holds two boots (the usual cycle.sh shape).** Lines 8–3057 are boot 1's
+ramoops tail, dumped by boot 2's shim (`===== PREVIOUS RAMOOPS =====` … `===== END PREVIOUS
+RAMOOPS =====`, ending `OP2 PANIC: "OP2: hard boot cap 300 s reached; resetting"`).
+That tail begins at `timer tick: 115000` — i.e. well into boot 1 — and **starts already
+wedged**: its first GPU lines are `b674 BAND 1242x512 prog … fo21`, then
+`control: CP did not catch up (RPTR=10800 WPTR=13320) - appending anyway` *before* any
+band control draw, then `b558 FLIP BIND … fences 4/4` (stale), then eight band attempts
+(control `seq 270..277`, `w=189`, `start=13421, 13711, … 15350` and one after the wrap
+`start=0`), all with the identical fence state
+`fences 0/4, want 1342178640..1342178671, have 0x50000524 0x50000525 0x50000526
+0x50000523`, `rbbm 0xe0684003 busy HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`,
+`tail wait=0 zpass=0 flush=0 have 0x50000524 0x50000525 0x50000523 … -- parked at
+CP_WAIT_FOR_IDLE: the PIPE never went idle`, `fault=0x00000000 int0=0x00000000
+me=0x20000000`. RPTR stayed frozen at **10800** while WPTR advanced 13320→15350.
+`b531 WRAP at 15451 (933 dwords of pad NOT written): re-established the ring, rptr
+10800 -> 0 wptr 0 - the CP took it` (after `b533 REPROGRAM 4 … RB_BASE DOES reset the read
+pointer`) did not free the pipe: the very next control (`start=0 w=189`) reported
+`RPTR=16 WPTR=189`, the *same* stale `have 0x50000524 0x50000525 0x50000526 0x50000523`
+and `fences 0/4`. Every band attempt ended
+`NO SURFACE VERDICT -- the control draw did not retire (0/4 fences) … surface 2/1 was never
+tested` followed by `b587 M3 surface 2/1 box 64 REFUSED by drawSurface`.
+
+Lines 3058–5972 are boot 2's live console (`[SHIM] Initiating Darwin/XNU payload boot
+sequence…`, `C3: IB 0x91b4b000 …`, `C3S: submitting 117 dwords at ring[19]`,
+`C3S: ring[19..136] fences 8/8 rptr=136 rbbm=0xe0004001`). Its GPU init is clean: 8
+`OP2 KMD: fill id 2 … ok 1 fences 4/4`, `b540 INIT-BIND: 101 dwords at 6333, fences 4/4,
+rptr 6434 wptr 6434`. Then the **first `b532 fill` draw** (`start=6434 w=144`) returned
+`fences 3/4, want 1342177312..1342177315, have 0x50000020 0x50000021 0x50000022
+0xdeadbeef, RPTR=6578 WPTR=6578`, `rbbm 0xe0684003 busy …`, `tail wait=0 … parked at
+CP_WAIT_FOR_IDLE` — f0/f1/f2 landed, f3 and the tail never. All **40** subsequent `b532
+fill` submissions returned `fences 0/4` with RPTR frozen at **6656** while WPTR advanced
+6722→12338, `have 0x50000020 0x50000021 0x50000022 0xdeadbeef` unchanged throughout.
+Boot 2 produced 0 `VSO band`, 0 `control: fences`, and ended mid-stream at the 90 s capture
+limit.
+
+**Diagnosis: the gate fix worked; the wedge is in baseline boot traffic, not in the block.**
+1. The attempt-1 control-stream defect is **confirmed fixed**. In attempt 1 the block
+   landed in the 64×64 control's stream and printed 10 `b703d2 VSO prog` / 10
+   `b703d2 RST prog` witnesses with `rc 0x0003c020`/`0x0003d020` (w 64) plus
+   `b637 RBRCOTHER … w 64`. In attempt 2 **none** of those printed (0 VSO/RST witnesses,
+   0 `b637 RBRCOTHER`, 0 `b637 RBRC`). The control's stream is b703a's byte for byte.
+2. The band's own stream was **never submitted**, so the gate never fired there either:
+   every band attempt's control draw failed its fences first, and `drawSurface()` refused
+   the surface draw before building the band stream. That is why the capture has the
+   `b703d2 VSO band` witness (printed at band entry) but zero VSO/RST witnesses (printed
+   only inside the gate). The block therefore **never executed in either boot** — this
+   experiment is a clean refusal, not a reading of the VS-only sequence.
+3. Both boots wedged in paths that do not contain the block. Boot 1's captured tail
+   starts already wedged (`RPTR=10800 WPTR=13320` on its first line); the failing
+   submission whose fences produced the frozen `have 0x50000524 0x50000525 0x50000526
+   0x50000523` (f0/f1/f2 of one submission landed, f3 never) is *before* the ramoops
+   tail and is not captured. Boot 2 was captured from the shim and shows a clean init
+   followed by a wedge on the plain `b532 fill` draw at `start=6434`, with all band
+   globals zero — the gate cannot be true there. The failure signature is identical in
+   both boots and matches §7.291: f0/f1/f2 land, f3 and the tail do not, `RBBM
+   0xe0684003`, `parked at CP_WAIT_FOR_IDLE`, RPTR frozen while WPTR advances, `fault=0
+   int0=0 me=0x20000000`.
+
+**What this is not.** It is not a `gpu_band_refused` (that category needs the control to
+retire and the band's own draw to wedge); it is the earlier `gpu_no_retire` refusal. It
+is not evidence that the VS-only sequence wedges the band's own stream — the sequence
+never ran. It is not a `STATE_PERSISTED` or `STAGE_TRANSITION_RESET` reading: **no band
+surface draw was submitted** (0 `: surface histogram:` lines, 0 `F4b: surface:` lines).
+The two `b703d2 VSO 1242x256 prog … fo20` lines in the runner output are the
+instruction-word decode witness printed at band entry, not a histogram.
+
+**What was learned.** Two things, both about the harness/hardware rather than the slot
+read: (1) the `gOP2C3Geom == &gOP2DrawGeom` gate is the correct confinement — the
+control's stream is untouched, verified by the absence of every block witness that
+attempt 1 had printed; (2) the baseline boot sequence itself can arrive at the band
+with the CP/pipe wedged, and the wedge signature here (f0/f1/f2 landed, f3 never,
+RPTR frozen through a `b531 WRAP`, RBBM `0xe0684003`) is the same as §7.291's — the
+software ring restart resets RPTR but does not recover the pipe. A clean verdict on
+the VS-only draw therefore needs a boot whose init and sweep reach the band's own
+stream with a healthy pipe (only a power cycle clears a wedged pipe; a USB re-plug
+does not cut battery power). **Do not flash again without explicit authorization.**
+
+**Harness.** Unchanged from §7.292: `tools/ir3.py` `b703d2` + `vsodecl`;
+`tools/b703d2-verdict.sh` (returned `gpu_no_retire`); `tools/b703d2-fixtures.py`
+**77 fixtures / 37 distinct / 44 deliberate duplicates, PASS** (`out/b703d2fx-run2.log`);
+`tools/b703f-fixtures.py` regression 66 / 37 / 33 PASS; b694 (`strip_ramp`) and b702
+(`pass_s1_flat_ref_pipe_map_na`) regressions untouched.
