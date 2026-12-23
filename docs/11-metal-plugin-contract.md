@@ -22506,3 +22506,106 @@ whether the VS-only draw alone lets the tail retire (expected: yes, since the (d
 passed). Then the restore's 46 dwords have to be bisected: the two `CP_LOAD_STATE` packets (FS
 SHADER, FS CONSTANTS) against the SP/FS/GRAS/RB register writes. Both levers are a change of the
 "vso" stream only — the band's draw stays b703a's stream.
+
+## §7.297 b703h PRE-REGISTERED — the VS-only draw in a submission of its own with NO restore: does the "vso" submission retire 4/4 without the 46-dword restore, and does the band's draw then retire?
+
+**The question.** Unchanged from §7.290: does a VS-only (no-FS) draw — fd3's binning-branch FS state
+(`SP_FS_LENGTH` 0, `SP_FS_CTRL_REG0` `0x2`, `SP_FS_CTRL_REG1` 0, `SP_FS_OBJ_OFFSET` `0x00800000`,
+`SP_SP_CTRL` `0x00180000` BINNING|SLEEPMODE), the colour pipe off (`GRAS_SC_CONTROL` `0x10`
+RB_TILING_PASS, `RB_RENDER_CONTROL` `rbrc | 0x1000` DISABLE_COLOR_PIPE), the band's own vertices and
+no fragment program — clear the persistent slot read (SRC1 of the FS `mul` returns the previous
+draw's RGB, per channel, regardless of target)?
+
+**What b703g measured (§7.296).** The 65-dword block in a submission of its own ("vso" `drawInto`,
+`start=10470 w=250`, `b637 RBRC 0x0003c260 … w 1242`, `VSO prog … rc 0x0003d260`, `RST prog … rc
+0x0003c260`): `vso: fences 3/4` — F0/F1/F2 landed, F3 never — `RPTR=WPTR=10720`, RBBM `0xe0004003`
+busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`, tail `wait=0 zpass=0 flush=0 … parked at CP_WAIT_FOR_IDLE`.
+Because the band's `CP_DRAW_INDX` is skipped in that stream, F2 follows the restore: F2 landing means
+the CP executed the block's own `CP_WAIT_FOR_IDLE` (d), the restore (e) and F2. With **no draw after
+the restore**, the stream's own tail wait parked: the 46-dword restore (SP_SP_CTRL ← 0x00100000,
+SP_FS_LENGTH ← 5, SP_FS_CTRL_REG0/1 ← {0x05341014, 0x3f001404}, SP_FS_OBJ_OFFSET/START ← {0x00800000,
+gOP2BandFsPhys}, `CP_LOAD_STATE` FS SHADER 13 dw + FS CONSTANTS 19 dw, GRAS_SC_CONTROL ← 0,
+RB_RENDER_CONTROL ← rbrc) is what left the pipe unable to go idle. The band's draw (submitted anyway
+at `start=10720 w=189`) parked at its pre-draw wait (`RPTR=10800`), landed 0, sentinel intact.
+Verdict `GPU_FAILURE [gpu_vso_no_retire]`; the question stayed unanswered.
+
+**One variable against b703g.** The restore (e) is **compiled out**: `A306_B703H_NORST` 1,
+`A306_B703G_SEP` 0 (the flag `gOP2VsoSep`, the gate, the draw-skip and the "vso" `drawInto` in
+`drawSurface()`'s band branch are b703g's). The "vso" stream is now the 13-dword VSO state (a) + the
+4-dword VS-only `CP_DRAW_INDX` (c) + the 2-dword `CP_WAIT_FOR_IDLE` (d) + F2 + the stream's own tail
+(`CP_WAIT_FOR_IDLE`, `ZPASS_DONE`, `CACHE_FLUSH`, F3): `w = 250 − 46 = 204`. The witness set is
+`b703h VSO prog <prog> dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000 sc
+0x00000010 rc 0x0003d260` (unchanged fields); **there is no `b703h RST prog` line** — the RST format
+string is not in the image, and the verdict refuses a capture carrying one as `INVALID_TEST
+[invalid_rst_present]`. The band's draw is the next submission, b703a's stream byte for byte (189 dw,
+no block). Its stream re-writes SP_FS_CTRL_REG1, SP_FS_CTRL_REG0, SP_FS_OBJ_OFFSET/START, the FS
+SHADER + FS CONSTANTS `CP_LOAD_STATE`s, GRAS_SC_CONTROL 0 and RB_RENDER_CONTROL rbrc itself, but it
+does **not** write SP_SP_CTRL (0x22c0) or SP_FS_LENGTH (0x22ff) — those two words were written at
+boot by `stateProbe`/`drawPrepare` and, in b703g, by the restore. Everything else is b703g's: the
+same cycle (fo21/fo7/fo18/fo20, fo20 redirected to surface 1), the same band witness / decode /
+identity lines (renamed `b703h`), the same constants, geometry, verdict criterion.
+
+**What each outcome means (pre-registered).**
+
+- **the "vso" submission retires 4/4** (`b703h VSO sub fences 4/4 … tail 111`): the block's (d)
+  `CP_WAIT_FOR_IDLE` and the stream's own tail wait both pass with no restore — the restore's 46
+  dwords are confirmed as what left the pipe busy in b703g, and the VS-only draw itself leaves the
+  pipe able to go idle. The band's draw then runs in the state the "vso" stream left: SP_SP_CTRL
+  `0x00180000` (BINNING|SLEEPMODE(1)) and SP_FS_LENGTH 0 are NOT re-written by its stream. Expected
+  outcome: the band's draw retires 4/4 with `changed 0/4096` (no FS output under BINNING) →
+  **`GPU_FAILURE [gpu_geometry_regressed]`**; if it instead hangs → `GPU_FAILURE
+  [gpu_band_refused]`. The question stays unanswered in this boot either way; the next boot then
+  restores only the words the band's stream does not write.
+- **the "vso" submission does not retire** (no `b703h VSO sub fences 4/4`; at least one with n < 4):
+  without the restore the tail wait still parks — the VS-only draw itself never lets the pipe go
+  idle, and the block's (d) `CP_WAIT_FOR_IDLE` passing in b703g did not mean the pipe was idle.
+  **`GPU_FAILURE [gpu_vso_no_retire]`**.
+- **no `b703h VSO sub` witness at all**: the "vso" submission was never built or submitted —
+  **`INVALID_TEST [invalid_no_vso_sub_witness]`**.
+- **a `b703h RST prog` line present**: the capture is not a b703h no-restore boot —
+  **`INVALID_TEST [invalid_rst_present]`**.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+Preconditions (refusals), in order: closure before identity; build identity `b703h` only
+(`invalid_wrong_image`); ≥1 control `fences 4/4` (`gpu_no_retire`); no `b703h RST prog` line
+(`invalid_rst_present`); at least one `b703h VSO sub fences <n>/4` witness
+(`invalid_no_vso_sub_witness`), at least one of them 4/4 (`gpu_vso_no_retire`); ≥1 band draw
+(`partial_no_band`); no refused band draw and no band draw with `landed < 4` (`gpu_band_refused`);
+redirect preserved (`invalid_no_redirect`); every landed band draw `changed 4096/4096`
+(`gpu_geometry_regressed`, `partial_readback_incomplete`); a `b703h VSO band` witness for each of
+fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same
+heights; at least one `b703h VSO prog` line per judged program (`invalid_no_vso_witness`), every
+line parses, names a program in the cycle, reports `dw 13 spc 0x00180000 len 0 c0 0x00000002 c1
+0x00000000 off 0x00800000 sc 0x00000010 rc 0x0003d260` (`invalid_vso_reg`); the register/category
+decode, histogram join, attribution, marker, row-map sums and one-boot run grouping of §7.279.
+
+**Prediction (written before the flash).** In b703g the block's (d) `CP_WAIT_FOR_IDLE` passed (F2
+landed) and nothing but fences and the tail's own wait followed the restore. With the restore
+removed, the "vso" submission should retire **4/4** (`b703h VSO sub fences 4/4 changed 0/4096 tail
+111`, F0/F1/F2/F3 landed). The band's draw is then issued with SP_SP_CTRL `0x00180000` (BINNING) and
+SP_FS_LENGTH 0 still in place; its stream does not write either, so it is predicted to retire 4/4
+and write nothing (`changed 0/4096`, histogram 0 distinct, sentinel intact) →
+**`GPU_FAILURE [gpu_geometry_regressed]`**. If instead the "vso" submission parks at its tail wait,
+the VS-only draw itself never completes and the outcome is `GPU_FAILURE [gpu_vso_no_retire]`.
+
+**Harness.** `tools/ir3.py`: build `b703h` (`ident="b703h VSO"`, `vso=True`, `norst=True`, cycle
+fo21/fo7/fo18/fo20, disc fo20, `DEFAULT_BUILD="b703h"`); `vsodecl b703h` prints the same 16 fields.
+`tools/b703h-verdict.sh` (from b703g's; strings `b703h`; the RST requirement dropped; a capture with
+a `b703h RST prog` line refused as `invalid_rst_present`). `tools/b703h-fixtures.py` (from b703g's;
+no RST lines by default; RST-mutation fixtures removed; `rstdepresent` added; 72 fixtures / 40
+distinct verdicts / 36 deliberate duplicates, PASS). `tools/b703h-run.sh` (blocklist extended with
+the b703g pair `3cbef55d`/`daba3420`; old markers now include `b703g`; the RST format string must be
+ABSENT from the image). Driver (xnu): `A306_B703H_NORST` 1, `A306_B703G_SEP` 0; the restore (e) and
+the `RST` witness inside `#if !A306_B703H_NORST`; all `b703g` strings renamed `b703h`.
+
+**Build and package (before the flash).** Kernel `xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916`,
+10,560,304 B, mtime 2026-12-23 21:00, 0 errors; Mach-O complete (`__LINKEDIT` end 10,560,304 == file
+size); strings: `b703h VSO -- the` 1, `b703h VSO prog …` 1, `b703h VSO sub fences …` 1,
+`b703h VSO band …` 1, `b703h VSO %ux%u …` 1, `b703h RST prog` **0**, `b703g VSO` **0**,
+`b703g RST` **0**, `b703f FP`/`b703e INV`/`b703d VS`/`b703c HLSQ`/`b703b DECL2`/`b703 SWITCH`/`b703d2 VSO`
+all 0. Images (standard `mkimages.sh`, `op2gt=1` in `BASE_CMDLINE`, `MAXBOOT1=300 DEADLINE1=280
+MAXBOOT2=60 DEADLINE2=50`): `out/b703h-b1.img` 10,835,968 B sha256 `8e2fffa3a1956d9bb358189476645798738ea45b5879e729e28b9b08d8471674`,
+`out/b703h-b2.img` 10,835,968 B sha256 `f1316c0c18ce8d40b02e3619b41ee2d8debe4666868f6c1a4a8903b6d90daba5`;
+the same string checks pass on `out/b703h-b1.img`. Fixtures `tools/b703h-fixtures.py`: 72 fixtures,
+40 distinct verdicts, 36 deliberate duplicates, PASS. Runner `tools/b703h-run.sh` syntax-checked
+(`bash -n`). Not yet flashed.

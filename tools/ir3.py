@@ -779,8 +779,20 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703h -- THE VS-ONLY DRAW IN ITS OWN SUBMISSION WITH NO RESTORE
+    # (docs/11 7.297).  b703g's "vso" submission with the 46-dw restore
+    # compiled out: VSO state (13 dw) + VS-only CP_DRAW_INDX (4 dw) + the
+    # block's CP_WAIT_FOR_IDLE (2 dw) + F2 + the stream's own tail (204 dw);
+    # no `b703h RST prog` witness exists in this build.  The band's draw is
+    # the next submission, b703a's stream byte for byte.
+    "b703h": dict(ident="b703h VSO", vso=True, norst=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703g"
+DEFAULT_BUILD = "b703h"
 
 
 def build(tag=None):
