@@ -22153,6 +22153,33 @@ the VS-only draw therefore needs a boot whose init and sweep reach the band's ow
 stream with a healthy pipe (only a power cycle clears a wedged pipe; a USB re-plug
 does not cut battery power). **Do not flash again without explicit authorization.**
 
+**Addendum (2026-12-23): the wedge is in baseline traffic, and the phone was never power-cycled.**
+
+Re-reading the same capture (`out/b703d2-cycle.log`) with the fence numbering in hand:
+
+- Boot 2's wedge is the **first `b532 fill`** (`start=6434 w=144`): `fences 3/4, want
+  1342177312..1342177315, have 0x50000020 0x50000021 0x50000022 0xdeadbeef` — f0/f1/f2 landed,
+  f3 never — with `RBBM 0xe0684003 busy HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`.
+  The fill loop is the driver's own preamble (`62` plain 8×8 control-stream draws in a healthy boot,
+  `b703f`: `wptr 6434 -> 15362 in 62 fill draws`), built by `drawInto()` with `gOP2C3Geom =
+  &kGeom64`, so the §7.292 gate (`gOP2C3Geom == &gOP2DrawGeom`) is **false** there.
+- Boot 1's captured tail starts already wedged (`RPTR=10800 WPTR=13320`); every one of its band
+  attempts reports the same stale fence set `have 0x50000524 0x50000525 0x50000526 0x50000523`
+  (a baseline submission whose f0/f1/f2 landed and whose f3 never did), and all 8 attempts have
+  control `fences 0/4`, so no band's own stream was built after the wedge. The ramoops ring is
+  **truncated**: the dump starts at offset `0x2C821` (`start 0002C821` of `size 0003F7A0`), i.e. at
+  `timer tick: 115000`, so boot-1 lines from before ~115 s were overwritten and the absence of
+  VSO/RST witnesses in boot 1 is **not by itself** evidence that the block never ran there; the
+  positive evidence is that the gate is false for every control/fill draw and the only place it is
+  true is the band's own stream, which requires a control that retired.
+- On 2026-12-23 the phone was found still on the attempt-2 boot-2 image, warm-resetting on its 60 s
+  hard cap (`OP2 PANIC: "OP2: hard boot cap 60 s reached; resetting"`, then the shim replayed the
+  previous ramoops) and it re-entered fastboot (`c25ac45b`, `getvar version` 0.5) without a physical
+  power cycle — the ramoops ring still held attempt-2 data. The wedged pipe is therefore not cleared.
+  **Operator action before attempt 3: hold power until the phone is off, then volume-down + power to
+  enter fastboot**; attempt 3 uses the same images (`out/b703d2-b1.img` `a6710e9a…` /
+  `out/b703d2-b2.img` `07bd2e11…`) and the same harness — no rebuild.
+
 **Harness.** Unchanged from §7.292: `tools/ir3.py` `b703d2` + `vsodecl`;
 `tools/b703d2-verdict.sh` (returned `gpu_no_retire`); `tools/b703d2-fixtures.py`
 **77 fixtures / 37 distinct / 44 deliberate duplicates, PASS** (`out/b703d2fx-run2.log`);
