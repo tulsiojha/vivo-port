@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703d2 attempt-2 result, 2026-12-22)
+> ## Latest status (through b703d2 attempt-3 result, 2026-12-23)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw attempt is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 fixed the gate but the pipe was already wedged in baseline boot traffic in both boots before the block could run** | §7.278–§7.293, b703a–b703f, b703d2 |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 never reached the band stream, attempt 3 put the block in the band's own stream (rc `0x3d260`/`0x3c260`, `b637 RBRC … w 1242`) but the band's own draw after the VS-only sequence hung the pipe** | §7.278–§7.294, b703a–b703f, b703d2 |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -126,6 +126,17 @@
 > `b532 fill`** (`fences 3/4`, f0/f1/f2 landed, f3 never; RPTR frozen 6656 across 40 fills).
 > The block never executed; neither branch was measured; the question is still unanswered.
 > Capture 504,797 B, cycle exit 0, 8 `b703d2 VSO band` witnesses (band-entry only).
+>
+> **b703d2 attempt 3 (§7.294) ran after a power cycle and got the block into the
+> band's own stream.** The §7.292 gate held: `b637 RBRC 0x0003c260 … w 1242`, `b703d2
+> VSO prog … rc 0x0003d260`, `b703d2 RST prog … rc 0x0003c260`, stream `w=254` (189 +
+> 65). The control draw retired 4/4, then the band's own draw after the VS-only
+> sequence hung the pipe: `surface: fences 3/4` (f0/f1/f2 landed, f3 never),
+> `b587 M3 … landed 3 changed 0/4096 first 0xffab12cd`, RBBM `0xe0684003`, parked at
+> `CP_WAIT_FOR_IDLE` — the same signature as attempt 1's control draw. Verdict
+> `GPU_FAILURE [gpu_band_refused]` (9 of 10 band attempts refused); no band histogram,
+> question of §7.290 still unanswered. Boot 1 wedged in baseline traffic at the same
+> `RPTR=10800` as attempt 2's boot 1, even after the power cycle.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -22185,3 +22196,75 @@ Re-reading the same capture (`out/b703d2-cycle.log`) with the fence numbering in
 **77 fixtures / 37 distinct / 44 deliberate duplicates, PASS** (`out/b703d2fx-run2.log`);
 `tools/b703f-fixtures.py` regression 66 / 37 / 33 PASS; b694 (`strip_ramp`) and b702
 (`pass_s1_flat_ref_pipe_map_na`) regressions untouched.
+
+---
+
+## §7.294 b703d2 attempt 3 RESULT — `GPU_FAILURE [gpu_band_refused]`: the block now runs in the band's own stream (rc `0x3d260`/`0x3c260`, `b637 RBRC … w 1242`), the control retires 4/4, and the band's own draw after the VS-only sequence hangs the pipe; the question is still unanswered
+
+**What ran.** Attempt 3, after the operator power-cycled the phone (authorized; §7.293 addendum).
+Same images `out/b703d2-b1.img` `a6710e9a…` / `out/b703d2-b2.img` `07bd2e11…`, same harness
+(`tools/b703d2-run.sh 90`), no rebuild. Cycle exit 0, capture `out/b703d2-cycle.log` **998,301 B**
+closed `=== captured 998301 bytes`; runner rc 1 (non-clean verdict). Attempt 2's capture is kept as
+`out/b703d2-a2-cycle.log` (504,797 B).
+
+**The verdict.**
+
+```
+VERDICT: GPU_FAILURE [gpu_band_refused] -- 9 of 10 band attempts were refused by drawSurface, i.e. the control draw did not retire and the surface was never submitted. The pipe was hung, so this boot measured a machine state that is not the one it set out to measure and nothing in it can be read as a value
+```
+
+This is the pre-registered branch (a) of §7.292 — the gate fix held, the block executed in the
+band's own stream, and the band's own draw hung the pipe. Neither `STATE_PERSISTED` nor
+`STAGE_TRANSITION_RESET` was observed: **the question of §7.290 is still unanswered**.
+
+**Boot 1 (ramoops tail, lines 8–3030, from tick 116000).** Already wedged, exactly as attempt 2's
+boot 1: `RPTR=10800 WPTR=13320`, every band attempt `fences 0/4` with the stale
+`have 0x50000524 0x50000525 0x50000526 0x50000523`, RBBM `0xe0684003` busy
+`HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`; 8 `b703d2 VSO band` witnesses, **0 VSO prog /
+0 RST prog**, 16 control `fences 0/4`, 8 refused. The wedge is in baseline traffic before the
+band's own stream, the same signature at the same `RPTR=10800` as attempt 2's boot 1 — i.e. it
+recurred after the power cycle, so it is not stale hardware state.
+
+**Boot 2 (live console, lines 3047–end).** Clean init: `C3S: ring[19..136] fences 8/8`, 62
+`b532 fill` draws `fences 4/4` (`wptr 6434 -> 15362`, headroom 1022 need 1024), the sweep's arms
+retired 4/4. Then the band's own attempt for fo21 (seq 258..260):
+
+- **The block was in the band's own stream.** `b637 RBRCOTHER 0x0003c020 bin 2 w 64 -- NOT the
+  band`, then `b637 RBRC 0x0003c260 bin 38 coord 15 w 1242 -- the BAND's OWN stream`, then the two
+  read-back witnesses, every field as pre-registered:
+
+  ```
+  b703d2 VSO prog ca_uber_fragment_lp0_cp0_fo21 dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000 sc 0x00000010 rc 0x0003d260 -- VS-only draw
+  b703d2 RST prog ca_uber_fragment_lp0_cp0_fo21 dw 46 spc 0x00100000 len 5 c0 0x05341014 c1 0x3f001404 off 0x00800000 fs 32 sc 0x00000000 rc 0x0003c260
+  ```
+
+- **The control retired 4/4** (`control into the driver's own page 0x91ba3000: fences 4/4 changed
+  4096/4096 … ARM where 99 prog 2 banddecl 1`, histogram `0x69800000` ×3988 + `0x698000ff` ×108,
+  the boot-2 live R=0x00 state).
+- **The band's own draw then hung**: `surface: fences 3/4, want 1342178596..1342178599, have
+  0x50000524 0x50000525 0x50000526 0x50000523 (prefill 0xdeadbeef) RPTR=10724 WPTR=10724
+  start=10470 w=254 fault=0x00000000 int0=0x00000000 me=0x00000000`; `rbbm 0xe0684003 busy
+  HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`; `tail wait=0 zpass=0 flush=0 … parked at
+  CP_WAIT_FOR_IDLE: the PIPE never went idle`; `b587 M3 surface 2 box 64 phys 0x97901000 landed 3
+  changed 0/4096 first 0xffab12cd rows 0..0 cols 0..0 … band 1242x512 seq 258..260 prog fo21`;
+  histogram `0 distinct in 0 changed … seq 259`. The stream length `w=254` is the control's 189 +
+  the block's 65. f0/f1/f2 landed, f3 (0x527) never — the same signature as attempt 1's control
+  draw (§7.291) and attempt 2's baseline wedge.
+- **After that the pipe is wedged**: the remaining band attempts' controls fail (8 control
+  `fences 0/4`, 1 refused in boot 2; 9 of 10 across the capture).
+
+**What was learned.** (1) The §7.292 gate is right: the block is emitted only in the band's own
+stream (`rc 0x0003d260`/`0x0003c260` = w 1242, `b637 RBRC … w 1242`, w 254 = 189 + 65) and the
+control's stream is untouched. (2) The VS-only (no-FS) sequence — fd3's binning-branch FS state,
+the VS-only `CP_DRAW_INDX`, `CP_WAIT_FOR_IDLE`, and the 46-dw restore — hangs the draw that follows
+it in the band's own stream, just as it hung the control draw in attempt 1 when the block was in
+the control stream. The VS-only draw itself retires past the block's own `CP_WAIT_FOR_IDLE`; the
+band's draw after the restore never completes (landed 3, changed 0, sentinel intact). So the slot
+read cannot be measured with this stream shape: no band histogram exists, only the untouched
+sentinel. **The question of §7.290 remains unanswered.** A further attempt needs either the VS-only
+draw in a submission of its own (so the band's draw is a separate stream after a fence) or a
+diagnosis of which state in the block/restore wedges the following draw.
+
+**Harness.** Unchanged from §7.292 (`tools/ir3.py` `b703d2` + `vsodecl`; `tools/b703d2-verdict.sh`
+returned `gpu_band_refused`; 77 fixtures / 37 distinct / 44 deliberate duplicates PASS at pre-reg;
+`tools/b703d2-run.sh` unchanged).
