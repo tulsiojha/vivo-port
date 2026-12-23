@@ -791,8 +791,22 @@ BUILDS = {
                   hlsq3=0x3f3f3f3f,
                   hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                   fsfp=4, vsfp=2),
+    # b703i -- THE VS-ONLY DRAW IN ITS OWN SUBMISSION WITH ONLY THE TWO SP
+    # REGISTERS THE BAND'S STREAM DOES NOT WRITE RESTORED (docs/11 7.299).
+    # b703h's "vso" submission (VSO state 13 dw + VS-only CP_DRAW_INDX 4 dw +
+    # the block's CP_WAIT_FOR_IDLE 2 dw, F2, tail = 204 dw) plus 4 dw:
+    # SP_SP_CTRL <- 0x00100000 (stateProbe's SLEEPMODE 1) and SP_FS_LENGTH
+    # <- 5 (A306_FS_LEN_NOW) after the block's wait; the "vso" stream is 208
+    # dw.  The 46-dw restore and its `RST prog` witness stay compiled out;
+    # the new witness is `b703i RST2 prog <name> dw 4 spc 0x00100000 len 5`.
+    "b703i": dict(ident="b703i VSO", vso=True, norst=True, rst2=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703h"
+DEFAULT_BUILD = "b703i"
 
 
 def build(tag=None):

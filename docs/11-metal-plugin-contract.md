@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703g result, 2026-12-23)
+> ## Latest status (through b703h result and b703i pre-registration, 2026-12-23)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 never reached the band stream, attempt 3 put the block in the band's own stream (rc `0x3d260`/`0x3c260`, `b637 RBRC … w 1242`) but the band's own draw after the VS-only sequence hung the pipe, and b703g put the block in a submission of its own: F0/F1/F2 landed, the stream's own tail `CP_WAIT_FOR_IDLE` parked (RBBM `0xe0004003` busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`) with no draw after the restore, so the restore itself leaves the pipe busy** | §7.278–§7.296, b703a–b703f, b703d2, b703g |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw is unanswered — b703g put the block in a submission of its own and the restore's 46 dw wedged the tail (F0/F1/F2 landed, `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0004003`); b703h removed the restore: the "vso" submission retires 4/4 in every band draw, and the band's draw after it retires and writes 4096/4096 but reads the slot as a 3-class parity pattern (`0x69bf8000` ×2080 + `0x6900ff00` ×1260 + `0x69000000` ×756 for fo21), because the band's stream does not write SP_SP_CTRL/SP_FS_LENGTH and ran with the VSO block's `0x00180000`/0; b703i restores only those two words (pre-registered, §7.299)** | §7.278–§7.299, b703a–b703f, b703d2, b703g, b703h, b703i |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -153,6 +153,24 @@
 > the other three attempts died in their control draws. Verdict
 > `GPU_FAILURE [gpu_vso_no_retire]` (pre-registered; the prediction was
 > `gpu_band_refused`); no band histogram, question of §7.290 still unanswered.
+>
+> **b703h (§7.297–§7.298) removed the restore: the "vso" submission retires, and
+> the band's read becomes a 3-class pattern.** Boot 1 (ramoops, two complete
+> cycles) and boot 2 (live, two band draws) both show `b703h VSO sub fences 4/4
+> changed 0/4096 tail 111` (9 of 9; RBBM `0x80004001` busy `HI,CP_NRT,GPU`) — the
+> restore's 46 dw was the b703g wedge. The band's draws retire 4/4 and write
+> 4096/4096, but the read is no longer the b703a..f one: fo21 `0x69bf8000` ×2080 +
+> `0x6900ff00` ×1260 + `0x69000000` ×756, fo7 `0x60bf8000` ×2080 + `0x6000ff00`
+> ×1260 + `0x60000000` ×756, fo18 `0x50bf8000` ×2080 + `0x5000ff00` ×1260 +
+> `0x50000000` ×728 + `0x50000098` ×20, fo20 flat `0x58bf8000` ×4096; a
+> parity-structured map (e.g. `0x69000000` ee 252 eo 252 oe 0 oo 252). The band's
+> stream does not write SP_SP_CTRL (`0x22c0`) or SP_FS_LENGTH (`0x22ff`), so that
+> draw ran with the VSO block's `0x00180000` and 0 (every earlier boot: `0x00100000`
+> and 5) — the read is confounded between the VS-only draw's own execution and the
+> leftover SP state. The verdict of record refused `INVALID_TEST [invalid_no_rowhist]`
+> on one truncated cols record (seq 286 slot `0x69000000`, 36 of 64 pairs); the
+> script-path classification of the intact maps is `INCONCLUSIVE [vso_unexpected]`.
+> §7.299 b703i restores only those two registers (4 dw, "vso" stream 208 dw).
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -22609,3 +22627,220 @@ MAXBOOT2=60 DEADLINE2=50`): `out/b703h-b1.img` 10,835,968 B sha256 `8e2fffa3a195
 the same string checks pass on `out/b703h-b1.img`. Fixtures `tools/b703h-fixtures.py`: 72 fixtures,
 40 distinct verdicts, 36 deliberate duplicates, PASS. Runner `tools/b703h-run.sh` syntax-checked
 (`bash -n`). Not yet flashed.
+
+## §7.298 b703h RESULT — the "vso" submission retires 4/4 WITHOUT the restore (so the restore's 46 dw was the b703g wedge), and the band's draw after it writes 4096/4096 with a NEW 3-class parity-structured slot read (fo21 `0x69bf8000` ×2080 + `0x6900ff00` ×1260 + `0x69000000` ×756), neither STATE_PERSISTED nor RESET; verdict refused `INVALID_TEST [invalid_no_rowhist]` on one truncated cols record; the band's draw ran with the VSO block's SP_SP_CTRL `0x00180000` and SP_FS_LENGTH 0 still in place
+
+**Verdict of record.**
+`VERDICT: INVALID_TEST [invalid_no_rowhist] -- fo21 seq 286 slot 0x69000000 carries a histogram count of 756 but the per-row/col/parity lines are missing (rows='yes', cols='', par='yes'). The row map is the measurement this boot exists to take; a missing map is not a scatter`
+
+**Capture.** `out/b703h-cycle.log` 999,833 B, cycle exit 0, runner rc 1; images
+`out/b703h-b1.img` `8e2fffa3…` / `out/b703h-b2.img` `f1316c0c…`; `tools/b703h-run.sh 90`. The
+capture holds **two boots**:
+
+- **Boot 1** (the `PREVIOUS RAMOOPS` slice, lines 8–2886, ending
+  `OP2 PANIC: "OP2: hard boot cap 300 s reached; resetting"`; the ring wrap cut the first cycle's
+  fo21 "vso" witness, the slice opens mid-line `ired -- all three tail packets returned`):
+  **8 band draws = two complete cycles** fo21/fo7/fo18/fo20 twice (seq 284..287, 287..290, 290..293,
+  293..296, 296..299, 299..302, 302..305, 305..308), all `landed 4 changed 4096/4096`; **7**
+  `b703h VSO sub fences 4/4 changed 0/4096 tail 111` witnesses; 7 `b703h VSO prog` witnesses;
+  **0** `b703h RST prog`; 7 control `fences 4/4`; 8 surface histograms; 0 refused, 0 `fences 3/4`,
+  0 `fences 0/4`.
+- **Boot 2** (live, from line 2903): 131 control `fences 4/4` (all healthy; last
+  `control: fences 4/4 rbbm 0xe4844001 busy HI,CP_NRT,RB,UCHE,MARB,HLSQ,GPU_NOHC,GPU`), 2
+  `b703h VSO sub fences 4/4` witnesses, 2 band draws `landed 4 changed 4096/4096` (fo21
+  seq 258..261, fo7 seq 261..264, both on surface 2 `0x95a63000` — this boot's band page), 5
+  surface histograms (2 mark 0 client-quad, 2 mark 1 band, 1 fo2 `0x40404040` seq 265); then the
+  90 s window ended. No refused draw, no `fences 3/4`, no `fences 0/4`, no `NO SURFACE`.
+  Totals over the capture: 9 `b703h VSO sub fences 4/4`, 9 `b703h VSO prog`, **0** `b703h RST
+  prog`, 27 `b703h VSO band`, 13 surface histograms, 0 `b703h VSO %ux%u` decode lines (the band's
+  fo20 decode is the `b703h VSO 1242x256 prog … B 0x00000000/0x20244000 G 0x3f000000/0x20444001
+  R 0x3f400000/0x20444002` line).
+
+**The "vso" submission retires 4/4 with no restore.** Every one of the 9 witnesses reads
+`b703h VSO sub fences 4/4 changed 0/4096 tail 111 -- the VS-only draw was its own submission`,
+with `vso: fences 4/4 rbbm 0x80004001 busy HI,CP_NRT,GPU rptr <n> wptr <n>` and `vso: tail
+wait=1 zpass=1 flush=1 have 0x5000059c 0x5000059d 0x5000059b want 0x5000059c 0x5000059d
+0x5000059b -- retired -- all three tail packets returned`; `b703h VSO prog <name> dw 13 spc
+0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000 sc 0x00000010 rc 0x0003d260 -- VS-only
+draw` for fo21/fo7/fo18/fo20. The block's (a)–(d) (13-dw VSO state, 4-dw `CP_DRAW_INDX_OP`, 2-dw
+`CP_WAIT_FOR_IDLE`) and the stream's own tail retire on their own, in a stream of their own, with
+the colour pipe off (`vso histogram: 0 distinct in 0 changed … mark 0`). **The b703g wedge was the
+restore's 46 dwords**, not the VS-only draw and not the block's wait.
+
+**The band's draw after it: retires, writes 4096/4096, but the slot read is a 3-class
+parity-structured pattern.** All 10 band draws landed 4/4 and read back `changed 4096/4096` (the
+pre-registered `gpu_geometry_regressed` — "changed 0/4096 under the binning SP state" — did not
+happen: the FS ran and its marker is on every pixel). The read is not the b703a..f reading:
+
+| boot / surface | program | histogram | parity (`ee eo oe oo`) of the non-modal slots |
+|---|---|---|---|
+| 1 / `0x978e5000` | fo21 seq 286, 298 | `0x69bf8000` ×2080, `0x6900ff00` ×1260, `0x69000000` ×756 | `0x69000000` 252/252/0/252; `0x6900ff00` 252/252/504/252 |
+| 1 / `0x978e5000` | fo7 seq 289, 301 | `0x60bf8000` ×2080, `0x6000ff00` ×1260, `0x60000000` ×756 | `0x6000ff00` 504/252/252/252; `0x60000000` 0/252/252/252 |
+| 1 / `0x978e5000` | fo18 seq 292, 304 | `0x50bf8000` ×2080, `0x50000000` ×728 (730), `0x5000ff00` ×1260, `0x50000098` ×20 (19), other 8 (7) | `0x50000000` 252/252/0/224; `0x5000ff00` 252/252/504/252; `0x50000098` 0/0/0/20 |
+| 1 / `0x83200000` | fo20 seq 295, 307 | `0x58bf8000` ×4096 flat | — |
+| 2 / `0x95a63000` | fo21 seq 260 | `0x69000000` ×2056, `0x6900ff00` ×1520, `0x69ff0000` ×520 | `0x6900ff00` 252/512/504/252; `0x69ff0000` 0/0/520/0 |
+| 2 / `0x95a63000` | fo7 seq 263 | `0x60000000` ×2056, `0x6000ff00` ×1520, `0x60ff0000` ×520 | `0x6000ff00` 504/512/252/252; `0x60ff0000` 0/0/520/0 |
+
+So on the band's surface 2 the read is: the previous draw's RGB (`0xbf8000` = fo20's `0x58bf8000`
+minus the marker) on 2080 px, G = `0xff` with R = B = 0 (`0x00ff00`) on 1260 px, and all three
+channels zero on 756 px; fo18's own B immediate survives (`0x98`/`0x99`); fo20, which reads no
+register, is flat. In the four classes of 1024 px the `0x69bf8000` reading holds 520 px in each
+class (1024 − 504), the two non-modal classes together 504 px in each class but split differently
+per program (fo21: `0x69000000` in ee/eo/oo, `0x6900ff00` in all four; fo7: `0x60000000` in
+eo/oe/oo, `0x6000ff00` in all four). Same counts in both cycles of boot 1. Boot 2's two band draws
+have the same three-class shape with different counts (2056/1520/520; `0x69ff0000` = R `0xff` on
+520 px), and the client-quad draws of the same boot (`0xffbf8040`, `0xff800000`, mark 0) precede
+them. The row and col maps of every slot are whole (64 pairs each; sums equal the histogram
+counts) **except** `cols seq 286 slot 0x69000000`.
+
+**The refusal is one truncated console record.** For `seq 286 slot 0x69000000` the cols record
+arrived as a garbled header and a 36-pair data line:
+`surface cols seq 286 slot 0R6C0EX0T0  i-= 88[1m0t1ea0d1 0v1000 0s0g01c,6eci6 0c ae4s8n_0sa1 0o1e0060`
+followed by `0912060c0a140a1409120a140810060c060c060c060c08100810081008100810091208100a14`
+(72 hex chars, not 128). The verdict refused `invalid_no_rowhist` (rows='yes', cols='', par='yes')
+— the pre-registered rule that a missing map is not a scatter. **Script-path check, not a
+measurement:** replacing that one line in a copy of the capture with a syntactically whole cols
+line (the slot's own rows string, sum 756) makes the same `tools/b703h-verdict.sh` reach
+`INCONCLUSIVE [vso_unexpected] -- a probe's box is neither flat nor a single-channel rail minority
+on its pre-registered majority: fo21/286 majority 0x69bf8000 (class bad: 0x69000000 0x6900ff00)
+fo7/289 majority 0x60bf8000 (class bad: 0x6000ff00 0x60000000) fo18/292 majority 0x50bf8000 (class
+bad: 0x50000000 0x5000ff00 0x50000098) … Not judged: 2 draw(s) from another boot's incomplete run:
+fo21@seq260(0x95a63000) fo7@seq263(0x95a63000)`. So the pre-registered classification has a branch
+for exactly the state this boot produced; the verdict of record stays the refusal.
+
+**Why the band's draw ran in the VSO block's SP state.** The band's stream is b703a's byte for
+byte and does not write SP_SP_CTRL (`0x22c0`) or SP_FS_LENGTH (`0x22ff`): the only in-stream
+writers of `0x22c0` are `stateProbe()` (10627, `0x00100000`) and the VSO block (17383,
+`0x00180000`; the restore at 17414 is compiled out in b703h); `0x22ff` is written at `stateProbe()`
+(10998) and in `op2_c3_shader_bind()` (14185/14297), and the band's stream does not call
+`op2_c3_shader_bind()` (`A306_D4_BIND_IN_DRAW` 0, `gOP2FsWhere` 0). So the band's draw was issued
+with **SP_SP_CTRL `0x00180000`** (bit 19 set in addition to `0x00100000`) and **SP_FS_LENGTH 0**,
+where every earlier boot ran it with `0x00100000` and 5 (b703g's RST witness: `spc 0x00100000 len
+5`). The 3-class read is therefore confounded between (i) the VS-only draw's own execution (its VS
+outputs / the SP register file) and (ii) the leftover SP control state (bit 19, length 0). The
+pre-registration (§7.297) did name this state ("the band's draw is issued with SP_SP_CTRL
+`0x00180000` (BINNING) and SP_FS_LENGTH 0 still in place") and predicted it would stop the geometry
+(`changed 0/4096`); it did not — it changed the read instead.
+
+**Verdict against the pre-registration.** Pre-registered branches: `gpu_vso_no_retire` (not: 9/9
+"vso" submissions 4/4), `gpu_geometry_regressed` (not: every band draw `changed 4096/4096`),
+`gpu_band_refused` (not: 0 refused, 0 `landed < 4`), `invalid_rst_present` (not: 0 RST lines),
+`invalid_no_vso_sub_witness` (not: 9 witnesses). Observed: **none of the pre-registered outcomes**
+— a state the prediction did not name (a 3-class read) — and the verdict refused on the truncated
+cols record before reaching the classification. The §7.290 question — does a VS-only draw clear
+the persistent slot read — is still unanswered: the boot says the "vso" submission now retires and
+that the band's read under the leftover VSO SP state is neither STATE_PERSISTED (flat previous RGB
++ single-channel rail) nor STAGE_TRANSITION_RESET (flat zero).
+
+**What the next lever has to separate (§7.299).** Restore **only the two registers the band's
+stream does not write** — SP_SP_CTRL ← `0x00100000` and SP_FS_LENGTH ← 5 — after the block's (d)
+`CP_WAIT_FOR_IDLE` (4 dwords; the "vso" stream becomes 208 dwords). Then the band's draw is issued
+with its own SP state and the only difference from b703a..f is the VS-only submission in front of
+it: if the 3-class read was the leftover SP state, the read returns to the b703a..f pattern
+(STATE_PERSISTED ⇒ the VS-only draw does not clear the slot read); if the 3-class read persists,
+the VS-only draw's own execution writes the registers the FS reads.
+
+## §7.299 b703i PRE-REGISTERED — the "vso" submission with ONLY the two SP registers the band's stream does not write restored (SP_SP_CTRL ← `0x00100000`, SP_FS_LENGTH ← 5; 4 dw, w = 208): does the band's slot read return to the b703a..f pattern (STATE_PERSISTED), or is the b703h 3-class read the VS-only draw's own doing?
+
+**Question.** §7.298 measured: with the restore compiled out the "vso" submission retires 4/4, and the
+band's draw after it writes 4096/4096 but reads the slot as a 3-class parity pattern (`0x69bf8000`
+×2080 + `0x6900ff00` ×1260 + `0x69000000` ×756 for fo21). That band's draw was issued with the VSO
+block's SP_SP_CTRL `0x00180000` (bit 19 set) and SP_FS_LENGTH 0 still in place, because the band's
+stream (b703a's, unchanged) does not write `0x22c0` or `0x22ff`; every earlier boot ran it with
+`0x00100000` and 5. b703i moves **one variable** against b703h: after the block's (d)
+`CP_WAIT_FOR_IDLE`, the "vso" stream writes back **only** those two registers — SP_SP_CTRL ←
+`0x00100000` (stateProbe's value, `1 << 20`) and SP_FS_LENGTH ← 5 (`A306_FS_LEN_NOW`) — and
+nothing else (no FS_CTRL_REG0/1, no FS_OBJ_OFFSET/START, no `CP_LOAD_STATE`, no GRAS_SC/RB_RENDER
+writes: the band's own stream re-writes those). The "vso" stream becomes 13 + 4 + 2 + 4 = 23 dw of
+block (w = 208); the band's draw stays b703a's stream byte for byte, and the FS/SHADER/constants
+state the VSO block wrote is still overwritten by the band's own declaration as in b703h.
+
+**Why these two words.** The b703g RST witness (§7.296) printed the band's own restore values
+`spc 0x00100000 len 5`; the b703h VSO witness prints `spc 0x00180000 len 0`. The band's stream
+writes neither register (verified in the driver: `0x22c0` only at `stateProbe()` 10627 and the VSO
+block 17383; `0x22ff` only at `stateProbe()` 10998 and `op2_c3_shader_bind()` 14185/14297, which
+the band's stream does not call: `A306_D4_BIND_IN_DRAW` 0, `gOP2FsWhere` 0). So these two words
+are the whole of the VSO SP state that outlives the "vso" submission.
+
+**One variable against b703h.** The block's (a)–(d) and the band's stream are unchanged; the only
+new dwords are the two 1-dw `SP_*` writes and their read-back witness
+`b703i RST2 prog <name> dw 4 spc 0x00100000 len 5` (4 fields, read back from the ring after the
+write). The old 46-dw restore stays compiled out (`A306_B703H_NORST` 1) and its `b703i RST prog`
+witness with it (`A306_B703I_RST2` 1).
+
+**Outcome branches, written before the build and the flash.**
+
+- **the "vso" submission retires 4/4, the band's draws retire 4/4 `changed 4096/4096`, and the read
+  is the b703a..f reading** — fo21 `0x69bf8000` ×3952 + `0x69bf80ff` ×144, fo7 `0x60bf8000` ×3943 +
+  `0x60bf80ff` ×153, fo18 `0x50bf8099` ×4096, fo20 `0x58bf8000` ×4096 — the 3-class read was the
+  leftover SP control state and the VS-only draw does not clear the persistent slot read:
+  **`STATE_PERSISTED [vso_rst2_persist_map_na]`**.
+- **the "vso" submission retires 4/4 and the band's draws retire 4/4 but the read is the b703h
+  3-class pattern again** (or any state that is neither flat nor a single-channel rail minority on
+  its pre-registered majority): the VS-only draw's own execution changes the registers the FS
+  reads — the slot read is not purely the previous draw's RGB after a VS-only draw —
+  **`INCONCLUSIVE [vso_unexpected]`** (the script's existing classification; the docs record that
+  this outcome means the VS-only draw writes the read).
+- **uniform zero reading** (fo21 `0x69000000` ×4096, fo7 `0x60000000` ×4096, fo18 `0x50000099`
+  ×4096, fo20 `0x58bf8000` ×4096): the VS-only draw clears the slot read —
+  **`STAGE_TRANSITION_RESET [vso_rst2_reset_map_na]`**.
+- **the "vso" submission does not retire 4/4**: the two SP writes leave the pipe unable to go idle
+  like the 46-dw restore did — **`GPU_FAILURE [gpu_vso_no_retire]`**.
+- **the "vso" submission retires 4/4 but the band's draw hangs** — **`GPU_FAILURE
+  [gpu_band_refused]`**.
+- **no `b703i VSO sub fences` witness** — **`INVALID_TEST [invalid_no_vso_sub_witness]`**.
+- **no `b703i RST2 prog` witness** (the two-word restore was not in the stream) —
+  **`INVALID_TEST [invalid_rst2_missing]`**.
+- **a `b703i RST2 prog` line whose fields are not `dw 4 spc 0x00100000 len 5`** —
+  **`INVALID_TEST [invalid_rst2_reg]`**.
+- **a `b703i RST prog` line** (the compiled-out 46-dw restore) — **`INVALID_TEST
+  [invalid_rst_present]`**.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+Preconditions (refusals), in order: closure before identity; build identity `b703i` only
+(`invalid_wrong_image`); ≥1 control `fences 4/4` (`gpu_no_retire`); no `b703i RST prog` line
+(`invalid_rst_present`); at least one `b703i VSO sub fences <n>/4` witness
+(`invalid_no_vso_sub_witness`), at least one of them 4/4 (`gpu_vso_no_retire`); ≥1 band draw
+(`partial_no_band`); no refused band draw and no band draw with `landed < 4` (`gpu_band_refused`);
+redirect preserved (`invalid_no_redirect`); every landed band draw `changed 4096/4096`
+(`gpu_geometry_regressed`, `partial_readback_incomplete`); a `b703i VSO band` witness for each of
+fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3, fsfp/vsfp, swap 0, mrt0 0 and the same
+heights; at least one `b703i VSO prog` line per judged program (`invalid_no_vso_witness`), every
+line parses, names a program in the cycle, reports `dw 13 spc 0x00180000 len 0 c0 0x00000002 c1
+0x00000000 off 0x00800000 sc 0x00000010 rc 0x0003d260` (`invalid_vso_reg`); at least one `b703i
+RST2 prog` line per judged program (`invalid_rst2_missing`), every line parses and reports `dw 4
+spc 0x00100000 len 5` (`invalid_rst2_reg`); the register/category decode, histogram join,
+attribution, marker, row-map sums and one-boot run grouping of §7.279.
+
+**Prediction (written before the flash).** The two words are the SP's own state from `stateProbe()`
+and `drawPrepare()`, and b703g's 46-dw restore was written to put the band's state back; the band's
+FS ran correctly in b703h (marker on all 4096, fo18's B immediate intact), so the SP state did not
+break the draw. The expected outcome is the first branch: the band's read returns to fo21
+`0x69bf8000` ×3952 + rail ×144 etc. → **`STATE_PERSISTED [vso_rst2_persist_map_na]`**, i.e. a
+VS-only draw in a submission of its own does **not** clear the persistent slot read. If the
+3-class read persists, the VS-only draw's VS outputs themselves land in the registers the FS reads
+and the slot read is not purely the previous FS output — `INCONCLUSIVE [vso_unexpected]`.
+
+**Harness.** `tools/ir3.py`: build `b703i` (`ident="b703i VSO"`, `vso=True`, `norst=True`,
+`rst2=True`, same cycle fo21/fo7/fo18/fo20, disc fo20, `DEFAULT_BUILD="b703i"`); `vsodecl b703i`
+prints the same 16 fields (`spc_rst 0x00100000 len_rst 5`). `tools/b703i-verdict.sh` (from b703h's;
+strings `b703i`; the RST-present refusal kept; the `RST2 prog` witness required per judged program
+with `dw 4 spc 0x00100000 len 5`). `tools/b703i-fixtures.py` (from b703h's; the RST2 line in every
+default log; `rst2` mutations and `norst2` added; PASS before the flash). `tools/b703i-run.sh`
+(from b703h's; blocklist extended with the b703h pair `8e2fffa3`/`f1316c0c`; old markers now
+include `b703h`; the RST2 format string present, the RST format string absent). Driver (xnu):
+`A306_B703I_RST2` 1, `A306_B703H_NORST` 1, `A306_B703G_SEP` 0; the two writes and the RST2
+witness inside `#if A306_B703I_RST2`; all `b703h` strings renamed `b703i`.
+
+**Build and package (before the flash).** Kernel `xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916`,
+10,560,304 B, mtime 2026-12-23 21:28, 0 errors; Mach-O complete (`__LINKEDIT` end 10,560,304 == file
+size); strings: `b703i VSO -- the` 1, `b703i VSO prog …` 1, `b703i RST2 prog %s dw %u spc 0x%08x
+len %u` 1, `b703i VSO sub fences …` 1, `b703i VSO band …` 1, `b703i VSO %ux%u …` 1, `b703i RST
+prog` **0**, `b703h VSO` **0**, `b703h RST` **0**, and the older markers 0. Images (standard
+`mkimages.sh`, `op2gt=1` in `BASE_CMDLINE`, `MAXBOOT1=300 DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`):
+`out/b703i-b1.img` 10,835,968 B sha256 `3c62d748789ba25c2ba6d286adb750310a06f4645190057da68178bbefe6c4dd`,
+`out/b703i-b2.img` 10,835,968 B sha256 `20eb51066d1c580de35e22573e410fc6ff590e96174759daa9389ed0da4e1aa8`;
+the same string checks pass on `out/b703i-b1.img`. Fixtures `tools/b703i-fixtures.py`: 77 fixtures,
+42 distinct verdicts, 41 deliberate duplicates, PASS (new: `rst2dw`/`rst2spc`/`rst2len` →
+`invalid_rst2_reg`, `norst2`/`rst2partial` → `invalid_rst2_missing`, `rstdepresent` →
+`invalid_rst_present`). Runner `tools/b703i-run.sh` syntax-checked (`bash -n`). Not yet flashed.
