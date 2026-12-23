@@ -22268,3 +22268,134 @@ diagnosis of which state in the block/restore wedges the following draw.
 **Harness.** Unchanged from §7.292 (`tools/ir3.py` `b703d2` + `vsodecl`; `tools/b703d2-verdict.sh`
 returned `gpu_band_refused`; 77 fixtures / 37 distinct / 44 deliberate duplicates PASS at pre-reg;
 `tools/b703d2-run.sh` unchanged).
+
+## §7.295 b703g PRE-REGISTERED — the VS-only draw as its own submission: does a VS-only (no-FS) draw in a submission of its own (its own stream, its own fence) clear the persistent slot read, and does the band's draw retire after it?
+
+**The question.** Unchanged from §7.290: does a VS-only (no-FS) draw — fd3's binning-branch FS
+state (`SP_FS_LENGTH` 0, `SP_FS_CTRL_REG0` `0x2`, `SP_FS_CTRL_REG1` 0, `SP_FS_OBJ_OFFSET`
+`0x00800000`, `SP_SP_CTRL` `0x00180000` BINNING|SLEEPMODE), the colour pipe off
+(`GRAS_SC_CONTROL` `0x10` RB_TILING_PASS, `RB_RENDER_CONTROL` `rbrc | 0x1000` DISABLE_COLOR_PIPE),
+the band's own vertices and no fragment program — clear the persistent slot read (SRC1 of the FS
+`mul` returns the previous draw's RGB, per channel, regardless of target)?
+
+**What b703d2 attempt 3 measured (§7.294).** The 65-dword block (13-dw VSO state + 4-dw VS-only
+`CP_DRAW_INDX` + 2-dw `CP_WAIT_FOR_IDLE` + 46-dw restore) was emitted in the band's own draw stream
+immediately before the band's own `CP_DRAW_INDX` (witnesses `rc 0x0003d260` / `0x0003c260`, `b637
+RBRC … w 1242`, `w 254 = 189 + 65`). The VS-only draw itself retired past the block's own
+`CP_WAIT_FOR_IDLE` — F2, the fence after the *following* draw, landed (`have 0x50000524 0x50000525
+0x50000526`) — and the draw that followed the restore, the band's own draw, never completed:
+`surface: fences 3/4` (F0, F1, F2 landed, F3 `0x50000527` not), CP parked at the tail
+`CP_WAIT_FOR_IDLE`, RBBM `0xe0684003` busy `HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`,
+`changed 0/4096`, sentinel intact. Attempt 1 (§7.291) had the same signature when the block sat in
+the 64×64 control stream. In the same submission the restore does not leave the pipe able to retire
+the following draw.
+
+**One variable against attempt 3.** The 65-dword block moves out of the band's draw stream into **a
+submission of its own**. `drawSurface()`'s band branch (gate `gOP2M3BandW != 0 && gOP2BandProg != 0
+&& gOP2BandFsPhys != 0`) calls `drawInto(tgt, kb, total, box, "vso", &vso)` immediately before the
+band's own `drawInto(…, "surface", &m)`. The "vso" submission is built by the same
+`op2_c3_sysmem_stream_d()` with the same band state (same geometry, viewport, scissor, VS state,
+VFD fetch, texture state, the b646 FS declaration), then the same 65-dword block (13 + 4 + 2 + 46,
+word for word, witnesses `b703g VSO prog` / `b703g RST prog`), and **no second draw**: the band's
+`CP_DRAW_INDX` is skipped in this submission (`gOP2B703GSep` is set for the length of the "vso"
+`drawInto` only), so F2 follows the restore, then the stream's own tail (`CP_WAIT_FOR_IDLE`,
+`ZPASS_DONE`, `CACHE_FLUSH`, F3) and its own fence value (`gOP2FillSeq`). `drawInto` waits for its
+own four fences before returning; the band's draw is then built and submitted as the next
+submission — b703a's stream byte for byte (189 dwords, no block), its own fence value. The driver
+prints, after the "vso" submission returns, `b703g VSO sub fences <n>/4 changed <c>/<t> tail
+<w><z><f> -- the VS-only draw was its own submission`. Everything else is attempt 3's: the same
+65-dword block, the same band witness / decode / identity lines (renamed `b703g`), the same cycle
+(fo21/fo7/fo18/fo20, fo20 redirected to surface 1), the same constants, geometry, viewport, scissor,
+blend, depth/stencil, readback and verdict criterion. `A306_B703G_SEP` 1, `A306_B703D2_VSO` 0; the
+block's own gate is `gOP2B703GSep != 0 && gOP2BandProg != 0 && gOP2M3BandW != 0 && gOP2BandFsPhys
+!= 0 && gOP2C3Geom == &gOP2DrawGeom` and the draw-skip is `gOP2B703GSep != 0`; the control draw
+(`gOP2C3Geom == &kGeom64`, `gOP2B703GSep == 0`) and every other submission are b703a's byte for
+byte.
+
+**What each outcome means (pre-registered).**
+
+- **the "vso" submission retires 4/4 and the band's draw retires 4/4 with `changed 4096/4096`**:
+  the pipe can retire the band's draw after the VS-only submission, and the band's histogram
+  answers the §7.290 question with §7.290's branch table — **`STATE_PERSISTED`** (fo21
+  `0x69bf8000`, fo7 `0x60bf8000`, fo18 `0x50bf8099`, fo20 `0x58bf8000` on surface 1) or
+  **`STAGE_TRANSITION_RESET`** (fo21 `0x69000000`, fo7 `0x60000000`, fo18 `0x50000099`, fo20
+  `0x58bf8000`), any other combination `INCONCLUSIVE [vso_other]`, a box that collapses
+  `gpu_geometry_regressed`.
+- **the "vso" submission retires 4/4 but the band's draw does not** (`surface: fences <4`, landed
+  < 4, `changed 0/4096`, or `REFUSED`): the state the VS-only submission leaves behind (after its
+  restore) wedges the next draw across a submission boundary. The question stays unanswered:
+  **`GPU_FAILURE [gpu_band_refused]`**.
+- **the "vso" submission itself does not retire** (no `b703g VSO sub fences 4/4`; at least one
+  `b703g VSO sub fences <n>/4` with n < 4): the VS-only draw hangs in a submission of its own — a
+  different failure from attempt 3's, where it retired past the block's `CP_WAIT_FOR_IDLE`.
+  **`GPU_FAILURE [gpu_vso_no_retire]`**.
+- **no `b703g VSO sub` witness at all**: the "vso" submission was never built or submitted —
+  **`INVALID_TEST [invalid_no_vso_sub_witness]`**.
+
+**Criterion, written before the flash.** Verdict line `VERDICT: <CATEGORY> [<detail>] -- <message>`.
+Preconditions (refusals), in order: closure before identity; build identity `b703g` only
+(`invalid_wrong_image`); ≥1 control `fences 4/4` (`gpu_no_retire`); at least one `b703g VSO sub
+fences <n>/4` witness (`invalid_no_vso_sub_witness`), at least one of them 4/4
+(`gpu_vso_no_retire`); ≥1 band draw (`partial_no_band`); no refused band draw and no band draw with
+`landed < 4` (`gpu_band_refused`); redirect preserved (`invalid_no_redirect`); every landed band draw
+`changed 4096/4096` (`gpu_geometry_regressed`, `partial_readback_incomplete`); a `b703g VSO band`
+witness for each of fo21/fo7/fo18/fo20 carrying the image's own hlsq1/clip/hlsq3, fsfp/vsfp, swap 0,
+mrt0 0 and the same heights (`invalid_no_isolate_witness`, `invalid_isolate_not_carried`,
+`invalid_swap_not_carried`, `invalid_duplicate_witness`, `invalid_not_same_height`); the VS-only
+draw and its restore: at least one `b703g VSO prog` and one `b703g RST prog` line
+(`invalid_no_vso_witness`), every line parses, names a program in the cycle, reports the values
+`tools/ir3.py vsodecl` derives — `VSO`: `dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000
+off 0x00800000 sc 0x00000010`, `RST`: `dw 46 spc 0x00100000 len 5 c0 0x05341014 c1 0x3f001404 off
+0x00800000 fs 32 sc 0x00000000`, and `rc` = `((w >> 5) & 0xff) << 4 | 0x3c000` (`0x0003c260`) for
+`RST` and `rc | 0x1000` (`0x0003d260`) for `VSO` (`invalid_vso_reg`), and every judged program has
+both within the judged run (`invalid_no_vso_witness`); the register/category decode
+(`invalid_register_encoding`, `invalid_category_encoding`, `partial_no_encoding_evidence`); the
+histogram join, attribution, marker, row-map sums and the one-boot run grouping of §7.279
+(`invalid_no_bbox`, `invalid_seq_mismatch`, `invalid_misattributed`, `invalid_duplicate_marker`,
+`invalid_wrong_value`, `partial_no_histogram`, `partial_missing_program`, `invalid_no_rowhist`,
+`invalid_rowhist_mismatch`, `partial_run_incomplete`, `invalid_boot_mix`). The `b703g VSO sub` line
+is NOT part of the VSO/RST witness pair's attribution: it is the submission's own fence report and
+is required once per judged run, not once per program.
+
+**Prediction (written before the flash).** In attempt 3 the pipe was idle between the VS-only draw
+and the restore (the block's own `CP_WAIT_FOR_IDLE` retired, F2 landed), so a submission boundary
+adds a fence and the "vso" stream's own tail between the restore and the band's draw, and nothing
+else. The pre-registered prediction is the inert branch: the "vso" submission retires 4/4 (F0, F1,
+F2 after the restore, F3 behind the tail wait) and the band's draw still hangs —
+**`GPU_FAILURE [gpu_band_refused]`** with `surface: fences 3/4` and the same RBBM signature. If the
+boundary is what wedged it, the reset branch is `STATE_PERSISTED [vso_persist_map_na]` or
+`STAGE_TRANSITION_RESET [vso_reset_map_na]` with §7.290's values; if the restore itself does not
+let the pipe go idle, `GPU_FAILURE [gpu_vso_no_retire]`.
+
+**Harness.** `tools/ir3.py`: build `b703g` (`ident="b703g VSO"`, cycle fo21/fo7/fo18/fo20, disc
+fo20, `vso=True`, `DEFAULT_BUILD="b703g"`); `vsodecl b703g` prints the same 16 fields as for
+b703d2. `tools/b703g-verdict.sh` (from b703d2's; strings `b703g`, the two new refusal branches
+above, `gpu_band_refused` extended to a band draw with `landed < 4`). `tools/b703g-fixtures.py`
+(from b703d2's; every synthetic band draw carries the `b703g VSO sub fences 4/4` line; new fixtures
+`vsonosub`, `vsonoretire`, `vsobandshort`). `tools/b703g-run.sh` (blocklist extended with the
+b703d2 attempt-1/2/3 pair `31c0b4eb`/`af967cd5` and `a6710e9a`/`07bd2e11`; old markers now include
+`b703d2`). Driver (xnu): `A306_B703G_SEP` 1, `A306_B703D2_VSO` 0; `gOP2B703GSep`; the block gate and
+the draw-skip; the "vso" submission in `drawSurface()`'s band branch; the `b703g VSO sub` witness;
+all `b703d2` strings renamed `b703g`.
+
+**Build and package (before the flash).** Kernel `xnu/BUILD/obj/DEVELOPMENT_ARM64_MSM8916/kernel.development.msm8916`
+10,560,304 B, 0 ` error:` lines, Mach-O max segment end == file size (link complete); the binary carries
+`b703g VSO -- the`, `b703g VSO band`, `b703g VSO prog`, `b703g RST prog`, `b703g VSO sub fences`,
+`b703g REDIRECT` and no `b703d2 VSO`/`b703d2 RST`. `tools/ir3.py builds` lists `b703g|b703g VSO`;
+`vsodecl b703g` prints the 16 fields (`13 46 0x00180000 0 0x00000002 0x00000000 0x00800000
+0x00000010 0x00100000 5 0x05341014 0x3f001404 0x00800000 32 0x0003c000 0x00001000`); `check` ok
+markers 13 of 13. `tools/b703g-fixtures.py --keep`: **fixtures 80, distinct verdicts 39 (45 deliberate
+duplicates), PASS** — one fixture fix: `noident` now also sets `log.vsub = "none"`, because the
+`b703g VSO sub fences` line is itself a `b703g VSO` token and the verdict's identity fallback read it
+as the build identity (the fixture's intent is a capture with no identity at all). Images
+`out/b703g-b1.img` sha256 `3cbef55dd2b0573915dc9bb892d57ab990549bfc0ab87d5ee1a6dea666da7711`
+(10,835,968 B) / `out/b703g-b2.img` sha256 `daba3420dafefec2c26ddb36da869d712c25d275f56f995cdaa514e0597a7782`
+(10,835,968 B), packaged with `BASE_CMDLINE` from `out/cmdline-good.txt` (`op2gt=1`), `MAXBOOT1=300
+DEADLINE1=280 MAXBOOT2=60 DEADLINE2=50`; every format string the runner checks is in b1 (`identity 1,
+witness 1, decode 1, rows 1, op2gt=1 1, bbox 1, VSO 1, RST 1, VSO sub 1`) and every old marker is
+absent (`b703f FP`/`b703e INV`/`b703d VS`/`b703c HLSQ`/`b703b DECL2`/`b703 SWITCH`/`b703d2 VSO` all 0).
+
+**Not yet flashed.** At the time of packaging `/dev/cu.usbmodemV001M1` is present and `fastboot devices`
+prints nothing: the phone is running XNU (or the shim console), not fastboot. The runner refuses this
+state (exit 4) and no flash was attempted. The operator is asked to unplug and re-plug the USB cable
+(which does not cut battery power, so the ramoops ring survives) and the runner is re-run.

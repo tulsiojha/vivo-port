@@ -764,8 +764,23 @@ BUILDS = {
                    hlsq3=0x3f3f3f3f,
                    hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
                    fsfp=4, vsfp=2),
+    # b703g -- THE VS-ONLY DRAW AS ITS OWN SUBMISSION (docs/11 7.295).
+    # b703d2 attempt 3's 65-dword block (13-dw binning-branch FS state +
+    # VS-only CP_DRAW_INDX + CP_WAIT_FOR_IDLE + 46-dw restore), moved out of
+    # the band's draw stream into a submission of its own: drawSurface()'s
+    # band branch calls drawInto(..., "vso", ...) before the band's own
+    # drawInto; the "vso" stream carries the band state plus the block and no
+    # second draw, and the band's draw is the next submission (b703a's stream
+    # byte for byte).  STATE_PERSISTED if the slot read survives the no-FS
+    # draw; STAGE_TRANSITION_RESET if it clears it.
+    "b703g": dict(ident="b703g VSO", vso=True,
+                  cycle=["fo21", "fo7", "fo18", "fo20"], disc="fo20",
+                  clip=0x018b0000,
+                  hlsq3=0x3f3f3f3f,
+                  hlsq1=((1 << 8) | (4 << 16) | (2 << 24)),
+                  fsfp=4, vsfp=2),
 }
-DEFAULT_BUILD = "b703d2"
+DEFAULT_BUILD = "b703g"
 
 
 def build(tag=None):
