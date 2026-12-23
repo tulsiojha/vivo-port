@@ -1,6 +1,6 @@
 # The Metal plugin contract, decoded from this device's own binaries
 
-> ## Latest status (through b703d2 attempt-3 result, 2026-12-23)
+> ## Latest status (through b703g result, 2026-12-23)
 >
 > **This file is the forensic record. It is not the roadmap.** For the current
 > roadmap and the consolidated stage table, read
@@ -23,7 +23,7 @@
 > | client IOSurface sampling | verified | §7.249 b688 (`uv_honoured`), §7.261 b694 (`strip_ramp`) |
 > | four-strip composition | verified | §7.261 b694 |
 > | fragment-output B-channel anomaly | **mechanism A, per-channel, pipe state** | §7.263–§7.277, b695–b702 |
-> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 never reached the band stream, attempt 3 put the block in the band's own stream (rc `0x3d260`/`0x3c260`, `b637 RBRC … w 1242`) but the band's own draw after the VS-only sequence hung the pipe** | §7.278–§7.294, b703a–b703f, b703d2 |
+> | what clears the persistent state | **not a program switch, a second declaration, an HLSQ reload, a VS declaration, `CP_INVALIDATE_STATE`, or `SP_FS_CTRL_REG1`; the VS-only (no-FS) draw is unanswered — attempt 1 hung the control's pipe (gate error), attempt 2 never reached the band stream, attempt 3 put the block in the band's own stream (rc `0x3d260`/`0x3c260`, `b637 RBRC … w 1242`) but the band's own draw after the VS-only sequence hung the pipe, and b703g put the block in a submission of its own: F0/F1/F2 landed, the stream's own tail `CP_WAIT_FOR_IDLE` parked (RBBM `0xe0004003` busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`) with no draw after the restore, so the restore itself leaves the pipe busy** | §7.278–§7.296, b703a–b703f, b703d2, b703g |
 > | wallpaper, CoreAnimation, Metal apps | not implemented | — |
 >
 > **The live conclusion:** the fragment coordinate is in **no probed GPR**.
@@ -137,6 +137,22 @@
 > `GPU_FAILURE [gpu_band_refused]` (9 of 10 band attempts refused); no band histogram,
 > question of §7.290 still unanswered. Boot 1 wedged in baseline traffic at the same
 > `RPTR=10800` as attempt 2's boot 1, even after the power cycle.
+>
+> **b703g (§7.295–§7.296) put the VS-only block in a submission of its own.**
+> Boot 1 was already parked at `RPTR=10800` before the band's attempt (0 VSO/RST
+> witnesses, 8 refused). Boot 2 was clean (62 fills 4/4, 130 control 4/4); the
+> "vso" stream (start 10470, `w=250` = 189 − 4 + 65) carried the block with no
+> band draw after the restore, and `vso: fences 3/4` — F0/F1/F2 landed
+> (`0x50000524..0x50000526`), F3 `0x50000527` never — `RPTR=WPTR=10720`, RBBM
+> `0xe0004003` busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`, tail
+> `parked at CP_WAIT_FOR_IDLE`. Since F2 follows the restore, the block's own
+> wait passed (the pipe was idle after the VS-only draw) and the stream's tail
+> wait parked: the **restore's 46 dwords** (SP/FS writes + two `CP_LOAD_STATE`)
+> leave HLSQ/CP busy with **no draw after it**. The band's draw (submitted
+> anyway at 10720, `w=189`) parked at its pre-draw wait (`RPTR=10800`), landed 0;
+> the other three attempts died in their control draws. Verdict
+> `GPU_FAILURE [gpu_vso_no_retire]` (pre-registered; the prediction was
+> `gpu_band_refused`); no band histogram, question of §7.290 still unanswered.
 >
 > **Two section numbers are cited by the rest of the repository:** §7 is the
 > evidence index (one numbered entry per experiment), and §7.220–§7.224 are the
@@ -22399,3 +22415,94 @@ absent (`b703f FP`/`b703e INV`/`b703d VS`/`b703c HLSQ`/`b703b DECL2`/`b703 SWITC
 prints nothing: the phone is running XNU (or the shim console), not fastboot. The runner refuses this
 state (exit 4) and no flash was attempted. The operator is asked to unplug and re-plug the USB cable
 (which does not cut battery power, so the ramoops ring survives) and the runner is re-run.
+
+## §7.296 b703g RESULT — `GPU_FAILURE [gpu_vso_no_retire]`: the VS-only draw + restore in a submission of its own leaves the pipe unable to go idle with NO draw after the restore (F0/F1/F2 landed, the stream's own tail `CP_WAIT_FOR_IDLE` parked, RBBM `0xe0004003` busy `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`); the band's draw is not the cause; the question is still unanswered
+
+**Verdict of record.**
+`VERDICT: GPU_FAILURE [gpu_vso_no_retire] -- 1 'b703g VSO sub' witness line(s) exist but none reports fences 4/4: the VS-only submission did not retire in a stream of its own, so the pipe was hung by the VS-only draw or by its restore before the band's draw was submitted and nothing was measured`
+
+**Capture.** `out/b703g-cycle.log` 1,002,909 B, cycle exit 0, runner rc 1; images
+`out/b703g-b1.img` `3cbef55d…` / `out/b703g-b2.img` `daba3420…`; `tools/b703g-run.sh 90`. Boot 1
+(`PREVIOUS RAMOOPS`, ring slice tick 123000..213000): already parked before the band's attempt —
+`RPTR=10800` frozen while `WPTR` ran 13505→15535, RBBM `0xe0004003` busy
+`HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`, `me=0x20000000`; the band's attempt for fo21 (tick ~134000)
+failed in its control draw (`control: CP did not catch up (RPTR=10800 WPTR=13505) - appending
+anyway`, `control: fences 0/4 … start=13606 w=189 … me=0x20000000`), so the "vso"/"surface" branch
+was never reached: 8 `b703g VSO band` witnesses, **0** `b703g VSO prog` / `b703g RST prog` / `b703g
+VSO sub`, 8 control `fences 0/4`, 8 `NO SURFACE VERDICT`, 8 refused, 0 control `fences 4/4`. Boot 1
+is not a judged run — the same already-wedged boot-1 pattern as attempts 2 and 3.
+
+**Boot 2 (live, the judged run).** Clean init: 62 `b532 fill` 4/4, 0 `b532 fill` 0/4, 130 control
+`fences 4/4`. Then the band's attempt for fo21 (the only one that reached the "vso" submission):
+
+- **control draw, seq 258**: `control: fences 4/4 rbbm 0x80004001 busy HI,CP_NRT,GPU rptr 10470
+  wptr 10470`, tail `wait=1 zpass=1 flush=1`, histogram 2 distinct (`0x69800000` ×3988,
+  `0x698000ff` ×108), `changed 4096/4096` — the pipe was healthy right before the "vso" stream.
+- **the "vso" submission** (`b637 RBRC 0x0003c260 bin 38 coord 15 w 1242 -- the BAND's OWN stream`;
+  `b703g VSO prog … dw 13 spc 0x00180000 len 0 c0 0x00000002 c1 0x00000000 off 0x00800000 sc
+  0x00000010 rc 0x0003d260`; `b703g RST prog … dw 46 spc 0x00100000 len 5 c0 0x05341014 c1
+  0x3f001404 off 0x00800000 fs 32 sc 0x00000000 rc 0x0003c260`): `start=10470 w=250` (= 189 − 4
+  + 65), `RPTR=10720 WPTR=10720` — the CP consumed the whole stream — and `vso: fences 3/4, want
+  1342178596..1342178599, have 0x50000524 0x50000525 0x50000526 0x50000523 … me=0x00000000`: F0,
+  F1 and **F2 landed, F3 `0x50000527` never**. `vso: fences 3/4 rbbm 0xe0004003 busy
+  HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU rptr 10720 wptr 10720`; tail `wait=0 zpass=0 flush=0 have
+  0x50000524 0x50000525 0x50000523 want 0x50000528 0x50000529 0x50000527 -- parked at
+  CP_WAIT_FOR_IDLE: the PIPE never went idle`; `vso histogram: 0 distinct in 0 changed … seq 259`;
+  witness `b703g VSO sub fences 3/4 changed 0/4096 tail 000`.
+- **the band's own draw** (`surface`, start=10720 w=189): still submitted, because `drawInto()`
+  returns `true` past its fence check and the caller reads `landed` — `surface: fences 0/4, want
+  1342178600..1342178603, have 0x50000524 0x50000525 0x50000526 0x50000523 … RPTR=10800 WPTR=10909
+  … me=0x20000000`: the CP walked 80 dwords of it and parked at the band stream's pre-draw
+  `CP_WAIT_FOR_IDLE` (10720 + 80 = 10800); `b587 M3 surface 2 box 64 phys 0x95a64000 landed 0
+  changed 0/4096 first 0xffab12cd … seq 258..261`; refused.
+- **the rest of the band**: fo7's attempt failed in its control draw (`control: fences 0/4 …
+  RPTR=10800 WPTR=11199 start=11010 w=189`, `NO SURFACE VERDICT`, refused); fo18 and fo20 never
+  got a band draw (`b652 CLIENT QUAD … fences 0/4`, control `0/4` at `start=11300 w=155` and
+  `start=11455 w=155`). Boot 2 totals: 1 `b703g VSO prog`, 1 `b703g RST prog`, 1 `b703g VSO sub`,
+  4 `b703g VSO band`, 8 control `fences 0/4`, 4 `NO SURFACE VERDICT`, 1 refused, 4 `CP did not
+  catch up`.
+
+**What the numbers say.**
+
+- **The block's own `CP_WAIT_FOR_IDLE` passed.** In the "vso" stream the band's `CP_DRAW_INDX` is
+  skipped, so F2 follows the restore directly. F2 landed ⇒ the CP executed the VS-only draw, the
+  block's (d) wait, the 46-dw restore (SP_SP_CTRL, SP_FS_LENGTH 5, SP_FS_CTRL_REG0/1,
+  SP_FS_OBJ_OFFSET/START, FS SHADER + FS CONSTANTS `CP_LOAD_STATE`, GRAS_SC_CONTROL 0,
+  RB_RENDER_CONTROL) and wrote F2. At the moment of the (d) wait the pipe **was** idle after the
+  VS-only draw.
+- **The pipe never went idle again.** The stream's own tail `CP_WAIT_FOR_IDLE` (after F2) never
+  passed: `tail wait=0 zpass=0 flush=0`, F3 never landed, and the RBBM reads `0xe0004003` busy
+  `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`. `RPTR=WPTR=10720` rules out a CP-side stall: the CP had
+  consumed every dword.
+- **There is no draw after the restore in that submission.** The only thing between the block's
+  (d) wait (which passed) and the tail's wait (which parked) is the restore's 46 dwords: the
+  SP/FS register writes and the two `CP_LOAD_STATE` packets (FS SHADER, FS CONSTANTS). So the state
+  that keeps the pipe busy is produced by the **restore itself** — not by a following draw. This
+  retires attempt 3's reading that "the band's draw after the restore hung the pipe": the band's
+  draw was a bystander, the pipe was already unable to go idle before it was issued.
+- **The RBBM signature differs from attempt 3 exactly by the draw.** Attempt 3 read `0xe0684003`
+  busy `HI,CP_ME,CP_NRT,PC_DCALL,VFD,VPC,HLSQ,GPU_NOHC,GPU`; here `0xe0004003` busy
+  `HI,CP_ME,CP_NRT,HLSQ,GPU_NOHC,GPU`. The extra `PC_DCALL,VFD,VPC` bits in attempt 3 were the
+  band's draw in flight; with no draw issued they are clear, and `CP_ME`, `CP_NRT`, `HLSQ` and
+  `GPU_NOHC`/`GPU` stay busy. `me=0x20000000` appears on the band's draw line (after the wedge) and
+  in boot 1; it was `0x00000000` on the "vso" line itself.
+- **The question is still unanswered.** No band histogram: surface 2 was never written (`seq 260`
+  histogram 0 distinct, sentinel `0xffab12cd` intact, `landed 0`), the "vso" draw has the colour
+  pipe off by construction (`changed 0/4096`, `seq 259` histogram empty). The §7.290 question —
+  does a VS-only draw clear the persistent slot read — has no reading from this boot.
+
+**Verdict against the pre-registration.** The pre-registered prediction was the inert branch
+(`GPU_FAILURE [gpu_band_refused]`: the "vso" submission retires 4/4 and the band's draw hangs).
+The observed outcome is the other pre-registered branch: the "vso" submission itself does not
+retire (`GPU_FAILURE [gpu_vso_no_retire]`), with the one detail the criterion did not pre-split:
+F0/F1/F2 landed and only the stream's own tail wait parked. The refusal `invalid_no_vso_sub_witness`
+did not fire (1 witness line exists), `gpu_vso_no_retire` did, and the verdict was issued by the
+script with no edit after the capture (`tools/b703g-verdict.sh b703g`).
+
+**What the next lever has to separate.** The block's (d) wait passing and the tail's wait parking
+say the restore's writes are what leaves HLSQ/CP busy. A stream with the block's (a)-(d) (VSO state,
+VS-only draw, `CP_WAIT_FOR_IDLE`) and **no restore**, ended at F2 and its own tail, would say
+whether the VS-only draw alone lets the tail retire (expected: yes, since the (d) wait already
+passed). Then the restore's 46 dwords have to be bisected: the two `CP_LOAD_STATE` packets (FS
+SHADER, FS CONSTANTS) against the SP/FS/GRAS/RB register writes. Both levers are a change of the
+"vso" stream only — the band's draw stays b703a's stream.
